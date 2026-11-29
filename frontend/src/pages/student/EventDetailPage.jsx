@@ -1,0 +1,452 @@
+import { useState, useEffect, useCallback } from 'react';
+import { Link, useSearchParams, useParams, useNavigate, useLocation } from 'react-router-dom';
+import { KmaApi } from '../../core/api.js';
+import {
+  formatEventTimeRange,
+  formatEventDateLabel,
+  formatTimeOnly,
+  isSameCalendarDay,
+  getSafeBannerUrl,
+} from '../../core/dataStore.js';
+import { useNotifications } from '../../context/NotificationContext.jsx';
+import { useFeedback } from '../../context/FeedbackContext.jsx';
+import Modal from '../../components/Modal.jsx';
+
+function phaseLabelVN(phase) {
+  if (phase === 'CHECKIN') return 'Check-in';
+  if (phase === 'MIDCHECK') return 'Giữa giờ';
+  if (phase === 'CHECKOUT') return 'Check-out';
+  return '';
+}
+
+export default function EventDetailPage() {
+  const { eventId } = useParams();
+  const [searchParams] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { refreshNotifications } = useNotifications();
+  const { toast, confirm } = useFeedback();
+  const fromMyEvents = location.state?.from === 'my-events';
+
+  const reqId = eventId || searchParams.get('event') || '';
+  const [ev, setEv] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [notRegModalOpen, setNotRegModalOpen] = useState(false);
+
+  const loadDetail = useCallback(async () => {
+    if (!reqId) {
+      setErrorMsg('Không xác định được mã sự kiện.');
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
+    setErrorMsg('');
+    try {
+      const data = await KmaApi.get(`/events/${encodeURIComponent(reqId)}`);
+      setEv(data);
+    } catch (err) {
+      setEv(null);
+      setErrorMsg(err.message || 'Không tìm thấy sự kiện yêu cầu.');
+    } finally {
+      setLoading(false);
+    }
+  }, [reqId]);
+
+  useEffect(() => {
+    loadDetail();
+  }, [loadDetail]);
+
+  useEffect(() => {
+    if (ev?.title) document.title = `${ev.title} — KMA Hub`;
+  }, [ev?.title]);
+
+  if (loading) {
+    return (
+      <div style={{ maxWidth: 960, margin: '0 auto' }}>
+        <div className="card">
+          <div className="card-body" style={{ textAlign: 'center', padding: 48, color: 'var(--color-text-muted)' }}>
+            Đang tải chi tiết sự kiện...
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (errorMsg || !ev) {
+    return (
+      <div style={{ maxWidth: 680, margin: '40px auto' }}>
+        <div className="card">
+          <div className="card-body" style={{ textAlign: 'center', padding: 40 }}>
+            <h2 style={{ marginBottom: 8 }}>Không tìm thấy sự kiện</h2>
+            <p style={{ color: 'var(--color-text-muted)', marginBottom: 20 }}>{errorMsg}</p>
+            <Link to="/student/home" className="btn btn-primary btn-sm">
+              ← Quay về Trang chủ
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const isRegistered = Boolean(ev.is_registered);
+  const currentSeats = ev.current_seats || 0;
+  const maxSeats = ev.max_seats || 100;
+  const pct = Math.min(100, Math.round((currentSeats / maxSeats) * 1000) / 10);
+
+  const cleanDesc = String(ev.description || '').replace(/<\/?[^>]+(>|$)/g, '');
+  const paragraphs = cleanDesc
+    .split('\n')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const agenda = Array.isArray(ev.agendas) ? ev.agendas : [];
+  const sameDay = isSameCalendarDay(ev.start_time, ev.end_time);
+  const primaryTimeLine = sameDay
+    ? `${formatTimeOnly(ev.start_time)} - ${formatTimeOnly(ev.end_time)}`
+    : formatEventTimeRange(ev.start_time, ev.end_time);
+  const secondaryDateLine = sameDay
+    ? formatEventDateLabel(ev.start_time)
+    : `${formatEventDateLabel(ev.start_time)} → ${formatEventDateLabel(ev.end_time)}`;
+  const safeBanner = getSafeBannerUrl(ev.banner_url);
+
+  const handleCheckin = () => {
+    if (isRegistered) {
+      navigate(`/student/attendance?event_id=${encodeURIComponent(ev.id)}`);
+    } else {
+      setNotRegModalOpen(true);
+    }
+  };
+
+  const handleRegister = async () => {
+    setBusy(true);
+    try {
+      const res = await KmaApi.post(`/events/${encodeURIComponent(ev.id)}/register`);
+      const nextSeats = res?.data?.current_seats;
+      setEv((prev) =>
+        prev
+          ? {
+              ...prev,
+              is_registered: true,
+              current_seats: typeof nextSeats === 'number' ? nextSeats : prev.current_seats + 1,
+            }
+          : prev
+      );
+      toast.success(res?.message || `Đăng ký tham gia "${ev.title}" thành công!`);
+      refreshNotifications();
+    } catch (err) {
+      toast.error(err.message || 'Không thể đăng ký sự kiện.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelRegister = async () => {
+    const ok = await confirm({
+      title: 'Hủy đăng ký sự kiện',
+      message: `Bạn có chắc muốn hủy đăng ký tham gia "${ev.title}"?`,
+      confirmText: 'Hủy đăng ký',
+      danger: true,
+    });
+    if (!ok) return;
+
+    setBusy(true);
+    try {
+      const res = await KmaApi.del(`/events/${encodeURIComponent(ev.id)}/register`);
+      const nextSeats = res?.data?.current_seats;
+      setEv((prev) =>
+        prev
+          ? {
+              ...prev,
+              is_registered: false,
+              current_seats:
+                typeof nextSeats === 'number' ? nextSeats : Math.max(0, prev.current_seats - 1),
+            }
+          : prev
+      );
+      toast.info(res?.message || `Đã hủy đăng ký "${ev.title}".`);
+    } catch (err) {
+      toast.error(err.message || 'Không thể hủy đăng ký sự kiện.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyLink = () => {
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(window.location.href).catch(() => {});
+    }
+    toast.success('Đã sao chép liên kết sự kiện vào bộ nhớ tạm.');
+  };
+
+  const isKiosk = (ev.attendance_mode || 'kiosk_qr') === 'kiosk_qr';
+  const effectiveRadius = isKiosk ? Math.max(Number(ev.radius_meters || 50), 150) : Number(ev.radius_meters || 50);
+  const hasActiveManualPhase = Boolean(
+    ev.manual_phase &&
+      (!ev.manual_phase_expires_at || new Date(ev.manual_phase_expires_at).getTime() > Date.now())
+  );
+  const canAttendNow = ev.status === 'ongoing' || (hasActiveManualPhase && isRegistered);
+  const activePhaseText = phaseLabelVN(ev.manual_phase);
+
+  return (
+    <div style={{ maxWidth: 960, margin: '0 auto' }}>
+      <div style={{ marginBottom: 12, fontSize: 13, color: 'var(--color-text-muted)' }}>
+        <Link to="/student/home">Trang chủ</Link>
+        {fromMyEvents && (
+          <>
+            {' '}/ <Link to="/student/my-events">Sự kiện của tôi</Link>
+          </>
+        )}{' '}
+        / <span>{ev.title}</span>
+      </div>
+
+      <div
+        className="event-cover-banner"
+        style={
+          safeBanner
+            ? {
+                backgroundImage: `linear-gradient(180deg, rgba(24,24,27,0.35), rgba(94,14,18,0.88)), url("${safeBanner}")`,
+                backgroundSize: 'cover',
+                backgroundPosition: 'center',
+              }
+            : undefined
+        }
+      >
+        {!safeBanner && (
+          <svg className="banner-bg-shape" viewBox="0 0 800 280" fill="none">
+            <path d="M0 180 C 250 80, 500 260, 800 120" stroke="#FFFFFF" strokeWidth="4" />
+            <path d="M0 220 C 300 140, 600 300, 800 180" stroke="#E08A28" strokeWidth="6" />
+          </svg>
+        )}
+        <div className="event-cover-content">
+          <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+            <span className="badge badge-warning" style={{ background: 'var(--color-accent)', color: '#FFFFFF' }}>
+              {ev.category_name || 'Sự kiện KMA'}
+            </span>
+            <span
+              className={`badge ${
+                ev.status === 'ongoing'
+                  ? 'badge-success'
+                  : ev.status === 'ended'
+                  ? 'badge-neutral'
+                  : 'badge-primary'
+              }`}
+            >
+              {ev.status === 'ongoing'
+                ? '● Đang diễn ra'
+                : ev.status === 'ended'
+                ? 'Đã kết thúc'
+                : 'Sắp diễn ra'}
+            </span>
+            <span
+              className="badge"
+              style={{ background: '#FEF3C7', color: '#92400E', fontWeight: 700, fontSize: 13 }}
+            >
+              +{ev.drl_points || 5} Điểm Rèn Luyện
+            </span>
+          </div>
+          <h1 style={{ color: '#FFFFFF', fontSize: 30, marginBottom: 8 }}>{ev.title}</h1>
+          <div style={{ fontSize: 14, color: 'rgba(255, 255, 255, 0.88)' }}>
+            Đơn vị tổ chức: {ev.organizer_name || 'Ban Tổ Chức Học viện Kỹ thuật Mật mã'}
+            {ev.target_audience ? ` • Đối tượng: ${ev.target_audience}` : ''}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-3 gap-8">
+        <div style={{ gridColumn: 'span 2' }}>
+          <div className="meta-box-grid">
+            <div className="meta-box">
+              <div className="meta-box-icon">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+                  <line x1="16" y1="2" x2="16" y2="6" />
+                  <line x1="8" y1="2" x2="8" y2="6" />
+                  <line x1="3" y1="10" x2="21" y2="10" />
+                </svg>
+              </div>
+              <div>
+                <div style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>Thời gian</div>
+                <div style={{ fontWeight: 700, fontSize: 14 }}>{primaryTimeLine}</div>
+                <div style={{ fontSize: 12.5, color: 'var(--color-text-secondary)' }}>
+                  {secondaryDateLine}
+                </div>
+              </div>
+            </div>
+
+            <div className="meta-box">
+              <div className="meta-box-icon">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" />
+                  <circle cx="12" cy="10" r="3" />
+                </svg>
+              </div>
+              <div>
+                <div style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>Địa điểm</div>
+                <div style={{ fontWeight: 700, fontSize: 14 }}>{ev.location_name}</div>
+                <div style={{ fontSize: 12.5, color: 'var(--color-success)', fontWeight: 600 }}>
+                  {isKiosk
+                    ? `Kiosk QR + GPS khuôn viên: ${effectiveRadius}m`
+                    : `Bán kính GPS hợp lệ: ${effectiveRadius}m`}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="card" style={{ marginBottom: 24 }}>
+            <div className="card-body">
+              <h3 style={{ marginBottom: 12 }}>Giới thiệu sự kiện</h3>
+              {paragraphs.length === 0 ? (
+                <p style={{ color: 'var(--color-text-muted)' }}>Chưa có mô tả chi tiết cho sự kiện này.</p>
+              ) : (
+                paragraphs.map((p, i) => (
+                  <p
+                    key={i}
+                    style={{
+                      color: 'var(--color-text-secondary)',
+                      marginBottom: i < paragraphs.length - 1 ? 12 : 0,
+                      lineHeight: 1.65,
+                    }}
+                  >
+                    {p}
+                  </p>
+                ))
+              )}
+            </div>
+          </div>
+
+          {agenda.length > 0 && (
+            <div className="card">
+              <div className="card-body">
+                <h3>Lịch trình dự kiến</h3>
+                <div className="agenda-timeline">
+                  {agenda.map((a, idx) => (
+                    <div key={idx} className="agenda-item">
+                      <div className="agenda-time">{a.time_slot}</div>
+                      <div className="agenda-content">
+                        <div style={{ fontWeight: 700, marginBottom: 2 }}>{a.title}</div>
+                        <div style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
+                          {a.description}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div>
+          <div className="card" style={{ position: 'sticky', top: 84 }}>
+            <div className="card-body">
+              <h3 style={{ fontSize: 17, marginBottom: 14 }}>
+                {canAttendNow ? 'Điểm danh sự kiện' : 'Đăng ký tham gia'}
+              </h3>
+
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  fontSize: 13.5,
+                  marginBottom: 8,
+                }}
+              >
+                <span style={{ color: 'var(--color-text-secondary)' }}>Số lượng chỗ</span>
+                <span style={{ fontWeight: 700, color: 'var(--color-primary)' }}>
+                  {currentSeats} / {maxSeats} ({pct}%)
+                </span>
+              </div>
+              <div className="progress-bar" style={{ marginBottom: 16 }}>
+                <div className="progress-fill" style={{ width: `${pct}%` }} />
+              </div>
+
+              <div className="notice" style={{ marginBottom: 16 }}>
+                <div className="notice-title">Quy định điểm danh</div>
+                <p>
+                  Hoàn tất đủ{' '}
+                  {ev.midcheck_enabled ? (
+                    <>
+                      3 lượt <strong>Check-in</strong>, <strong>Giữa giờ</strong> và <strong>Check-out</strong>
+                    </>
+                  ) : (
+                    <>
+                      2 lượt <strong>Check-in</strong> và <strong>Check-out</strong>
+                    </>
+                  )}{' '}
+                  bằng{' '}
+                  <strong>{isKiosk ? 'Kiosk QR + GPS khuôn viên + Khuôn mặt' : 'GPS + Khuôn mặt'}</strong> để
+                  được cộng <strong>+{ev.drl_points || 5} ĐRL</strong>.
+                </p>
+                {hasActiveManualPhase && activePhaseText && (
+                  <div style={{ marginTop: 8 }}>
+                    <span className="badge badge-success">● BTC đang mở phiên: {activePhaseText}</span>
+                  </div>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {canAttendNow ? (
+                  <button type="button" className="btn btn-primary btn-block" onClick={handleCheckin}>
+                    Điểm danh sự kiện ngay
+                  </button>
+                ) : ev.status === 'ended' ? (
+                  <button type="button" className="btn btn-outline btn-block" disabled>
+                    Sự kiện đã kết thúc
+                  </button>
+                ) : isRegistered ? (
+                  <>
+                    <div className="badge badge-success" style={{ justifyContent: 'center', padding: '8px 12px' }}>
+                      ✓ Bạn đã đăng ký sự kiện này
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-block btn-sm"
+                      disabled={busy}
+                      onClick={handleCancelRegister}
+                    >
+                      {busy ? 'Đang xử lý...' : 'Hủy đăng ký tham gia'}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-block"
+                    disabled={busy || !ev.registration_open}
+                    onClick={handleRegister}
+                  >
+                    {busy ? 'Đang xử lý...' : !ev.registration_open ? 'Đã đóng đăng ký' : 'Đăng ký tham gia'}
+                  </button>
+                )}
+
+                <button type="button" className="btn btn-outline btn-block btn-sm" onClick={handleCopyLink}>
+                  Sao chép liên kết sự kiện
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <Modal
+        open={notRegModalOpen}
+        onClose={() => setNotRegModalOpen(false)}
+        title="Chưa đăng ký sự kiện"
+        maxWidth={440}
+        footer={
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => setNotRegModalOpen(false)}
+          >
+            Đóng
+          </button>
+        }
+      >
+        <p style={{ fontSize: 14, color: 'var(--color-text-secondary)', lineHeight: 1.6 }}>
+          Bạn chưa đăng ký tham gia <strong>{ev.title}</strong> nên chưa thể thực hiện điểm danh.
+        </p>
+      </Modal>
+    </div>
+  );
+}

@@ -1,0 +1,30 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Build Output
+dist/
+
+# Dependencies & Virtual Environments
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Temporary & Cache Uploads
+backend/uploads/.thumbs/
+backend/uploads/**/*.zip
+backend/uploads/**/*.tmp
+database/seed_data_backup.sql
+
+# Cloud & Deployment
+.vercel/
+.netlify/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

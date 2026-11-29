@@ -1,0 +1,608 @@
+import { useState, useEffect, useMemo, useCallback } from 'react';
+import { KmaTimeRules } from '../../core/config.js';
+import { KmaApi } from '../../core/api.js';
+import { formatDateTimeVN } from '../../core/dataStore.js';
+import { useNotifications } from '../../context/NotificationContext.jsx';
+import { useFeedback } from '../../context/FeedbackContext.jsx';
+import Modal from '../../components/Modal.jsx';
+import Pagination from '../../components/Pagination.jsx';
+import ProtectedImage from '../../components/ProtectedImage.jsx';
+import MonthYearFilter, {
+  extractAvailableYears,
+  matchesMonthYear,
+} from '../../components/MonthYearFilter.jsx';
+
+const PAGE_SIZE = 5;
+
+function mapMakeupRow(r) {
+  const statusMap = {
+    APPROVED: { label: 'Đã duyệt', badge: 'badge-success' },
+    REJECTED: { label: 'Từ chối', badge: 'badge-error' },
+    PENDING_REVIEW: { label: 'Chờ duyệt', badge: 'badge-warning' },
+  };
+  const st = statusMap[r.status] || statusMap.PENDING_REVIEW;
+  return {
+    id: r.id,
+    title: r.event_title || r.event_id,
+    location: r.location_name || 'Học viện KMA',
+    checkLabel:
+      r.check_type === 'CHECKIN' ? 'Check-in' : r.check_type === 'CHECKOUT' ? 'Check-out' : 'Cả 2 lượt',
+    submittedAtRaw: r.submitted_at,
+    date: formatDateTimeVN(r.submitted_at),
+    statusCode: r.status,
+    status: st.label,
+    statusBadge: st.badge,
+    reason: r.reason,
+    reviewer: r.reviewer_name || 'Đang chờ BTC xử lý',
+    reviewNote: r.review_note || 'Hồ sơ đã ghi nhận trong hệ thống và đang chờ Ban Tổ Chức xem xét.',
+    evidences: Array.isArray(r.evidences) ? r.evidences : [],
+  };
+}
+
+export default function MakeupPage() {
+  const { refreshNotifications } = useNotifications();
+  const { toast } = useFeedback();
+
+  const [activeTab, setActiveTab] = useState('new');
+  const [events, setEvents] = useState([]);
+  const [allowedHours, setAllowedHours] = useState(24);
+  const [selectedEventId, setSelectedEventId] = useState('');
+  const [checkType, setCheckType] = useState('CHECKIN');
+  const [reasonText, setReasonText] = useState('');
+  const [files, setFiles] = useState([]);
+  const [submitting, setSubmitting] = useState(false);
+
+  const [historyRows, setHistoryRows] = useState([]);
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyStatus, setHistoryStatus] = useState('all');
+  const [historyMonth, setHistoryMonth] = useState('');
+  const [historyYear, setHistoryYear] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [page, setPage] = useState(1);
+  const [modalDetail, setModalDetail] = useState(null);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [evRes, reqRes, cfgRes] = await Promise.all([
+        KmaApi.get('/events?registered_only=true'),
+        KmaApi.get('/makeup/my-requests'),
+        KmaApi.get('/attendance/window-config').catch(() => null),
+      ]);
+      const evList = Array.isArray(evRes) ? evRes : [];
+      const hours = Number(cfgRes?.makeup_hours_after_end || 24);
+      setAllowedHours(hours);
+      setEvents(evList);
+      if (Array.isArray(reqRes)) {
+        setHistoryRows(reqRes.map(mapMakeupRow));
+      }
+
+      if (evList.length > 0) {
+        const eligible = evList.find(
+          (ev) => KmaTimeRules.evaluateMakeupWindow(ev, Date.now(), hours).allowed
+        );
+        setSelectedEventId((prev) =>
+          prev && evList.some((e) => e.id === prev) ? prev : eligible?.id || evList[0].id
+        );
+      }
+    } catch (err) {
+      toast.error(err.message || 'Không thể tải dữ liệu điểm danh bù từ CSDL.');
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    document.title = 'Yêu cầu điểm danh bù — KMA Hub';
+    loadData();
+    return () => {
+      files.forEach((f) => URL.revokeObjectURL(f.previewUrl));
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadData]);
+
+  const selectedEv = events.find((e) => e.id === selectedEventId) || events[0] || null;
+  const makeupWindow = selectedEv
+    ? KmaTimeRules.evaluateMakeupWindow(selectedEv, Date.now(), allowedHours)
+    : {
+        allowed: false,
+        message: 'Bạn chưa có sự kiện đã đăng ký nào để gửi đơn điểm danh bù.',
+      };
+
+  const handleFileChange = (e) => {
+    const picked = Array.from(e.target.files || []);
+    if (!picked.length) return;
+
+    const validItems = [];
+    for (const file of picked) {
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+        toast.error(`Tệp "${file.name}" không đúng định dạng ảnh (JPG/PNG/WEBP).`);
+        continue;
+      }
+      if (file.size > 5 * 1024 * 1024) {
+        toast.error(`Ảnh "${file.name}" vượt quá giới hạn 5MB.`);
+        continue;
+      }
+      validItems.push({
+        file,
+        name: file.name,
+        size: file.size,
+        previewUrl: URL.createObjectURL(file),
+      });
+    }
+
+    setFiles((prev) => [...prev, ...validItems].slice(0, 3));
+    e.target.value = '';
+  };
+
+  const removeFile = (idx) => {
+    setFiles((prev) => {
+      const target = prev[idx];
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((_, i) => i !== idx);
+    });
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!selectedEv || !makeupWindow.allowed) {
+      toast.warning(makeupWindow.message);
+      return;
+    }
+    if (reasonText.trim().length < 10) {
+      toast.warning('Vui lòng mô tả lý do gửi đơn rõ ràng (tối thiểu 10 ký tự).');
+      return;
+    }
+    if (files.length === 0) {
+      toast.warning('Vui lòng đính kèm ít nhất 1 ảnh minh chứng tham gia sự kiện.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const formData = new FormData();
+      formData.append('event_id', selectedEv.id);
+      formData.append('check_type', checkType);
+      formData.append('reason', reasonText.trim());
+      files.forEach((item) => formData.append('evidences', item.file, item.name));
+
+      const res = await KmaApi.uploadForm('/makeup/submit', formData);
+      toast.success(res?.message || 'Đã gửi yêu cầu điểm danh bù kèm minh chứng thành công!');
+
+      setReasonText('');
+      files.forEach((f) => URL.revokeObjectURL(f.previewUrl));
+      setFiles([]);
+      setActiveTab('history');
+      setPage(1);
+      await loadData();
+      refreshNotifications();
+    } catch (err) {
+      toast.error(err.message || 'Không thể gửi đơn điểm danh bù.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const availableMakeupYears = useMemo(
+    () => extractAvailableYears(historyRows, (r) => r.submittedAtRaw),
+    [historyRows]
+  );
+
+  const filteredHistory = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    return historyRows.filter((row) => {
+      const stOk = historyStatus === 'all' || row.statusCode === historyStatus;
+      const dateOk = matchesMonthYear(row.submittedAtRaw, historyMonth, historyYear);
+      const qOk =
+        !q ||
+        (row.title || '').toLowerCase().includes(q) ||
+        (row.location || '').toLowerCase().includes(q) ||
+        (row.reason || '').toLowerCase().includes(q);
+      return stOk && dateOk && qOk;
+    });
+  }, [historyRows, historyStatus, historyMonth, historyYear, historySearch]);
+
+  const pagedHistory = useMemo(() => {
+    const start = (page - 1) * PAGE_SIZE;
+    return filteredHistory.slice(start, start + PAGE_SIZE);
+  }, [filteredHistory, page]);
+
+  return (
+    <div className="makeup-page" style={{ maxWidth: 960, margin: '0 auto' }}>
+      <div style={{ marginBottom: 20 }}>
+        <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', marginBottom: 4 }}>
+          Yêu cầu điểm danh bù
+        </h1>
+        <p style={{ fontSize: 14, color: 'var(--color-text-muted)' }}>
+          Gửi ảnh minh chứng bổ sung lượt Check-in / Check-out trong vòng {allowedHours} giờ sau khi sự kiện kết thúc
+        </p>
+      </div>
+
+      <div className="filter-tabs" style={{ marginBottom: 20 }}>
+        <button
+          type="button"
+          className={`filter-tab${activeTab === 'new' ? ' active' : ''}`}
+          onClick={() => setActiveTab('new')}
+        >
+          + Gửi yêu cầu mới
+        </button>
+        <button
+          type="button"
+          className={`filter-tab${activeTab === 'history' ? ' active' : ''}`}
+          onClick={() => setActiveTab('history')}
+        >
+          Lịch sử yêu cầu ({historyRows.length})
+        </button>
+      </div>
+
+      {loading ? (
+        <div className="card">
+          <div className="card-body" style={{ textAlign: 'center', padding: 36, color: 'var(--color-text-muted)' }}>
+            Đang tải dữ liệu điểm danh bù...
+          </div>
+        </div>
+      ) : activeTab === 'new' ? (
+        <div className="card">
+          <div className="card-header">
+            <h3 style={{ fontSize: 16, margin: 0 }}>Mẫu đơn yêu cầu điểm danh bù</h3>
+          </div>
+          <div className="card-body">
+            <form onSubmit={handleSubmit}>
+              <div className="grid grid-cols-2 gap-4">
+                <div className="form-group">
+                  <label className="form-label" htmlFor="makeupEventSelect">
+                    Sự kiện cần điểm danh bù <span className="required">*</span>
+                  </label>
+                  <select
+                    id="makeupEventSelect"
+                    className="form-select"
+                    value={selectedEventId}
+                    onChange={(e) => setSelectedEventId(e.target.value)}
+                    disabled={events.length === 0}
+                  >
+                    {events.length === 0 ? (
+                      <option value="">Chưa có sự kiện nào đã đăng ký</option>
+                    ) : (
+                      events.map((ev) => (
+                        <option key={ev.id} value={ev.id}>
+                          {ev.title}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                <div className="form-group">
+                  <label className="form-label" htmlFor="makeupTypeSelect">
+                    Lượt điểm danh bị thiếu <span className="required">*</span>
+                  </label>
+                  <select
+                    id="makeupTypeSelect"
+                    className="form-select"
+                    value={checkType}
+                    onChange={(e) => setCheckType(e.target.value)}
+                  >
+                    <option value="CHECKIN">Lượt vào (Check-in)</option>
+                    <option value="CHECKOUT">Lượt ra (Check-out)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div
+                className="notice"
+                style={{
+                  marginBottom: 18,
+                  borderLeftColor: makeupWindow.allowed ? 'var(--color-success)' : 'var(--color-error)',
+                  background: makeupWindow.allowed ? 'var(--color-success-bg)' : 'var(--color-error-bg)',
+                }}
+              >
+                <div
+                  className="notice-title"
+                  style={{ color: makeupWindow.allowed ? 'var(--color-success)' : 'var(--color-error)' }}
+                >
+                  {makeupWindow.allowed
+                    ? `Đủ điều kiện gửi đơn (Trong hạn ${allowedHours} giờ)`
+                    : 'Không đủ điều kiện thời hạn'}
+                </div>
+                <p>{makeupWindow.message}</p>
+              </div>
+
+              <div className="form-group">
+                <label className="form-label" htmlFor="makeupReason">
+                  Lý do yêu cầu điểm danh bù <span className="required">*</span>
+                </label>
+                <textarea
+                  id="makeupReason"
+                  className="form-input"
+                  rows={4}
+                  minLength={10}
+                  placeholder="Mô tả rõ sự cố GPS, camera hoặc lý do vắng lượt điểm danh..."
+                  value={reasonText}
+                  onChange={(e) => setReasonText(e.target.value)}
+                  required
+                />
+                <div className="form-hint">
+                  Tối thiểu 10 ký tự ({reasonText.trim().length}/10).
+                </div>
+              </div>
+
+              <div className="form-group">
+                <label className="form-label">
+                  Ảnh minh chứng tham gia (JPG/PNG/WEBP, tối đa 3 ảnh, mỗi ảnh ≤ 5MB){' '}
+                  <span className="required">*</span>
+                </label>
+                <label
+                  style={{
+                    display: 'block',
+                    padding: '20px',
+                    border: '1.5px dashed var(--color-border-rose)',
+                    borderRadius: 'var(--radius-lg)',
+                    background: 'var(--color-bg-rose)',
+                    textAlign: 'center',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <div style={{ fontWeight: 700, color: 'var(--color-primary)', marginBottom: 4 }}>
+                    Bấm để chọn ảnh minh chứng từ máy
+                  </div>
+                  <div style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
+                    Ảnh chụp tại hội trường, thẻ sinh viên hoặc xác nhận Ban Tổ Chức
+                  </div>
+                  <input
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    multiple
+                    style={{ display: 'none' }}
+                    onChange={handleFileChange}
+                  />
+                </label>
+
+                {files.length > 0 && (
+                  <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginTop: 14 }}>
+                    {files.map((item, idx) => (
+                      <div
+                        key={item.previewUrl}
+                        style={{
+                          position: 'relative',
+                          width: 96,
+                          height: 96,
+                          borderRadius: 'var(--radius-md)',
+                          overflow: 'hidden',
+                          border: '1px solid var(--color-border)',
+                        }}
+                      >
+                        <img
+                          src={item.previewUrl}
+                          alt={item.name}
+                          style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                        />
+                        <button
+                          type="button"
+                          aria-label={`Xóa ảnh ${item.name}`}
+                          onClick={() => removeFile(idx)}
+                          style={{
+                            position: 'absolute',
+                            top: 4,
+                            right: 4,
+                            width: 22,
+                            height: 22,
+                            borderRadius: '50%',
+                            background: 'rgba(24,24,27,0.75)',
+                            color: '#FFFFFF',
+                            fontSize: 14,
+                            lineHeight: 1,
+                          }}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={submitting || !makeupWindow.allowed}
+                >
+                  {submitting ? 'Đang gửi hồ sơ...' : 'Gửi yêu cầu điểm danh bù'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : (
+        <div className="card">
+          <div className="card-header" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <h3 style={{ fontSize: 16, margin: 0 }}>Lịch sử yêu cầu điểm danh bù</h3>
+            <span className="badge badge-neutral">{filteredHistory.length} yêu cầu</span>
+          </div>
+          <div
+            className="card-body"
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+              borderBottom: '1px solid var(--color-border)',
+            }}
+          >
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+              <select
+                className="form-select"
+                style={{ width: 150 }}
+                aria-label="Lọc trạng thái đơn bù"
+                value={historyStatus}
+                onChange={(e) => {
+                  setHistoryStatus(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">Mọi trạng thái</option>
+                <option value="APPROVED">Đã duyệt</option>
+                <option value="PENDING_REVIEW">Chờ duyệt</option>
+                <option value="REJECTED">Từ chối</option>
+              </select>
+              <MonthYearFilter
+                month={historyMonth}
+                year={historyYear}
+                years={availableMakeupYears}
+                onMonthChange={(v) => {
+                  setHistoryMonth(v);
+                  setPage(1);
+                }}
+                onYearChange={(v) => {
+                  setHistoryYear(v);
+                  setPage(1);
+                }}
+              />
+            </div>
+            <input
+              type="text"
+              className="form-input"
+              style={{ maxWidth: 250 }}
+              placeholder="Tìm tên sự kiện, lý do..."
+              value={historySearch}
+              onChange={(e) => {
+                setHistorySearch(e.target.value);
+                setPage(1);
+              }}
+            />
+          </div>
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Sự kiện</th>
+                  <th>Lượt</th>
+                  <th>Ngày gửi</th>
+                  <th>Trạng thái</th>
+                  <th style={{ textAlign: 'right' }}>Thao tác</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pagedHistory.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
+                      Bạn chưa gửi yêu cầu điểm danh bù nào.
+                    </td>
+                  </tr>
+                ) : (
+                  pagedHistory.map((row) => (
+                    <tr key={row.id}>
+                      <td>
+                        <div style={{ fontWeight: 700 }}>{row.title}</div>
+                        <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>
+                          {row.location}
+                        </div>
+                      </td>
+                      <td>
+                        <span className="badge badge-neutral">{row.checkLabel}</span>
+                      </td>
+                      <td>{row.date}</td>
+                      <td>
+                        <span className={`badge ${row.statusBadge}`}>{row.status}</span>
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => setModalDetail(row)}
+                        >
+                          Xem chi tiết
+                        </button>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+          <Pagination
+            page={page}
+            totalItems={filteredHistory.length}
+            pageSize={PAGE_SIZE}
+            onPageChange={setPage}
+            itemLabel="yêu cầu"
+          />
+        </div>
+      )}
+
+      <Modal
+        open={Boolean(modalDetail)}
+        onClose={() => setModalDetail(null)}
+        title={modalDetail?.title || 'Chi tiết yêu cầu'}
+        subtitle={modalDetail?.location}
+        maxWidth={540}
+        footer={
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => setModalDetail(null)}>
+            Đóng
+          </button>
+        }
+      >
+        {modalDetail && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12, fontSize: 14 }}>
+            <div>
+              <strong>Lượt thiếu:</strong> {modalDetail.checkLabel} • <strong>Ngày gửi:</strong>{' '}
+              {modalDetail.date}
+            </div>
+            <div>
+              <strong>Trạng thái:</strong>{' '}
+              <span className={`badge ${modalDetail.statusBadge}`}>{modalDetail.status}</span>
+            </div>
+            <div>
+              <strong>Lý do sinh viên:</strong>
+              <p style={{ color: 'var(--color-text-secondary)', marginTop: 4 }}>{modalDetail.reason}</p>
+            </div>
+            {modalDetail.evidences.length > 0 && (
+              <div>
+                <strong>Ảnh minh chứng đính kèm ({modalDetail.evidences.length}):</strong>
+                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', justifyContent: 'center', marginTop: 10 }}>
+                  {modalDetail.evidences.map((img) => (
+                    <button
+                      key={img.id}
+                      type="button"
+                      onClick={() =>
+                        KmaApi.openProtectedMedia(img.image_url).catch(() =>
+                          toast.error('Không thể mở ảnh minh chứng.')
+                        )
+                      }
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        padding: 4,
+                        background: 'var(--color-bg-muted)',
+                        cursor: 'pointer',
+                        width: 150,
+                        height: 150,
+                        borderRadius: 'var(--radius-md)',
+                        overflow: 'hidden',
+                        border: '1px solid var(--color-border)',
+                      }}
+                    >
+                      <ProtectedImage
+                        src={img.image_url}
+                        alt={img.file_name || 'Ảnh minh chứng'}
+                        style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', display: 'block', margin: '0 auto' }}
+                      />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div>
+              <strong>Phản hồi xử lý ({modalDetail.reviewer}):</strong>
+              <p style={{ color: 'var(--color-text-secondary)', marginTop: 4 }}>
+                {modalDetail.reviewNote}
+              </p>
+            </div>
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}

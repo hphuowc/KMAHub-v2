@@ -1,0 +1,241 @@
+import { useState, useEffect, useMemo, useCallback } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { useFeedback } from '../../context/FeedbackContext.jsx';
+import { KmaApi } from '../../core/api.js';
+import { formatEventTimeRange } from '../../core/dataStore.js';
+import Pagination from '../../components/Pagination.jsx';
+
+const PAGE_SIZE = 6;
+
+export default function MyEventsPage() {
+  const { toast, confirm } = useFeedback();
+  const navigate = useNavigate();
+
+  const [myEvents, setMyEvents] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [page, setPage] = useState(1);
+
+  const loadMyEvents = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await KmaApi.get('/events?registered_only=true');
+      if (Array.isArray(res)) {
+        setMyEvents(res);
+      }
+    } catch (err) {
+      toast.error(err.message || 'Không thể tải danh sách sự kiện đã đăng ký.');
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    document.title = 'Sự kiện của tôi — KMA Hub';
+    loadMyEvents();
+  }, [loadMyEvents]);
+
+  const counts = useMemo(
+    () => ({
+      all: myEvents.length,
+      ongoing: myEvents.filter((e) => e.status === 'ongoing').length,
+      upcoming: myEvents.filter((e) => e.status === 'upcoming').length,
+      ended: myEvents.filter((e) => e.status === 'ended').length,
+    }),
+    [myEvents]
+  );
+
+  const filtered = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return myEvents.filter((ev) => {
+      const matchStatus = statusFilter === 'all' || ev.status === statusFilter;
+      const matchSearch =
+        !q ||
+        (ev.title || '').toLowerCase().includes(q) ||
+        (ev.location_name || '').toLowerCase().includes(q);
+      return matchStatus && matchSearch;
+    });
+  }, [myEvents, statusFilter, searchTerm]);
+
+  const paged = useMemo(() => {
+    const start = (page - 1) * PAGE_SIZE;
+    return filtered.slice(start, start + PAGE_SIZE);
+  }, [filtered, page]);
+
+  const handleCancelRegistration = async (ev) => {
+    const ok = await confirm({
+      title: 'Hủy đăng ký sự kiện',
+      message: `Bạn có chắc muốn hủy đăng ký tham gia "${ev.title}"? Chỗ ngồi sẽ được trả lại cho sinh viên khác.`,
+      confirmText: 'Hủy đăng ký',
+      danger: true,
+    });
+    if (!ok) return;
+
+    try {
+      const res = await KmaApi.del(`/events/${encodeURIComponent(ev.id)}/register`);
+      setMyEvents((prev) => prev.filter((item) => item.id !== ev.id));
+      toast.success(res?.message || `Đã hủy đăng ký sự kiện "${ev.title}".`);
+    } catch (err) {
+      toast.error(err.message || 'Không thể hủy đăng ký sự kiện.');
+    }
+  };
+
+  const renderStatusBadge = (status) => {
+    if (status === 'ongoing') return <span className="badge badge-success">Đang diễn ra</span>;
+    if (status === 'ended') return <span className="badge badge-neutral">Đã kết thúc</span>;
+    return <span className="badge badge-primary">Sắp diễn ra</span>;
+  };
+
+  return (
+    <div style={{ maxWidth: 1120, margin: '0 auto' }}>
+      <div className="section-header" style={{ flexWrap: 'wrap', gap: 12 }}>
+        <h1 className="section-title" style={{ margin: 0 }}>Sự kiện của tôi</h1>
+        <Link to="/student/home" className="btn btn-primary btn-sm">
+          + Khám phá thêm sự kiện
+        </Link>
+      </div>
+
+      <div className="card" style={{ marginBottom: 20 }}>
+        <div
+          className="card-body"
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div className="filter-tabs">
+            {[
+              { key: 'all', label: `Tất cả (${counts.all})` },
+              { key: 'ongoing', label: `Đang diễn ra (${counts.ongoing})` },
+              { key: 'upcoming', label: `Sắp diễn ra (${counts.upcoming})` },
+              { key: 'ended', label: `Đã kết thúc (${counts.ended})` },
+            ].map((t) => (
+              <button
+                key={t.key}
+                type="button"
+                className={`filter-tab${statusFilter === t.key ? ' active' : ''}`}
+                onClick={() => {
+                  setStatusFilter(t.key);
+                  setPage(1);
+                }}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+          <input
+            type="text"
+            className="form-input"
+            style={{ maxWidth: 280 }}
+            placeholder="Tìm theo tên sự kiện, địa điểm..."
+            value={searchTerm}
+            onChange={(e) => {
+              setSearchTerm(e.target.value);
+              setPage(1);
+            }}
+          />
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <table>
+            <thead>
+              <tr>
+                <th>Sự kiện</th>
+                <th>Thời gian</th>
+                <th>Điểm RL</th>
+                <th>Trạng thái</th>
+                <th style={{ textAlign: 'right' }}>Thao tác</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
+                    Đang tải danh sách sự kiện của bạn...
+                  </td>
+                </tr>
+              ) : paged.length === 0 ? (
+                <tr>
+                  <td colSpan={5} style={{ textAlign: 'center', padding: 36, color: 'var(--color-text-muted)' }}>
+                    Bạn chưa đăng ký sự kiện nào phù hợp.{' '}
+                    <Link to="/student/home" className="action-link">
+                      Khám phá sự kiện ngay
+                    </Link>
+                  </td>
+                </tr>
+              ) : (
+                paged.map((ev) => (
+                  <tr key={ev.id}>
+                    <td>
+                      <Link
+                        to={`/student/events/${encodeURIComponent(ev.id)}`}
+                        state={{ from: 'my-events' }}
+                        style={{ fontWeight: 700, color: 'var(--color-text-primary)' }}
+                      >
+                        {ev.title}
+                      </Link>
+                      <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)', marginTop: 2 }}>
+                        {ev.location_name}
+                      </div>
+                    </td>
+                    <td style={{ whiteSpace: 'nowrap' }}>
+                      {formatEventTimeRange(ev.start_time, ev.end_time)}
+                    </td>
+                    <td>
+                      <span className="badge badge-warning">+{ev.drl_points} ĐRL</span>
+                    </td>
+                    <td>{renderStatusBadge(ev.status)}</td>
+                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <div style={{ display: 'inline-flex', gap: 8 }}>
+                        <Link
+                          to={`/student/events/${encodeURIComponent(ev.id)}`}
+                          state={{ from: 'my-events' }}
+                          className="btn btn-ghost btn-sm"
+                        >
+                          Chi tiết
+                        </Link>
+                        {ev.status === 'ongoing' && (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() =>
+                              navigate(`/student/attendance?event_id=${encodeURIComponent(ev.id)}`)
+                            }
+                          >
+                            Điểm danh
+                          </button>
+                        )}
+                        {ev.status === 'upcoming' && ev.registration_open && (
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            onClick={() => handleCancelRegistration(ev)}
+                          >
+                            Hủy đăng ký
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+        <Pagination
+          page={page}
+          totalItems={filtered.length}
+          pageSize={PAGE_SIZE}
+          onPageChange={setPage}
+          itemLabel="sự kiện"
+        />
+      </div>
+    </div>
+  );
+}

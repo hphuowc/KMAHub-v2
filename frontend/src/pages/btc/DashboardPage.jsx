@@ -1,0 +1,212 @@
+import { useState, useEffect, useCallback } from 'react';
+import { Link } from 'react-router-dom';
+import { KmaApi } from '../../core/api.js';
+import { formatEventTimeRange } from '../../core/dataStore.js';
+import { useAuth } from '../../context/AuthContext.jsx';
+import { useFeedback } from '../../context/FeedbackContext.jsx';
+
+export default function DashboardPage() {
+  const { user } = useAuth();
+  const { toast } = useFeedback();
+
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  const loadDashboard = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await KmaApi.get('/btc/dashboard');
+      setData(res);
+    } catch (err) {
+      toast.error(err.message || 'Không thể tải dữ liệu tổng quan BTC.');
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    document.title = 'Tổng quan Ban Tổ Chức — KMA Hub';
+    loadDashboard();
+  }, [loadDashboard]);
+
+  const events = Array.isArray(data?.events) ? data.events : [];
+  const activeEvent = events.find((e) => e.status === 'ongoing') || events[0] || null;
+
+  return (
+    <>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'flex-start',
+          marginBottom: 24,
+          flexWrap: 'wrap',
+          gap: 12,
+        }}
+      >
+        <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', margin: 0 }}>
+          Xin chào, {user.userName || 'Ban Tổ Chức'}!
+        </h1>
+        <div style={{ display: 'flex', gap: 10 }}>
+          <Link to="/btc/attendance" className="btn btn-outline btn-sm">
+            Duyệt điểm danh bù ({data?.pending_makeups ?? 0})
+          </Link>
+          <Link to="/btc/event-create" className="btn btn-primary btn-sm">
+            + Tạo sự kiện mới
+          </Link>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 28 }}>
+        <div className="stat-card">
+          <div className="stat-label">Sự kiện đang quản lý</div>
+          <div className="stat-value">{loading ? '—' : data?.total_events ?? 0}</div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label">Đang diễn ra / Sắp tới</div>
+          <div className="stat-value text-primary">
+            {loading ? '—' : `${data?.ongoing_events ?? 0} / ${data?.upcoming_events ?? 0}`}
+          </div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label">Tổng lượt đăng ký</div>
+          <div className="stat-value">
+            {loading ? '—' : (data?.total_registrants ?? 0).toLocaleString('vi-VN')}
+          </div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label">Đã hoàn tất điểm danh</div>
+          <div className="stat-value" style={{ color: 'var(--color-success)' }}>
+            {loading ? '—' : (data?.valid_attendances ?? 0).toLocaleString('vi-VN')}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-3 gap-8">
+        <div className="card" style={{ gridColumn: 'span 2' }}>
+          <div className="card-header">
+            <h3 style={{ fontSize: 16, margin: 0 }}>Lịch trình điều hành sự kiện</h3>
+            <Link to="/btc/events" className="action-link" style={{ fontSize: 13 }}>
+              Quản lý tất cả →
+            </Link>
+          </div>
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Sự kiện</th>
+                  <th>Đăng ký</th>
+                  <th>Trạng thái</th>
+                  <th style={{ textAlign: 'right' }}>Điều hành</th>
+                </tr>
+              </thead>
+              <tbody>
+                {loading ? (
+                  <tr>
+                    <td colSpan={4} style={{ textAlign: 'center', padding: 28, color: 'var(--color-text-muted)' }}>
+                      Đang tải dữ liệu sự kiện...
+                    </td>
+                  </tr>
+                ) : events.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} style={{ textAlign: 'center', padding: 28, color: 'var(--color-text-muted)' }}>
+                      Đơn vị chưa có sự kiện nào. Hãy tạo sự kiện đầu tiên!
+                    </td>
+                  </tr>
+                ) : (
+                  events.slice(0, 6).map((ev) => (
+                    <tr key={ev.id}>
+                      <td>
+                        <div style={{ fontWeight: 700 }}>{ev.title}</div>
+                        <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>
+                          {formatEventTimeRange(ev.start_time, ev.end_time)} • {ev.location_name}
+                        </div>
+                      </td>
+                      <td>
+                        <strong>{ev.current_seats || 0}</strong> / {ev.max_seats || 100}
+                      </td>
+                      <td>
+                        <span
+                          className={`badge ${
+                            ev.moderation_status === 'locked'
+                              ? 'badge-error'
+                              : ev.status === 'ongoing'
+                              ? 'badge-success'
+                              : ev.status === 'ended'
+                              ? 'badge-neutral'
+                              : 'badge-primary'
+                          }`}
+                        >
+                          {ev.moderation_status === 'locked'
+                            ? 'Admin khóa'
+                            : ev.status === 'ongoing'
+                            ? 'Đang diễn ra'
+                            : ev.status === 'ended'
+                            ? 'Đã kết thúc'
+                            : 'Sắp diễn ra'}
+                        </span>
+                      </td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        <Link
+                          to={`/btc/attendance?event=${encodeURIComponent(ev.id)}`}
+                          className="btn btn-outline btn-sm"
+                        >
+                          Điểm danh
+                        </Link>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {activeEvent && (
+          <div className="card">
+            <div className="card-header">
+              <h3 style={{ fontSize: 16, margin: 0 }}>Sự kiện tâm điểm</h3>
+            </div>
+            <div className="card-body">
+              <div
+                style={{
+                  background: 'var(--color-sidebar)',
+                  borderBottom: '3px solid var(--color-gold)',
+                  height: 110,
+                  borderRadius: 'var(--radius-md)',
+                  marginBottom: 14,
+                  padding: 14,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'space-between',
+                  color: '#FFFFFF',
+                }}
+              >
+                <span className="badge badge-warning" style={{ alignSelf: 'flex-start' }}>
+                  +{activeEvent.drl_points} ĐRL
+                </span>
+                <div style={{ fontSize: 13, opacity: 0.9 }}>{activeEvent.location_name}</div>
+              </div>
+              <h4 style={{ fontSize: 16, marginBottom: 6 }}>{activeEvent.title}</h4>
+              <div style={{ fontSize: 13, color: 'var(--color-text-muted)', marginBottom: 14 }}>
+                {formatEventTimeRange(activeEvent.start_time, activeEvent.end_time)} •{' '}
+                {activeEvent.current_seats}/{activeEvent.max_seats} SV đăng ký
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <Link
+                  to={`/btc/attendance?event=${encodeURIComponent(activeEvent.id)}`}
+                  className="btn btn-primary btn-block btn-sm"
+                >
+                  Quản lý phiên điểm danh
+                </Link>
+                <Link to="/btc/reports" className="btn btn-outline btn-block btn-sm">
+                  Xem báo cáo chuyên sâu
+                </Link>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}

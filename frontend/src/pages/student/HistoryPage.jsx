@@ -1,0 +1,345 @@
+import { useState, useEffect, useMemo, useCallback } from 'react';
+import { Link } from 'react-router-dom';
+import { KmaApi } from '../../core/api.js';
+import { formatShortDate, formatTimeOnly, deriveSemester } from '../../core/dataStore.js';
+import { useAuth } from '../../context/AuthContext.jsx';
+import { useFeedback } from '../../context/FeedbackContext.jsx';
+import Pagination from '../../components/Pagination.jsx';
+import MonthYearFilter, {
+  extractAvailableYears,
+  matchesMonthYear,
+} from '../../components/MonthYearFilter.jsx';
+
+const PAGE_SIZE = 6;
+
+export default function HistoryPage() {
+  const { user } = useAuth();
+  const { toast } = useFeedback();
+
+  const [rows, setRows] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [semesterFilter, setSemesterFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [monthFilter, setMonthFilter] = useState('');
+  const [yearFilter, setYearFilter] = useState('');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [page, setPage] = useState(1);
+
+  const loadHistory = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await KmaApi.get('/attendance/my-summary');
+      if (Array.isArray(data)) {
+        setRows(
+          data.map((item) => {
+            const latestLog = item.checkout || item.checkin;
+            const gpsText = latestLog
+              ? latestLog.gps_valid
+                ? `Trong ${latestLog.distance_meters}m`
+                : `Lệch ${latestLog.distance_meters}m / ${item.radius_meters}m`
+              : '—';
+            const faceText = latestLog
+              ? latestLog.face_valid
+                ? `Khớp ${latestLog.face_match_percent}%`
+                : `${latestLog.face_match_percent}% (Chưa đạt)`
+              : '—';
+
+            return {
+              id: item.event_id,
+              title: item.title,
+              location: item.location_name || 'Học viện KMA',
+              startTimeRaw: item.start_time,
+              date: formatShortDate(item.start_time),
+              semester: deriveSemester(item.start_time),
+              checkinAt: item.checkin ? formatTimeOnly(item.checkin.checked_at) : '—',
+              checkoutAt: item.checkout ? formatTimeOnly(item.checkout.checked_at) : '—',
+              gps: gpsText,
+              gpsKind: latestLog?.gps_valid ? 'success' : 'warning',
+              face: faceText,
+              faceKind: latestLog?.face_valid ? 'success' : 'error',
+              drl: item.earned_drl || 0,
+              status: item.status,
+              statusLabel: item.status_label,
+            };
+          })
+        );
+      }
+    } catch (err) {
+      toast.error(err.message || 'Không thể tải lịch sử điểm danh từ CSDL.');
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    document.title = 'Lịch sử điểm danh & Điểm rèn luyện — KMA Hub';
+    loadHistory();
+  }, [loadHistory]);
+
+  const semesters = useMemo(() => {
+    const unique = new Set(rows.map((r) => r.semester).filter(Boolean));
+    return Array.from(unique);
+  }, [rows]);
+
+  const availableYears = useMemo(
+    () => extractAvailableYears(rows, (r) => r.startTimeRaw),
+    [rows]
+  );
+
+  const filtered = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    return rows.filter((r) => {
+      const semOk = semesterFilter === 'all' || r.semester === semesterFilter;
+      const stOk = statusFilter === 'all' || r.status === statusFilter;
+      const dateOk = matchesMonthYear(r.startTimeRaw, monthFilter, yearFilter);
+      const qOk =
+        !q ||
+        (r.title || '').toLowerCase().includes(q) ||
+        (r.location || '').toLowerCase().includes(q);
+      return semOk && stOk && dateOk && qOk;
+    });
+  }, [rows, semesterFilter, statusFilter, monthFilter, yearFilter, searchTerm]);
+
+  const paged = useMemo(() => {
+    const start = (page - 1) * PAGE_SIZE;
+    return filtered.slice(start, start + PAGE_SIZE);
+  }, [filtered, page]);
+
+  const totalDrl = useMemo(
+    () => filtered.reduce((acc, item) => acc + (item.status === 'valid' ? item.drl : 0), 0),
+    [filtered]
+  );
+  const validCount = filtered.filter((r) => r.status === 'valid').length;
+  const pendingCount = filtered.filter((r) => r.status !== 'valid').length;
+
+  return (
+    <div className="history-page" style={{ maxWidth: 1140, margin: '0 auto' }}>
+      <div className="section-header" style={{ flexWrap: 'wrap', gap: 12 }}>
+        <h1 className="section-title" style={{ margin: 0 }}>Lịch sử điểm danh &amp; Điểm rèn luyện</h1>
+        <div style={{ display: 'flex', gap: 10 }}>
+          <Link to="/student/account" className="btn btn-outline btn-sm">
+            Hồ sơ cá nhân
+          </Link>
+          <Link to="/student/makeup" className="btn btn-primary btn-sm">
+            Gửi điểm danh bù
+          </Link>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 24 }}>
+        <div className="stat-card">
+          <div className="stat-label">Tổng ĐRL tích lũy</div>
+          <div className="stat-value text-primary">+{totalDrl}</div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label">Sự kiện hợp lệ</div>
+          <div className="stat-value" style={{ color: 'var(--color-success)' }}>
+            {validCount}
+          </div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label">Cần xử lý / Chờ duyệt</div>
+          <div className="stat-value" style={{ color: 'var(--color-warning)' }}>
+            {pendingCount}
+          </div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label">Mã sinh viên</div>
+          <div className="stat-value" style={{ fontSize: 22 }}>
+            {user.userId || '—'}
+          </div>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginBottom: 20 }}>
+        <div
+          className="card-body"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <div className="filter-tabs">
+              {[
+                { key: 'all', label: 'Tất cả' },
+                { key: 'valid', label: 'Hợp lệ' },
+                { key: 'pending', label: 'Chờ duyệt bù' },
+                { key: 'incomplete', label: 'Thiếu lượt' },
+              ].map((t) => (
+                <button
+                  key={t.key}
+                  type="button"
+                  className={`filter-tab${statusFilter === t.key ? ' active' : ''}`}
+                  onClick={() => {
+                    setStatusFilter(t.key);
+                    setPage(1);
+                  }}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            <input
+              type="text"
+              className="form-input"
+              style={{ width: 260, maxWidth: '100%' }}
+              placeholder="Tìm tên sự kiện, hội trường..."
+              value={searchTerm}
+              onChange={(e) => {
+                setSearchTerm(e.target.value);
+                setPage(1);
+              }}
+            />
+          </div>
+
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+            <select
+              className="form-select"
+              style={{ width: 190 }}
+              aria-label="Lọc theo học kỳ"
+              value={semesterFilter}
+              onChange={(e) => {
+                setSemesterFilter(e.target.value);
+                setPage(1);
+              }}
+            >
+              <option value="all">Tất cả học kỳ</option>
+              {semesters.map((sem) => (
+                <option key={sem} value={sem}>
+                  {sem}
+                </option>
+              ))}
+            </select>
+
+            <MonthYearFilter
+              month={monthFilter}
+              year={yearFilter}
+              years={availableYears}
+              onMonthChange={(v) => {
+                setMonthFilter(v);
+                setPage(1);
+              }}
+              onYearChange={(v) => {
+                setYearFilter(v);
+                setPage(1);
+              }}
+            />
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <table>
+            <thead>
+              <tr>
+                <th>Sự kiện</th>
+                <th>Học kỳ / Ngày</th>
+                <th>Check-in</th>
+                <th>Check-out</th>
+                <th>GPS &amp; Khuôn mặt</th>
+                <th>ĐRL</th>
+                <th>Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                <tr>
+                  <td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
+                    Đang tải dữ liệu điểm danh...
+                  </td>
+                </tr>
+              ) : paged.length === 0 ? (
+                <tr>
+                  <td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
+                    Chưa có dữ liệu điểm danh nào phù hợp bộ lọc.
+                  </td>
+                </tr>
+              ) : (
+                paged.map((r) => (
+                  <tr key={r.id}>
+                    <td>
+                      <div style={{ fontWeight: 700 }}>{r.title}</div>
+                      <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>{r.location}</div>
+                    </td>
+                    <td>
+                      <div>{r.date}</div>
+                      <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>{r.semester}</div>
+                    </td>
+                    <td>
+                      <strong
+                        style={{
+                          color: r.checkinAt === '—' ? 'var(--color-error)' : 'var(--color-text-primary)',
+                        }}
+                      >
+                        {r.checkinAt}
+                      </strong>
+                    </td>
+                    <td>
+                      <strong
+                        style={{
+                          color: r.checkoutAt === '—' ? 'var(--color-text-muted)' : 'var(--color-text-primary)',
+                        }}
+                      >
+                        {r.checkoutAt}
+                      </strong>
+                    </td>
+                    <td>
+                      <div
+                        style={{
+                          fontSize: 13,
+                          fontWeight: 600,
+                          color:
+                            r.gpsKind === 'success' ? 'var(--color-success)' : 'var(--color-warning)',
+                        }}
+                      >
+                        GPS: {r.gps}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 12.5,
+                          color:
+                            r.faceKind === 'success' ? 'var(--color-success)' : 'var(--color-error)',
+                        }}
+                      >
+                        Face: {r.face}
+                      </div>
+                    </td>
+                    <td>
+                      <span className={`badge ${r.drl > 0 ? 'badge-success' : 'badge-neutral'}`}>
+                        {r.drl > 0 ? `+${r.drl} ĐRL` : '0 ĐRL'}
+                      </span>
+                    </td>
+                    <td>
+                      <span
+                        className={`badge ${
+                          r.status === 'valid'
+                            ? 'badge-success'
+                            : r.status === 'pending'
+                            ? 'badge-warning'
+                            : 'badge-error'
+                        }`}
+                      >
+                        {r.statusLabel}
+                      </span>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+        <Pagination
+          page={page}
+          totalItems={filtered.length}
+          pageSize={PAGE_SIZE}
+          onPageChange={setPage}
+          itemLabel="sự kiện"
+        />
+      </div>
+    </div>
+  );
+}

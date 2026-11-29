@@ -1,0 +1,354 @@
+import { useState, useEffect, useCallback } from 'react';
+import { KmaApi } from '../../core/api.js';
+import { useFeedback } from '../../context/FeedbackContext.jsx';
+import Modal from '../../components/Modal.jsx';
+
+export default function CategoriesPage() {
+  const { toast, confirm } = useFeedback();
+
+  const [categories, setCategories] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingId, setEditingId] = useState(null);
+  const [form, setForm] = useState({
+    code: '',
+    name: '',
+    slug: 'hoithao',
+    desc: '',
+    minDrl: '5',
+    maxDrl: '10',
+    active: true,
+  });
+
+  const loadCategories = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await KmaApi.get('/admin/categories');
+      if (Array.isArray(res)) setCategories(res);
+    } catch (err) {
+      toast.error(err.message || 'Không thể tải danh mục sự kiện.');
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    document.title = 'Danh mục sự kiện Admin — KMA Hub';
+    loadCategories();
+  }, [loadCategories]);
+
+  const openCreate = () => {
+    setEditingId(null);
+    setForm({
+      code: '',
+      name: '',
+      slug: 'hoithao',
+      desc: '',
+      minDrl: '5',
+      maxDrl: '10',
+      active: true,
+    });
+    setModalOpen(true);
+  };
+
+  const openEdit = (c) => {
+    setEditingId(c.id);
+    setForm({
+      code: c.code,
+      name: c.name,
+      slug: c.slug || 'hoithao',
+      desc: c.description || '',
+      minDrl: String(c.min_drl ?? 5),
+      maxDrl: String(c.max_drl ?? 10),
+      active: c.is_active !== false,
+    });
+    setModalOpen(true);
+  };
+
+  const handleSave = async (e) => {
+    e.preventDefault();
+    const minD = Number(form.minDrl) || 4;
+    const maxD = Number(form.maxDrl) || minD;
+    if (maxD < minD) {
+      toast.error('Điểm RL tối đa không được nhỏ hơn điểm RL tối thiểu.');
+      return;
+    }
+
+    const payload = {
+      code: form.code.trim().toUpperCase(),
+      slug: form.slug,
+      name: form.name.trim(),
+      description: form.desc.trim(),
+      min_drl: minD,
+      max_drl: maxD,
+      is_active: form.active,
+    };
+
+    setSaving(true);
+    try {
+      if (editingId) {
+        await KmaApi.put(`/admin/categories/${editingId}`, payload);
+        toast.success('Đã cập nhật danh mục sự kiện vào CSDL.');
+      } else {
+        await KmaApi.post('/admin/categories', payload);
+        toast.success('Đã thêm danh mục sự kiện mới vào CSDL.');
+      }
+      setModalOpen(false);
+      await loadCategories();
+    } catch (err) {
+      toast.error(err.message || 'Không thể lưu danh mục sự kiện.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async (c) => {
+    const ok = await confirm({
+      title: 'Xóa danh mục sự kiện',
+      message: `Bạn có chắc chắn muốn xóa danh mục "${c.name}" (${c.code}) khỏi CSDL?`,
+      confirmText: 'Xóa danh mục',
+      danger: true,
+    });
+    if (!ok) return;
+
+    try {
+      const res = await KmaApi.del(`/admin/categories/${c.id}`);
+      setCategories((prev) => prev.filter((item) => item.id !== c.id));
+      toast.success(res?.message || `Đã xóa danh mục "${c.name}".`);
+    } catch (err) {
+      toast.error(err.message || 'Không thể xóa danh mục sự kiện.');
+    }
+  };
+
+  const totalEventsInCats = categories.reduce((acc, c) => acc + (c.event_count || 0), 0);
+
+  return (
+    <>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'flex-start',
+          marginBottom: 24,
+          flexWrap: 'wrap',
+          gap: 12,
+        }}
+      >
+        <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', margin: 0 }}>
+          Danh mục sự kiện &amp; Khung ĐRL
+        </h1>
+        <button type="button" className="btn btn-primary btn-sm" onClick={openCreate}>
+          + Thêm danh mục
+        </button>
+      </div>
+
+      <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 24 }}>
+        <div className="stat-card">
+          <div className="stat-label">Tổng nhóm danh mục</div>
+          <div className="stat-value">{categories.length}</div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label">Đang kích hoạt</div>
+          <div className="stat-value" style={{ color: 'var(--color-success)' }}>
+            {categories.filter((c) => c.is_active !== false).length}
+          </div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label">Sự kiện toàn trường</div>
+          <div className="stat-value text-primary">{totalEventsInCats}</div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-label">Đồng bộ với form BTC</div>
+          <div className="stat-value" style={{ color: 'var(--color-accent)', fontSize: 22 }}>
+            Trực tiếp
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <table>
+            <thead>
+              <tr>
+                <th>Mã danh mục</th>
+                <th>Tên danh mục &amp; Mô tả</th>
+                <th>Khung ĐRL</th>
+                <th>Sự kiện</th>
+                <th>Trạng thái</th>
+                <th style={{ textAlign: 'right' }}>Thao tác</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading ? (
+                <tr>
+                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
+                    Đang tải danh mục sự kiện...
+                  </td>
+                </tr>
+              ) : (
+                categories.map((c) => {
+                  const drlLabel =
+                    c.min_drl === c.max_drl ? `+${c.min_drl} ĐRL` : `+${c.min_drl} đến +${c.max_drl} ĐRL`;
+                  return (
+                    <tr key={c.id}>
+                      <td style={{ fontWeight: 700, color: 'var(--color-primary)', whiteSpace: 'nowrap' }}>
+                        {c.code}
+                      </td>
+                      <td>
+                        <div style={{ fontWeight: 700 }}>{c.name}</div>
+                        <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>{c.description}</div>
+                      </td>
+                      <td>
+                        <span className="badge badge-success">{drlLabel}</span>
+                      </td>
+                      <td>{c.event_count || 0}</td>
+                      <td>
+                        <span className={`badge ${c.is_active !== false ? 'badge-success' : 'badge-neutral'}`}>
+                          {c.is_active !== false ? 'Đang áp dụng' : 'Đang ẩn'}
+                        </span>
+                      </td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        <div style={{ display: 'inline-flex', gap: 6 }}>
+                          <button type="button" className="btn btn-ghost btn-sm" onClick={() => openEdit(c)}>
+                            Sửa
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            onClick={() => handleDelete(c)}
+                          >
+                            Xóa
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <Modal
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        title={editingId ? 'Chỉnh sửa danh mục sự kiện' : 'Thêm danh mục sự kiện mới'}
+        maxWidth={500}
+      >
+        <form onSubmit={handleSave}>
+          <div className="grid grid-cols-2 gap-4">
+            <div className="form-group">
+              <label className="form-label" htmlFor="catCode">
+                Mã danh mục <span className="required">*</span>
+              </label>
+              <input
+                id="catCode"
+                type="text"
+                className="form-input"
+                placeholder="DM-HOITHAO"
+                value={form.code}
+                onChange={(e) => setForm((f) => ({ ...f, code: e.target.value }))}
+                required
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label" htmlFor="catSlug">
+                Nhóm bộ lọc sinh viên
+              </label>
+              <select
+                id="catSlug"
+                className="form-select"
+                value={form.slug}
+                onChange={(e) => setForm((f) => ({ ...f, slug: e.target.value }))}
+              >
+                <option value="hoithao">Hội thảo khoa học</option>
+                <option value="kynang">Kỹ năng mềm</option>
+                <option value="tinhnguyen">Tình nguyện KMA</option>
+                <option value="vanhoa">Văn hóa &amp; Thể thao</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="form-group">
+            <label className="form-label" htmlFor="catName">
+              Tên danh mục <span className="required">*</span>
+            </label>
+            <input
+              id="catName"
+              type="text"
+              className="form-input"
+              value={form.name}
+              onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+              required
+            />
+          </div>
+
+          <div className="form-group">
+            <label className="form-label" htmlFor="catDesc">
+              Mô tả phạm vi hoạt động
+            </label>
+            <textarea
+              id="catDesc"
+              className="form-input"
+              rows={3}
+              value={form.desc}
+              onChange={(e) => setForm((f) => ({ ...f, desc: e.target.value }))}
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-4">
+            <div className="form-group">
+              <label className="form-label" htmlFor="catMin">
+                ĐRL tối thiểu
+              </label>
+              <input
+                id="catMin"
+                type="number"
+                min={1}
+                max={25}
+                className="form-input"
+                value={form.minDrl}
+                onChange={(e) => setForm((f) => ({ ...f, minDrl: e.target.value }))}
+              />
+            </div>
+            <div className="form-group">
+              <label className="form-label" htmlFor="catMax">
+                ĐRL tối đa
+              </label>
+              <input
+                id="catMax"
+                type="number"
+                min={1}
+                max={25}
+                className="form-input"
+                value={form.maxDrl}
+                onChange={(e) => setForm((f) => ({ ...f, maxDrl: e.target.value }))}
+              />
+            </div>
+          </div>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16, fontSize: 14 }}>
+            <input
+              type="checkbox"
+              checked={form.active}
+              onChange={(e) => setForm((f) => ({ ...f, active: e.target.checked }))}
+            />
+            Hiển thị danh mục này trên form tạo sự kiện của BTC
+          </label>
+
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setModalOpen(false)}>
+              Hủy
+            </button>
+            <button type="submit" className="btn btn-primary btn-sm" disabled={saving}>
+              {saving ? 'Đang lưu...' : editingId ? 'Lưu cập nhật' : 'Thêm danh mục'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+    </>
+  );
+}

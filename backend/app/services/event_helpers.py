@@ -1,0 +1,403 @@
+"""
+KMA Hub — Shared Event Serialization & Seat/Attendance Count Helpers
+File: backend/app/services/event_helpers.py
+"""
+
+from collections import defaultdict
+from typing import List, Optional, Tuple
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from ..core.time_utils import vn_now
+from ..models.models import (
+    Category,
+    Event,
+    EventAgenda,
+    EventRegistration,
+    Attendance,
+    MakeupRequest,
+    User,
+)
+from ..schemas.schemas import EventResponse, AgendaItemSchema, UserResponse
+
+
+def compute_effective_status(ev: Event, now=None) -> str:
+    """Computes live status (upcoming / ongoing / ended / cancelled) based on Vietnam time (+07:00)."""
+    if ev.status == "cancelled":
+        return "cancelled"
+    ref = now or vn_now()
+    if ref < ev.start_time:
+        return "upcoming"
+    if ev.start_time <= ref <= ev.end_time:
+        return "ongoing"
+    return "ended"
+
+
+def evaluate_admin_event_deletable(db: Session, ev: Event, now=None) -> Tuple[bool, Optional[str]]:
+    """
+    Admin event deletion guard:
+    - Blocks ongoing events (Admin must lock violating live events instead of deleting).
+    - Blocks any event that already has attendance logs or makeup requests (preserves DRL history).
+    - Allows deleting unpublished/upcoming events and empty/demo/locked events with zero attendance/makeup.
+    """
+    effective_status = compute_effective_status(ev, now or vn_now())
+    if effective_status == "ongoing":
+        return False, "Không thể xóa sự kiện đang diễn ra (hãy dùng Tạm khóa nếu phát hiện vi phạm)."
+
+    has_attendance = (
+        db.query(Attendance.id).filter(Attendance.event_id == ev.id).first() is not None
+    )
+    has_makeup = (
+        db.query(MakeupRequest.id).filter(MakeupRequest.event_id == ev.id).first() is not None
+    )
+    if has_attendance or has_makeup:
+        return False, "Không thể xóa sự kiện đã phát sinh dữ liệu điểm danh hoặc đơn điểm danh bù (bảo toàn lịch sử ĐRL)."
+
+    return True, None
+
+
+def count_active_registrations(db: Session, event_id: str) -> int:
+    """Single source of truth for current_seats: COUNT(*) active rows in event_registrations."""
+    return (
+        db.query(func.count(EventRegistration.id))
+        .filter(
+            EventRegistration.event_id == event_id,
+            EventRegistration.status == "registered",
+        )
+        .scalar()
+        or 0
+    )
+
+
+def count_valid_attendees(db: Session, event_id: str, midcheck_enabled: bool = False) -> int:
+    """
+    LOGIC-02 / R2-DEC-04: Counts distinct students who completed BOTH valid CHECKIN
+    AND valid CHECKOUT (plus MIDCHECK if event has `midcheck_enabled=True`).
+    """
+    required_phases = ["CHECKIN", "MIDCHECK", "CHECKOUT"] if midcheck_enabled else ["CHECKIN", "CHECKOUT"]
+    subq = (
+        db.query(Attendance.user_id)
+        .filter(
+            Attendance.event_id == event_id,
+            Attendance.is_valid == True,  # noqa: E712
+            Attendance.check_type.in_(required_phases),
+        )
+        .group_by(Attendance.user_id)
+        .having(func.count(func.distinct(Attendance.check_type)) == len(required_phases))
+        .subquery()
+    )
+    return db.query(func.count()).select_from(subq).scalar() or 0
+
+
+def sync_event_seats(db: Session, ev: Event) -> int:
+    """Keeps events.current_seats column strictly equal to COUNT(*) active registrations."""
+    live = count_active_registrations(db, ev.id)
+    ev.current_seats = live
+    return live
+
+
+def serialize_event(
+    db: Session,
+    ev: Event,
+    current_user_id: Optional[str] = None,
+    include_agendas: bool = True,
+    include_delete_meta: bool = False,
+) -> EventResponse:
+    now = vn_now()
+    effective_status = compute_effective_status(ev, now)
+    live_seats = count_active_registrations(db, ev.id)
+    attended = count_valid_attendees(db, ev.id, bool(getattr(ev, "midcheck_enabled", False)))
+
+    can_delete_val = None
+    delete_block_reason_val = None
+    if include_delete_meta:
+        can_delete_val, delete_block_reason_val = evaluate_admin_event_deletable(db, ev, now)
+
+    is_reg = False
+    if current_user_id:
+        is_reg = (
+            db.query(EventRegistration.id)
+            .filter(
+                EventRegistration.event_id == ev.id,
+                EventRegistration.user_id == current_user_id,
+                EventRegistration.status == "registered",
+            )
+            .first()
+            is not None
+        )
+
+    agendas = []
+    if include_agendas:
+        agendas = [
+            AgendaItemSchema(
+                time_slot=a.time_slot,
+                title=a.title,
+                description=a.description,
+                order_index=a.order_index,
+            )
+            for a in ev.agendas
+        ]
+
+    reg_open = (
+        bool(ev.registration_open)
+        and (ev.moderation_status != "locked")
+        and (effective_status != "ended")
+        and (effective_status != "cancelled")
+    )
+    if ev.registration_deadline and now > ev.registration_deadline:
+        reg_open = False
+
+    raw_manual = getattr(ev, "manual_phase", None)
+    raw_manual_exp = getattr(ev, "manual_phase_expires_at", None)
+    if raw_manual and raw_manual_exp and raw_manual_exp < now:
+        raw_manual = None
+        raw_manual_exp = None
+
+    return EventResponse(
+        id=ev.id,
+        title=ev.title,
+        category_id=ev.category_id,
+        category_slug=ev.category.slug if ev.category and ev.category.slug else "hoithao",
+        category_name=ev.category.name if ev.category else "Sự kiện KMA",
+        organizer_id=ev.organizer_id,
+        organizer_name=ev.organizer_name,
+        target_audience=ev.target_audience,
+        location_id=ev.location_id,
+        location_name=ev.location_name,
+        latitude=float(ev.latitude),
+        longitude=float(ev.longitude),
+        radius_meters=ev.radius_meters,
+        start_time=ev.start_time,
+        end_time=ev.end_time,
+        registration_deadline=ev.registration_deadline,
+        drl_points=ev.drl_points,
+        max_seats=ev.max_seats,
+        current_seats=live_seats,
+        attended_count=attended,
+        description=ev.description,
+        banner_url=ev.banner_url,
+        status=effective_status,
+        moderation_status=ev.moderation_status or "approved",
+        registration_open=reg_open,
+        attendance_mode=getattr(ev, "attendance_mode", None) or "kiosk_qr",
+        midcheck_enabled=bool(getattr(ev, "midcheck_enabled", False)),
+        manual_phase=raw_manual,
+        manual_phase_expires_at=raw_manual_exp,
+        is_registered=is_reg,
+        can_delete=can_delete_val,
+        delete_block_reason=delete_block_reason_val,
+        agendas=agendas,
+    )
+
+
+def serialize_events_batch(
+    db: Session,
+    events: List[Event],
+    current_user_id: Optional[str] = None,
+    include_agendas: bool = True,
+    include_delete_meta: bool = False,
+) -> List[EventResponse]:
+    """
+    Batch-serializes a list of Event rows using O(1) grouped SQL queries instead of
+    O(7N) per-row N+1 queries (saves >90% DB round-trips at scale).
+    """
+    if not events:
+        return []
+
+    now = vn_now()
+    event_ids = [ev.id for ev in events]
+    cat_ids = list({ev.category_id for ev in events if ev.category_id is not None})
+
+    # 1. Batch category lookup
+    cat_map = {}
+    if cat_ids:
+        for c in db.query(Category.id, Category.slug, Category.name).filter(Category.id.in_(cat_ids)).all():
+            cat_map[c[0]] = (c[1] or "hoithao", c[2] or "Sự kiện KMA")
+
+    # 2. Batch active registration counts
+    seat_map = {
+        row[0]: int(row[1] or 0)
+        for row in db.query(EventRegistration.event_id, func.count(EventRegistration.id))
+        .filter(
+            EventRegistration.event_id.in_(event_ids),
+            EventRegistration.status == "registered",
+        )
+        .group_by(EventRegistration.event_id)
+        .all()
+    }
+
+    # 3. Batch valid attendance phase sets per (event_id, user_id)
+    valid_phases_by_event_user: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    for eid, uid, ctype in (
+        db.query(Attendance.event_id, Attendance.user_id, Attendance.check_type)
+        .filter(
+            Attendance.event_id.in_(event_ids),
+            Attendance.is_valid == True,  # noqa: E712
+        )
+        .all()
+    ):
+        valid_phases_by_event_user[eid][uid].add(ctype)
+
+    # 4. Batch current user registration membership
+    user_reg_eids: set[str] = set()
+    if current_user_id:
+        user_reg_eids = {
+            row[0]
+            for row in db.query(EventRegistration.event_id)
+            .filter(
+                EventRegistration.event_id.in_(event_ids),
+                EventRegistration.user_id == current_user_id,
+                EventRegistration.status == "registered",
+            )
+            .all()
+        }
+
+    # 5. Batch agendas
+    agendas_by_event: dict[str, List[AgendaItemSchema]] = defaultdict(list)
+    if include_agendas:
+        for ag in (
+            db.query(EventAgenda)
+            .filter(EventAgenda.event_id.in_(event_ids))
+            .order_by(EventAgenda.order_index.asc(), EventAgenda.id.asc())
+            .all()
+        ):
+            agendas_by_event[ag.event_id].append(
+                AgendaItemSchema(
+                    time_slot=ag.time_slot,
+                    title=ag.title,
+                    description=ag.description,
+                    order_index=ag.order_index,
+                )
+            )
+
+    # 6. Optional batch delete eligibility checks
+    has_att_eids: set[str] = set()
+    has_mk_eids: set[str] = set()
+    if include_delete_meta:
+        has_att_eids = {
+            row[0]
+            for row in db.query(Attendance.event_id)
+            .filter(Attendance.event_id.in_(event_ids))
+            .distinct()
+            .all()
+        }
+        has_mk_eids = {
+            row[0]
+            for row in db.query(MakeupRequest.event_id)
+            .filter(MakeupRequest.event_id.in_(event_ids))
+            .distinct()
+            .all()
+        }
+
+    results: List[EventResponse] = []
+    for ev in events:
+        effective_status = compute_effective_status(ev, now)
+        live_seats = seat_map.get(ev.id, 0)
+        midcheck = bool(getattr(ev, "midcheck_enabled", False))
+        required = {"CHECKIN", "MIDCHECK", "CHECKOUT"} if midcheck else {"CHECKIN", "CHECKOUT"}
+        user_phases = valid_phases_by_event_user.get(ev.id)
+        attended = (
+            sum(1 for phases in user_phases.values() if required.issubset(phases))
+            if user_phases
+            else 0
+        )
+
+        can_delete_val = None
+        delete_block_reason_val = None
+        if include_delete_meta:
+            if effective_status == "ongoing":
+                can_delete_val = False
+                delete_block_reason_val = (
+                    "Không thể xóa sự kiện đang diễn ra (hãy dùng Tạm khóa nếu phát hiện vi phạm)."
+                )
+            elif ev.id in has_att_eids or ev.id in has_mk_eids:
+                can_delete_val = False
+                delete_block_reason_val = (
+                    "Không thể xóa sự kiện đã phát sinh dữ liệu điểm danh hoặc đơn điểm danh bù (bảo toàn lịch sử ĐRL)."
+                )
+            else:
+                can_delete_val = True
+
+        reg_open = (
+            bool(ev.registration_open)
+            and (ev.moderation_status != "locked")
+            and (effective_status != "ended")
+            and (effective_status != "cancelled")
+        )
+        if ev.registration_deadline and now > ev.registration_deadline:
+            reg_open = False
+
+        raw_manual = getattr(ev, "manual_phase", None)
+        raw_manual_exp = getattr(ev, "manual_phase_expires_at", None)
+        if raw_manual and raw_manual_exp and raw_manual_exp < now:
+            raw_manual = None
+            raw_manual_exp = None
+
+        cat_slug, cat_name = cat_map.get(ev.category_id, ("hoithao", "Sự kiện KMA"))
+
+        results.append(
+            EventResponse(
+                id=ev.id,
+                title=ev.title,
+                category_id=ev.category_id,
+                category_slug=cat_slug,
+                category_name=cat_name,
+                organizer_id=ev.organizer_id,
+                organizer_name=ev.organizer_name,
+                target_audience=ev.target_audience,
+                location_id=ev.location_id,
+                location_name=ev.location_name,
+                latitude=float(ev.latitude),
+                longitude=float(ev.longitude),
+                radius_meters=ev.radius_meters,
+                start_time=ev.start_time,
+                end_time=ev.end_time,
+                registration_deadline=ev.registration_deadline,
+                drl_points=ev.drl_points,
+                max_seats=ev.max_seats,
+                current_seats=live_seats,
+                attended_count=attended,
+                description=ev.description,
+                banner_url=ev.banner_url,
+                status=effective_status,
+                moderation_status=ev.moderation_status or "approved",
+                registration_open=reg_open,
+                attendance_mode=getattr(ev, "attendance_mode", None) or "kiosk_qr",
+                midcheck_enabled=midcheck,
+                manual_phase=raw_manual,
+                manual_phase_expires_at=raw_manual_exp,
+                is_registered=(ev.id in user_reg_eids),
+                can_delete=can_delete_val,
+                delete_block_reason=delete_block_reason_val,
+                agendas=agendas_by_event.get(ev.id, []) if include_agendas else [],
+            )
+        )
+    return results
+
+
+def serialize_user(u: User) -> UserResponse:
+    """Serializes User including 1:1 Admin-managed face profile status & password policy flag."""
+    fp = u.face_profile
+    has_face = fp is not None
+    return UserResponse(
+        id=u.id,
+        username=u.username,
+        email=u.email,
+        full_name=u.full_name,
+        role=u.role,
+        phone=u.phone,
+        avatar_url=(fp.image_url if (u.role == "student" and fp) else u.avatar_url),
+        student_code=u.student_code,
+        class_name=u.class_name,
+        cohort=u.cohort,
+        faculty=u.faculty,
+        birth_date=u.birth_date,
+        unit_code=u.unit_code,
+        management_scope=u.management_scope,
+        is_active=bool(u.is_active),
+        has_face_profile=has_face,
+        face_image_url=fp.image_url if fp else None,
+        face_updated_at=fp.updated_at if fp else u.face_registered_at,
+        must_change_password=bool(u.must_change_password),
+        created_at=u.created_at,
+    )

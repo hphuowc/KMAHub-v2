@@ -1,0 +1,41 @@
+import { Link } from 'react-router-dom';
+import { useAuth, getHomePathForRole } from '../../context/AuthContext.jsx';
+
+export default function NotFoundPage() {
+  const { user } = useAuth();
+  const homePath = user.isAuthenticated ? getHomePathForRole(user.role) : '/login';
+
+  return (
+    <div className="auth-page-wrapper">
+      <div className="card" style={{ maxWidth: 480, width: '100%', textAlign: 'center' }}>
+        <div className="card-body" style={{ padding: '40px 32px' }}>
+          <div
+            style={{
+              fontSize: 42,
+              fontWeight: 800,
+              color: 'var(--color-primary)',
+              lineHeight: 1.1,
+              marginBottom: 8,
+            }}
+          >
+            404
+          </div>
+          <h1 style={{ fontSize: 22, marginBottom: 10 }}>Không tìm thấy trang</h1>
+          <p
+            style={{
+              fontSize: 14,
+              color: 'var(--color-text-secondary)',
+              marginBottom: 24,
+              lineHeight: 1.6,
+            }}
+          >
+            Đường dẫn bạn truy cập không tồn tại hoặc đã được thay đổi trong hệ thống KMA Hub.
+          </p>
+          <Link to={homePath} className="btn btn-primary">
+            {user.isAuthenticated ? 'Quay về trang chính' : 'Về trang đăng nhập'}
+          </Link>
+        </div>
+      </div>
+    </div>
+  );
+}

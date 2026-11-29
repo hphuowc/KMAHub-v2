@@ -1,0 +1,325 @@
+"""
+KMA Hub — Events API Router (Single Source of Truth = MySQL, Hardened SEC-05/13/14/15 & LOGIC-04)
+File: backend/app/routers/events.py
+"""
+
+from typing import List, Optional
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import and_, or_
+from sqlalchemy.orm import Session
+
+from ..core.database import get_db
+from ..core.dependencies import get_current_user
+from ..core.time_utils import vn_now
+from ..models.models import Attendance, Event, EventRegistration, Category, Location, Notification, User
+from ..schemas.schemas import EventResponse, MessageResponse, CategoryResponse, LocationResponse
+from ..services.event_helpers import (
+    serialize_event,
+    serialize_events_batch,
+    sync_event_seats,
+    compute_effective_status,
+    count_active_registrations,
+)
+from ..services.system_config_service import record_audit_log
+
+router = APIRouter(prefix="/events", tags=["Events"])
+
+
+@router.get("/meta/catalog")
+def get_events_catalog(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Returns active categories and GPS locations for authenticated users."""
+    _ = current_user
+    cats = db.query(Category).filter(Category.is_active == True).order_by(Category.id.asc()).all()  # noqa: E712
+    locs = db.query(Location).filter(Location.is_active == True).order_by(Location.id.asc()).all()  # noqa: E712
+    return {
+        "categories": [
+            CategoryResponse(
+                id=c.id,
+                code=c.code,
+                slug=c.slug or "hoithao",
+                name=c.name,
+                description=c.description,
+                min_drl=c.min_drl,
+                max_drl=c.max_drl,
+                is_active=bool(c.is_active),
+                event_count=0,
+            ).model_dump()
+            for c in cats
+        ],
+        "locations": [
+            LocationResponse(
+                id=l.id,
+                name=l.name,
+                address=l.address,
+                latitude=float(l.latitude),
+                longitude=float(l.longitude),
+                default_radius=l.default_radius,
+                is_active=bool(l.is_active),
+            ).model_dump()
+            for l in locs
+        ],
+    }
+
+
+@router.get("", response_model=List[EventResponse])
+def get_events(
+    category_id: Optional[int] = Query(None),
+    category_slug: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    registered_only: bool = Query(False),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Lists visible events with live COUNT(*) seats and student registration status.
+    - SEC-05 & SEC-15: Requires authenticated active user verified against MySQL.
+    - SEC-13: BTC sees public events OR their own locked/cancelled events (never another BTC's locked/cancelled events).
+    """
+    query = db.query(Event)
+    if current_user.role == "admin":
+        pass
+    elif current_user.role == "btc":
+        query = query.filter(
+            or_(
+                and_(Event.moderation_status != "locked", Event.status != "cancelled"),
+                Event.organizer_id == current_user.id,
+            )
+        )
+    else:
+        query = query.filter(Event.moderation_status != "locked", Event.status != "cancelled")
+
+    if category_id:
+        query = query.filter(Event.category_id == category_id)
+    if category_slug and category_slug != "all":
+        query = query.join(Category, Event.category_id == Category.id).filter(Category.slug == category_slug)
+
+    events = query.order_by(Event.start_time.asc()).all()
+    serialized = serialize_events_batch(db, events, current_user_id=current_user.id)
+    results: List[EventResponse] = []
+    for item in serialized:
+        if status_filter and status_filter != "all" and item.status != status_filter:
+            continue
+        if registered_only and not item.is_registered:
+            continue
+        results.append(item)
+    return results
+
+
+@router.get("/{event_id}", response_model=EventResponse)
+def get_event_detail(
+    event_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Retrieves full event details for authenticated users with strict locked/cancelled isolation (SEC-13)."""
+    ev = db.query(Event).filter(Event.id == event_id).first()
+    if not ev:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy sự kiện yêu cầu.",
+        )
+
+    is_admin = current_user.role == "admin"
+    is_owner_btc = current_user.role == "btc" and ev.organizer_id == current_user.id
+
+    if ev.moderation_status == "locked" and not (is_admin or is_owner_btc):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sự kiện này hiện đang bị tạm khóa bởi Quản trị viên.",
+        )
+    if ev.status == "cancelled" and not (is_admin or is_owner_btc):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sự kiện này đã bị hủy.",
+        )
+
+    return serialize_event(db, ev, current_user_id=current_user.id, include_agendas=True)
+
+
+@router.post("/{event_id}/register", response_model=MessageResponse)
+def register_event(
+    event_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Allows a student to register for an open event (SEC-14: row-locked with FOR UPDATE)."""
+    if current_user.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ tài khoản Sinh viên mới có thể đăng ký tham gia sự kiện.",
+        )
+
+    ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
+    if not ev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sự kiện không tồn tại.")
+
+    now = vn_now()
+    eff_status = compute_effective_status(ev, now)
+
+    if ev.moderation_status == "locked" or eff_status == "cancelled":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Sự kiện hiện đang bị khóa hoặc đã hủy.")
+
+    if eff_status == "ended" or not ev.registration_open:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Sự kiện này đã đóng đăng ký.")
+
+    if ev.registration_deadline and now > ev.registration_deadline:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Đã hết hạn đăng ký tham gia sự kiện này.")
+
+    existing = (
+        db.query(EventRegistration)
+        .filter(
+            EventRegistration.event_id == event_id,
+            EventRegistration.user_id == current_user.id,
+        )
+        .first()
+    )
+
+    if existing and existing.status == "registered":
+        live_seats = sync_event_seats(db, ev)
+        db.commit()
+        return MessageResponse(
+            message="Bạn đã đăng ký tham gia sự kiện này rồi.",
+            data={"is_registered": True, "current_seats": live_seats},
+        )
+
+    live_count = count_active_registrations(db, ev.id)
+    if live_count >= ev.max_seats:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Sự kiện đã đủ số lượng sinh viên tham gia.")
+
+    if existing:
+        existing.status = "registered"
+        existing.registered_at = now
+    else:
+        db.add(
+            EventRegistration(
+                event_id=event_id,
+                user_id=current_user.id,
+                status="registered",
+                registered_at=now,
+            )
+        )
+
+    db.flush()
+    live_seats = sync_event_seats(db, ev)
+    reg_link = f"/student/events/{ev.id}"
+    reg_notif = (
+        db.query(Notification)
+        .filter(
+            Notification.user_id == current_user.id,
+            Notification.link == reg_link,
+            Notification.title == "Đăng ký sự kiện thành công",
+        )
+        .order_by(Notification.created_at.desc())
+        .first()
+    )
+    if reg_notif:
+        reg_notif.content = f"Bạn đã đăng ký tham gia \"{ev.title}\" tại {ev.location_name}."
+        reg_notif.is_read = False
+        reg_notif.created_at = now
+    else:
+        db.add(
+            Notification(
+                user_id=current_user.id,
+                target_role="student",
+                title="Đăng ký sự kiện thành công",
+                content=f"Bạn đã đăng ký tham gia \"{ev.title}\" tại {ev.location_name}.",
+                type="primary",
+                link=reg_link,
+                created_at=now,
+            )
+        )
+    record_audit_log(
+        db,
+        current_user,
+        action="Đăng ký tham gia sự kiện",
+        target=ev.title,
+        detail=f"Mã SK: {ev.id} • Địa điểm: {ev.location_name} • +{ev.drl_points} ĐRL",
+    )
+    db.commit()
+
+    return MessageResponse(
+        message=f"Đăng ký tham gia '{ev.title}' thành công.",
+        data={"is_registered": True, "current_seats": live_seats},
+    )
+
+
+@router.delete("/{event_id}/register", response_model=MessageResponse)
+def cancel_event_registration(
+    event_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Allows a student to cancel their registration before start_time & registration_deadline (DEC-02b, LOGIC-04, SEC-14).
+    """
+    if current_user.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ tài khoản Sinh viên mới có thể hủy đăng ký sự kiện.",
+        )
+
+    ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
+    if not ev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sự kiện không tồn tại.")
+
+    now = vn_now()
+    eff_status = compute_effective_status(ev, now)
+
+    if eff_status in ("ongoing", "ended", "cancelled"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sự kiện đang diễn ra, đã kết thúc hoặc bị hủy nên không thể hủy đăng ký.",
+        )
+
+    if ev.registration_deadline and now > ev.registration_deadline:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Đã quá hạn đăng ký (registration_deadline), không thể hủy đăng ký sự kiện này.",
+        )
+
+    has_att = (
+        db.query(Attendance.id)
+        .filter(Attendance.event_id == event_id, Attendance.user_id == current_user.id)
+        .first()
+    )
+    if has_att:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Bạn đã có lịch sử điểm danh tại sự kiện này nên không thể hủy đăng ký.",
+        )
+
+    existing = (
+        db.query(EventRegistration)
+        .filter(
+            EventRegistration.event_id == event_id,
+            EventRegistration.user_id == current_user.id,
+            EventRegistration.status == "registered",
+        )
+        .first()
+    )
+
+    if not existing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Bạn chưa đăng ký tham gia sự kiện này.",
+        )
+
+    existing.status = "cancelled"
+    db.flush()
+    live_seats = sync_event_seats(db, ev)
+    record_audit_log(
+        db,
+        current_user,
+        action="Hủy đăng ký sự kiện",
+        target=ev.title,
+        detail=f"Mã SK: {ev.id} • Sinh viên tự hủy trước hạn đăng ký.",
+    )
+    db.commit()
+
+    return MessageResponse(
+        message=f"Đã hủy đăng ký tham gia '{ev.title}'.",
+        data={"is_registered": False, "current_seats": live_seats},
+    )
