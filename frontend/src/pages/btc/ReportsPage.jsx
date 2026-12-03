@@ -45,7 +45,7 @@ export default function ReportsPage() {
   const filteredEvents = useMemo(() => {
     return enrichedEvents.filter((ev) => {
       const semOk = semesterFilter === 'all' || ev.semester === semesterFilter;
-      const catOk = categoryFilter === 'all' || (ev.category_slug || 'hoithao') === categoryFilter;
+      const catOk = categoryFilter === 'all' || String(ev.category_id) === categoryFilter;
       return semOk && catOk;
     });
   }, [enrichedEvents, semesterFilter, categoryFilter]);
@@ -70,7 +70,7 @@ export default function ReportsPage() {
           ev.current_seats || 0,
           ev.attended_count || 0,
           `${pct}%`,
-          `+${ev.drl_points || 5}`,
+          `+${ev.drl_points ?? 0}`,
         ];
       })
     );
@@ -116,7 +116,7 @@ export default function ReportsPage() {
           >
             <option value="all">Tất cả danh mục</option>
             {categories.map((c) => (
-              <option key={c.id} value={c.slug}>
+              <option key={c.id} value={String(c.id)}>
                 {c.name}
               </option>
             ))}
@@ -196,7 +196,7 @@ export default function ReportsPage() {
                       </td>
                       <td>{ev.semester}</td>
                       <td>
-                        <strong>{regs}</strong> / {ev.max_seats || 100}
+                        <strong>{regs}</strong> / {ev.max_seats ?? 0}
                       </td>
                       <td style={{ fontWeight: 700, color: 'var(--color-success)' }}>{att} SV</td>
                       <td style={{ minWidth: 168 }}>

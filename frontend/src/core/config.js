@@ -4,12 +4,7 @@
  */
 export const KMA_CONFIG = Object.freeze({
   APP_NAME: 'KMA Hub',
-  API_BASE_URL:
-    import.meta.env.VITE_API_BASE_URL ||
-    (import.meta.env.DEV ? '/api' : 'http://127.0.0.1:8000/api'),
-  FACE_MATCH_MIN_PERCENT: 55,
-  FACE_MATCH_THRESHOLD_DISTANCE: 0.45,
-  DEFAULT_GPS_RADIUS_METERS: 50,
+  API_BASE_URL: import.meta.env.VITE_API_BASE_URL || '/api',
   TIME_WINDOWS: Object.freeze({
     CHECKIN_BEFORE_START_MIN: 30,
     CHECKIN_AFTER_START_MIN: 30,
@@ -38,6 +33,18 @@ const MIN_MS = 60 * 1000;
 const HOUR_MS = 60 * MIN_MS;
 const NAIVE_ISO_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/;
 
+const VN_PARTS_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Ho_Chi_Minh',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  weekday: 'short',
+  hour12: false,
+});
+
 export function normalizeVietnamIso(val) {
   if (typeof val !== 'string') return val;
   const trimmed = val.trim();
@@ -47,22 +54,48 @@ export function normalizeVietnamIso(val) {
   return trimmed;
 }
 
-function pad(n) {
-  return String(n).padStart(2, '0');
-}
+export function getVietnamDateParts(isoOrDate) {
+  if (isoOrDate === null || isoOrDate === undefined || isoOrDate === '') return null;
+  const dt =
+    isoOrDate instanceof Date
+      ? isoOrDate
+      : new Date(typeof isoOrDate === 'string' ? normalizeVietnamIso(isoOrDate) : isoOrDate);
+  if (Number.isNaN(dt.getTime())) return null;
 
-function formatDateTime(d) {
-  const dt = d instanceof Date ? d : new Date(normalizeVietnamIso(d));
-  return `${pad(dt.getHours())}:${pad(dt.getMinutes())} • ${pad(dt.getDate())}/${pad(
-    dt.getMonth() + 1
-  )}/${dt.getFullYear()}`;
+  const raw = {};
+  for (const part of VN_PARTS_FORMATTER.formatToParts(dt)) {
+    if (part.type !== 'literal') {
+      raw[part.type] = part.value;
+    }
+  }
+  const hourStr = raw.hour === '24' ? '00' : raw.hour || '00';
+  const minuteStr = raw.minute || '00';
+  const secondStr = raw.second || '00';
+  const dayStr = raw.day || '01';
+  const monthStr = raw.month || '01';
+  const yearStr = raw.year || '0000';
+
+  return {
+    year: Number(yearStr),
+    month: Number(monthStr),
+    day: Number(dayStr),
+    hour: Number(hourStr),
+    minute: Number(minuteStr),
+    second: Number(secondStr),
+    yearStr,
+    monthStr,
+    dayStr,
+    hourStr,
+    minuteStr,
+    secondStr,
+    weekday: raw.weekday || '',
+  };
 }
 
 function formatClock(d) {
-  const dt = d instanceof Date ? d : new Date(normalizeVietnamIso(d));
-  return `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())} — ${pad(
-    dt.getDate()
-  )}/${pad(dt.getMonth() + 1)}/${dt.getFullYear()}`;
+  const p = getVietnamDateParts(d);
+  if (!p) return '—';
+  return `${p.hourStr}:${p.minuteStr}:${p.secondStr} — ${p.dayStr}/${p.monthStr}/${p.yearStr}`;
 }
 
 function formatDuration(ms) {
@@ -92,9 +125,18 @@ function evaluateAttendanceWindow(ev, nowMs, runtimeCfg = null) {
   const coAfter = Number(runtimeCfg?.checkout_window_after ?? KMA_CONFIG.TIME_WINDOWS.CHECKOUT_AFTER_END_MIN);
 
   const checkinOpen = startMs - ciBefore * MIN_MS;
-  const checkinClose = startMs + ciAfter * MIN_MS;
-  const checkoutOpen = endMs - coBefore * MIN_MS;
+  let checkinClose = startMs + ciAfter * MIN_MS;
+  let checkoutOpen = endMs - coBefore * MIN_MS;
   const checkoutClose = endMs + coAfter * MIN_MS;
+
+  // Prevent CHECKIN / CHECKOUT overlap for short events by splitting at midpoint (aligned with backend time_engine.py)
+  let windowsSplit = false;
+  if (startMs > 0 && endMs > startMs && checkinClose > checkoutOpen) {
+    const midpoint = startMs + (endMs - startMs) / 2;
+    checkinClose = Math.min(checkinClose, midpoint);
+    checkoutOpen = Math.max(checkoutOpen, midpoint);
+    windowsSplit = true;
+  }
 
   const manualPhase = ev?.manual_phase || null;
   const manualExpiresMs = toMs(ev?.manual_phase_expires_at);
@@ -103,17 +145,26 @@ function evaluateAttendanceWindow(ev, nowMs, runtimeCfg = null) {
     manualExpiresMs > 0 &&
     now <= manualExpiresMs;
 
-  const inCheckin = (startMs > 0 && now >= checkinOpen && now <= checkinClose) || (manualActive && manualPhase === 'CHECKIN');
-  const inMidcheck = Boolean(manualActive && manualPhase === 'MIDCHECK');
-  const inCheckout = (endMs > 0 && now >= checkoutOpen && now <= checkoutClose) || (manualActive && manualPhase === 'CHECKOUT');
+  let inCheckin = false;
+  let inMidcheck = false;
+  let inCheckout = false;
+  let activePhase = 'CLOSED';
 
-  const activePhase = manualActive
-    ? manualPhase
-    : inCheckin
-    ? 'CHECKIN'
-    : inCheckout
-    ? 'CHECKOUT'
-    : 'CLOSED';
+  if (manualActive) {
+    inCheckin = manualPhase === 'CHECKIN';
+    inMidcheck = manualPhase === 'MIDCHECK';
+    inCheckout = manualPhase === 'CHECKOUT';
+    activePhase = manualPhase;
+  } else {
+    inCheckin =
+      startMs > 0 &&
+      (windowsSplit
+        ? now >= checkinOpen && now < checkinClose
+        : now >= checkinOpen && now <= checkinClose);
+    inMidcheck = false;
+    inCheckout = endMs > 0 && now >= checkoutOpen && now <= checkoutClose;
+    activePhase = inCheckin ? 'CHECKIN' : inCheckout ? 'CHECKOUT' : 'CLOSED';
+  }
 
   return {
     inCheckin,
@@ -124,9 +175,13 @@ function evaluateAttendanceWindow(ev, nowMs, runtimeCfg = null) {
     checkinClose,
     checkoutOpen,
     checkoutClose,
-    checkinRemainingMs: inCheckin ? Math.max(checkinClose - now, manualActive && manualPhase === 'CHECKIN' ? manualExpiresMs - now : 0) : 0,
+    checkinRemainingMs: inCheckin
+      ? Math.max(0, manualActive ? manualExpiresMs - now : checkinClose - now)
+      : 0,
     midcheckRemainingMs: inMidcheck ? Math.max(0, manualExpiresMs - now) : 0,
-    checkoutRemainingMs: inCheckout ? Math.max(checkoutClose - now, manualActive && manualPhase === 'CHECKOUT' ? manualExpiresMs - now : 0) : 0,
+    checkoutRemainingMs: inCheckout
+      ? Math.max(0, manualActive ? manualExpiresMs - now : checkoutClose - now)
+      : 0,
     activePhase,
   };
 }
@@ -175,9 +230,7 @@ function evaluateMakeupWindow(ev, nowMs, allowedHours = KMA_CONFIG.TIME_WINDOWS.
 }
 
 export const KmaTimeRules = {
-  formatDateTime,
   formatClock,
-  formatDuration,
   evaluateAttendanceWindow,
   evaluateMakeupWindow,
 };

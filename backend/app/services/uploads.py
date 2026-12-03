@@ -4,16 +4,19 @@ File: backend/app/services/uploads.py
 """
 
 import io
+import logging
 import os
 import re
 import uuid
 from typing import Optional, Tuple
 from fastapi import HTTPException, UploadFile
 
+logger = logging.getLogger(__name__)
+
 UPLOAD_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads"))
 THUMBS_ROOT = os.path.realpath(os.path.join(UPLOAD_ROOT, ".thumbs"))
 ALLOWED_THUMB_SIZES = {128, 256, 512}
-PUBLIC_SUBDIRS = {"banners", "avatars"}
+PUBLIC_SUBDIRS = {"banners"}
 PROTECTED_SUBDIRS = {"faces", "evidences", "attendance"}
 ALLOWED_SUBDIRS = PUBLIC_SUBDIRS | PROTECTED_SUBDIRS
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB
@@ -77,13 +80,8 @@ def _validate_image_dimensions(content: bytes) -> None:
         ) from exc
 
 
-def save_image_bytes(content: bytes, orig_filename: str, subdir: str) -> Tuple[str, str]:
-    """
-    Validates raw image bytes (magic bytes + 5MB cap + 16MP dimension cap) and saves safely under `backend/uploads/<subdir>/`.
-    Reused by both single UploadFile handlers and bulk/ZIP face photo imports.
-    """
-    if subdir not in ALLOWED_SUBDIRS:
-        raise HTTPException(status_code=400, detail="Thư mục lưu trữ ảnh không hợp lệ.")
+def validate_image_bytes(content: bytes) -> str:
+    """Validates raw image bytes (non-empty, 5MB cap, magic bytes, 16MP/4096px Pillow header) without writing to disk."""
     if not content:
         raise HTTPException(status_code=400, detail="Tệp ảnh trống.")
     if len(content) > MAX_IMAGE_BYTES:
@@ -100,6 +98,28 @@ def save_image_bytes(content: bytes, orig_filename: str, subdir: str) -> Tuple[s
         )
 
     _validate_image_dimensions(content)
+    return ext
+
+
+async def read_and_validate_uploaded_image(file: UploadFile) -> Tuple[bytes, str]:
+    """Reads an UploadFile with bounded MAX_IMAGE_BYTES+1 cap and validates image bytes in memory."""
+    try:
+        content = await file.read(MAX_IMAGE_BYTES + 1)
+    finally:
+        await file.close()
+    validate_image_bytes(content)
+    return content, (file.filename or "image")
+
+
+def save_image_bytes(content: bytes, orig_filename: str, subdir: str) -> Tuple[str, str]:
+    """
+    Validates raw image bytes (magic bytes + 5MB cap + 16MP dimension cap) and saves safely under `backend/uploads/<subdir>/`.
+    Reused by both single UploadFile handlers and bulk/ZIP face photo imports.
+    """
+    if subdir not in ALLOWED_SUBDIRS:
+        raise HTTPException(status_code=400, detail="Thư mục lưu trữ ảnh không hợp lệ.")
+
+    ext = validate_image_bytes(content)
 
     ensure_upload_dirs()
     filename = f"{uuid.uuid4().hex}.{ext}"
@@ -128,8 +148,9 @@ async def save_uploaded_image(file: UploadFile, subdir: str) -> Tuple[str, str]:
     if subdir not in ALLOWED_SUBDIRS:
         raise HTTPException(status_code=400, detail="Thư mục lưu trữ ảnh không hợp lệ.")
 
-    content = await file.read(MAX_IMAGE_BYTES + 1)
-    if len(content) > MAX_IMAGE_BYTES:
+    try:
+        content = await file.read(MAX_IMAGE_BYTES + 1)
+    finally:
         await file.close()
     return save_image_bytes(content, file.filename or "image", subdir)
 
@@ -151,18 +172,6 @@ def validate_protected_media_request(category: str, filename: str) -> Tuple[str,
 
     ext = filename.rsplit(".", 1)[-1].lower()
     return candidate, MAGIC_EXTS.get(ext, "application/octet-stream")
-
-
-def resolve_protected_media_path(category: str, filename: str) -> Tuple[str, str]:
-    """
-    Resolves a protected media file safely under backend/uploads/<category>/<filename>.
-    Strictly validates category and hex UUID filename to prevent any path traversal.
-    Returns (absolute_disk_path, content_type).
-    """
-    candidate, content_type = validate_protected_media_request(category, filename)
-    if not os.path.isfile(candidate):
-        raise HTTPException(status_code=404, detail="Không tìm thấy tệp ảnh.")
-    return candidate, content_type
 
 
 def get_or_create_lanczos_thumbnail(
@@ -221,12 +230,13 @@ def get_or_create_lanczos_thumbnail(
         os.replace(tmp_path, thumb_path)
         tmp_path = None
         return thumb_path, "image/jpeg"
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to generate Lanczos thumbnail for %s: %s", disk_path, exc)
         if tmp_path and os.path.isfile(tmp_path):
             try:
                 os.remove(tmp_path)
-            except OSError:
-                pass
+            except OSError as rm_exc:
+                logger.warning("Failed to remove temp thumbnail %s: %s", tmp_path, rm_exc)
         return disk_path, MAGIC_EXTS.get(filename.rsplit(".", 1)[-1].lower(), "application/octet-stream")
 
 
@@ -258,8 +268,8 @@ def delete_uploaded_file(image_url: Optional[str]) -> None:
     try:
         if os.path.isfile(candidate):
             os.remove(candidate)
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning("Failed to delete uploaded file %s: %s", candidate, exc)
 
     # Also remove any cached Lanczos thumbnails for this image
     stem = os.path.splitext(parts[1])[0]
@@ -268,5 +278,5 @@ def delete_uploaded_file(image_url: Optional[str]) -> None:
         if t_path.startswith(THUMBS_ROOT + os.sep) and os.path.isfile(t_path):
             try:
                 os.remove(t_path)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.warning("Failed to delete cached thumbnail %s: %s", t_path, exc)

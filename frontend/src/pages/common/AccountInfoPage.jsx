@@ -1,9 +1,10 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useAuth } from '../../context/AuthContext.jsx';
+import { useAuth, getHomePathForRole } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import { KmaApi } from '../../core/api.js';
 import { formatDateTimeVN } from '../../core/dataStore.js';
+import { DEFAULT_PAGE_SIZE, formatMetaSeparator } from '../../core/listUtils.js';
 import Modal from '../../components/Modal.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import ProtectedImage from '../../components/ProtectedImage.jsx';
@@ -11,8 +12,6 @@ import MonthYearFilter, {
   extractAvailableYears,
   matchesMonthYear,
 } from '../../components/MonthYearFilter.jsx';
-
-const LOGIN_PAGE_SIZE = 5;
 
 const LOGIN_STATUS_MAP = {
   SUCCESS: { label: 'Thành công', badge: 'badge-success' },
@@ -27,6 +26,7 @@ export default function AccountInfoPage({ roleOverride }) {
 
   const role = roleOverride || user.role || 'student';
   const isStudentMode = role === 'student';
+  const showLoginHistory = !isStudentMode;
 
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const [oldPassword, setOldPassword] = useState('');
@@ -42,26 +42,32 @@ export default function AccountInfoPage({ roleOverride }) {
   const [loginMonth, setLoginMonth] = useState('');
   const [loginYear, setLoginYear] = useState('');
   const [loginPage, setLoginPage] = useState(1);
+  const [loginPageSize, setLoginPageSize] = useState(DEFAULT_PAGE_SIZE);
 
   const loadLoginHistory = useCallback(async () => {
     setLoadingLogins(true);
     try {
       const res = await KmaApi.get('/auth/login-history?limit=200');
       if (Array.isArray(res)) setLoginHistory(res);
-    } catch {
-      // ignore quietly on initial load
+    } catch (err) {
+      toast.error(err?.message || 'Không thể tải lịch sử phiên đăng nhập.');
     } finally {
       setLoadingLogins(false);
     }
-  }, []);
+  }, [toast]);
 
   useEffect(() => {
     if (role === 'btc') document.title = 'Hồ sơ Ban Tổ Chức — KMA Hub';
     else if (role === 'admin') document.title = 'Hồ sơ Quản trị viên — KMA Hub';
     else document.title = 'Thông tin sinh viên — KMA Hub';
     refreshProfile();
-    loadLoginHistory();
-  }, [role, refreshProfile, loadLoginHistory]);
+    if (showLoginHistory) {
+      loadLoginHistory();
+    } else {
+      setLoginHistory([]);
+      setLoadingLogins(false);
+    }
+  }, [role, showLoginHistory, refreshProfile, loadLoginHistory]);
 
   const loginYears = useMemo(
     () => extractAvailableYears(loginHistory, (r) => r.logged_in_at),
@@ -75,22 +81,35 @@ export default function AccountInfoPage({ roleOverride }) {
       const qOk =
         !q ||
         (r.ip_address || '').toLowerCase().includes(q) ||
-        (r.device_label || '').toLowerCase().includes(q) ||
-        (r.detail || '').toLowerCase().includes(q);
+        formatMetaSeparator(r.device_label || '').toLowerCase().includes(q) ||
+        formatMetaSeparator(r.detail || '').toLowerCase().includes(q);
       return dateOk && qOk;
     });
   }, [loginHistory, loginMonth, loginYear, loginSearch]);
 
+  const totalLoginPages = Math.max(1, Math.ceil(filteredLogins.length / loginPageSize));
+  useEffect(() => {
+    if (loginPage > totalLoginPages) setLoginPage(totalLoginPages);
+  }, [loginPage, totalLoginPages]);
+
   const pagedLogins = useMemo(() => {
-    const start = (loginPage - 1) * LOGIN_PAGE_SIZE;
-    return filteredLogins.slice(start, start + LOGIN_PAGE_SIZE);
-  }, [filteredLogins, loginPage]);
+    const start = (loginPage - 1) * loginPageSize;
+    return filteredLogins.slice(start, start + loginPageSize);
+  }, [filteredLogins, loginPage, loginPageSize]);
 
   useEffect(() => {
     if (user.mustChangePassword) {
       setPasswordModalOpen(true);
     }
   }, [user.mustChangePassword]);
+
+  const closePasswordModal = useCallback(() => {
+    setPasswordModalOpen(false);
+    setOldPassword('');
+    setNewPassword('');
+    setConfirmPassword('');
+    setPwError('');
+  }, []);
 
   const handlePasswordSubmit = async (e) => {
     e.preventDefault();
@@ -107,6 +126,7 @@ export default function AccountInfoPage({ roleOverride }) {
       toast.error(msg);
       return;
     }
+    const wasMustChange = Boolean(user.mustChangePassword);
     setSavingPw(true);
     try {
       const res = await KmaApi.post('/auth/change-password', {
@@ -118,11 +138,10 @@ export default function AccountInfoPage({ roleOverride }) {
       }
       await refreshProfile();
       toast.success(res?.message || 'Đổi mật khẩu thành công.');
-      setPasswordModalOpen(false);
-      setOldPassword('');
-      setNewPassword('');
-      setConfirmPassword('');
-      setPwError('');
+      closePasswordModal();
+      if (wasMustChange) {
+        navigate(getHomePathForRole(role), { replace: true });
+      }
     } catch (err) {
       const msg = err.message || 'Không thể đổi mật khẩu.';
       setPwError(msg);
@@ -167,7 +186,6 @@ export default function AccountInfoPage({ roleOverride }) {
     role === 'btc'
       ? {
           pageTitle: 'Hồ sơ Ban Tổ Chức',
-          pageSubtitle: 'Thông tin đơn vị tổ chức sự kiện thuộc Học viện Kỹ thuật Mật mã',
           backTo: '/btc/dashboard',
           backLabel: 'Về Tổng quan',
           badges: [
@@ -187,7 +205,6 @@ export default function AccountInfoPage({ roleOverride }) {
       : role === 'admin'
       ? {
           pageTitle: 'Hồ sơ Quản trị hệ thống',
-          pageSubtitle: 'Thông tin tài khoản quản trị viên Học viện Kỹ thuật Mật mã',
           backTo: '/admin/dashboard',
           backLabel: 'Về Tổng quan',
           badges: [
@@ -396,8 +413,9 @@ export default function AccountInfoPage({ roleOverride }) {
           </div>
         </div>
 
-        {/* Lịch sử phiên đăng nhập */}
-        <div className="card" style={{ marginTop: 24 }}>
+        {/* Lịch sử phiên đăng nhập (Chỉ hiển thị cho Admin & BTC; đã ẩn cho Sinh viên) */}
+        {showLoginHistory && (
+          <div className="card" style={{ marginTop: 24 }}>
           <div className="card-header" style={{ flexWrap: 'wrap', gap: 10 }}>
             <h3 style={{ fontSize: 16, margin: 0 }}>Lịch sử phiên đăng nhập</h3>
             <span className="badge badge-neutral">{filteredLogins.length} phiên</span>
@@ -429,8 +447,8 @@ export default function AccountInfoPage({ roleOverride }) {
             <input
               type="text"
               className="form-input"
-              style={{ maxWidth: 250 }}
-              placeholder="Tìm địa chỉ IP, trình duyệt..."
+              style={{ maxWidth: 270 }}
+              placeholder="Tìm theo địa chỉ IP, thiết bị"
               value={loginSearch}
               onChange={(e) => {
                 setLoginSearch(e.target.value);
@@ -468,7 +486,7 @@ export default function AccountInfoPage({ roleOverride }) {
                       <tr key={row.id}>
                         <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>{formatDateTimeVN(row.logged_in_at)}</td>
                         <td style={{ fontFamily: 'monospace', fontWeight: 600, fontSize: 13 }}>{row.ip_address}</td>
-                        <td style={{ fontSize: 13 }}>{row.device_label || '—'}</td>
+                        <td style={{ fontSize: 13 }}>{formatMetaSeparator(row.device_label) || '—'}</td>
                         <td>
                           <span className={`badge ${sm.badge}`}>{sm.label}</span>
                         </td>
@@ -482,20 +500,19 @@ export default function AccountInfoPage({ roleOverride }) {
           <Pagination
             page={loginPage}
             totalItems={filteredLogins.length}
-            pageSize={LOGIN_PAGE_SIZE}
+            pageSize={loginPageSize}
             onPageChange={setLoginPage}
+            onPageSizeChange={setLoginPageSize}
             itemLabel="phiên đăng nhập"
           />
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Modal Đổi mật khẩu */}
       <Modal
         open={passwordModalOpen}
-        onClose={() => {
-          setPasswordModalOpen(false);
-          setPwError('');
-        }}
+        onClose={closePasswordModal}
         title="Đổi mật khẩu tài khoản"
         subtitle="Mật khẩu mới cần tối thiểu 6 ký tự"
         maxWidth={460}
@@ -514,6 +531,8 @@ export default function AccountInfoPage({ roleOverride }) {
               id="oldPw"
               type="password"
               className="form-input"
+              autoComplete="current-password"
+              placeholder="Nhập mật khẩu hiện tại"
               value={oldPassword}
               onChange={(e) => setOldPassword(e.target.value)}
               required
@@ -527,6 +546,8 @@ export default function AccountInfoPage({ roleOverride }) {
               id="newPw"
               type="password"
               className="form-input"
+              autoComplete="new-password"
+              placeholder="Nhập mật khẩu mới"
               minLength={6}
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
@@ -541,6 +562,8 @@ export default function AccountInfoPage({ roleOverride }) {
               id="confirmPw"
               type="password"
               className="form-input"
+              autoComplete="new-password"
+              placeholder="Xác nhận mật khẩu mới"
               minLength={6}
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
@@ -551,7 +574,7 @@ export default function AccountInfoPage({ roleOverride }) {
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              onClick={() => setPasswordModalOpen(false)}
+              onClick={closePasswordModal}
             >
               Hủy
             </button>

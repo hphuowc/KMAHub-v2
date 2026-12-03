@@ -8,16 +8,14 @@ import {
   isSameCalendarDay,
   getSafeBannerUrl,
 } from '../../core/dataStore.js';
+import {
+  isManualPhaseActive,
+  canCancelRegistration,
+  phaseLabelVN,
+} from '../../core/listUtils.js';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
-
-function phaseLabelVN(phase) {
-  if (phase === 'CHECKIN') return 'Check-in';
-  if (phase === 'MIDCHECK') return 'Giữa giờ';
-  if (phase === 'CHECKOUT') return 'Check-out';
-  return '';
-}
 
 export default function EventDetailPage() {
   const { eventId } = useParams();
@@ -30,6 +28,7 @@ export default function EventDetailPage() {
 
   const reqId = eventId || searchParams.get('event') || '';
   const [ev, setEv] = useState(null);
+  const [campusFloor, setCampusFloor] = useState(150);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
   const [busy, setBusy] = useState(false);
@@ -44,8 +43,14 @@ export default function EventDetailPage() {
     setLoading(true);
     setErrorMsg('');
     try {
-      const data = await KmaApi.get(`/events/${encodeURIComponent(reqId)}`);
+      const [data, cfg] = await Promise.all([
+        KmaApi.get(`/events/${encodeURIComponent(reqId)}`),
+        KmaApi.get('/attendance/window-config').catch(() => null),
+      ]);
       setEv(data);
+      if (cfg?.kiosk_campus_gps_radius_meters) {
+        setCampusFloor(Number(cfg.kiosk_campus_gps_radius_meters));
+      }
     } catch (err) {
       setEv(null);
       setErrorMsg(err.message || 'Không tìm thấy sự kiện yêu cầu.');
@@ -91,8 +96,8 @@ export default function EventDetailPage() {
   }
 
   const isRegistered = Boolean(ev.is_registered);
-  const currentSeats = ev.current_seats || 0;
-  const maxSeats = ev.max_seats || 100;
+  const currentSeats = ev.current_seats ?? 0;
+  const maxSeats = ev.max_seats ?? 100;
   const pct = Math.min(100, Math.round((currentSeats / maxSeats) * 1000) / 10);
 
   const cleanDesc = String(ev.description || '').replace(/<\/?[^>]+(>|$)/g, '');
@@ -145,7 +150,8 @@ export default function EventDetailPage() {
     const ok = await confirm({
       title: 'Hủy đăng ký sự kiện',
       message: `Bạn có chắc muốn hủy đăng ký tham gia "${ev.title}"?`,
-      confirmText: 'Hủy đăng ký',
+      confirmText: 'Xác nhận hủy đăng ký',
+      cancelText: 'Đóng',
       danger: true,
     });
     if (!ok) return;
@@ -160,7 +166,7 @@ export default function EventDetailPage() {
               ...prev,
               is_registered: false,
               current_seats:
-                typeof nextSeats === 'number' ? nextSeats : Math.max(0, prev.current_seats - 1),
+                typeof nextSeats === 'number' ? nextSeats : Math.max(0, (prev.current_seats ?? 0) - 1),
             }
           : prev
       );
@@ -172,21 +178,25 @@ export default function EventDetailPage() {
     }
   };
 
-  const handleCopyLink = () => {
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(window.location.href).catch(() => {});
+  const handleCopyLink = async () => {
+    if (!navigator.clipboard?.writeText) {
+      toast.error('Trình duyệt không hỗ trợ sao chép tự động vào bộ nhớ tạm.');
+      return;
     }
-    toast.success('Đã sao chép liên kết sự kiện vào bộ nhớ tạm.');
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      toast.success('Đã sao chép liên kết sự kiện vào bộ nhớ tạm.');
+    } catch {
+      toast.error('Không thể truy cập bộ nhớ tạm trên trình duyệt này.');
+    }
   };
 
   const isKiosk = (ev.attendance_mode || 'kiosk_qr') === 'kiosk_qr';
-  const effectiveRadius = isKiosk ? Math.max(Number(ev.radius_meters || 50), 150) : Number(ev.radius_meters || 50);
-  const hasActiveManualPhase = Boolean(
-    ev.manual_phase &&
-      (!ev.manual_phase_expires_at || new Date(ev.manual_phase_expires_at).getTime() > Date.now())
-  );
+  const effectiveRadius = isKiosk ? Math.max(Number(ev.radius_meters || 50), campusFloor) : Number(ev.radius_meters || 50);
+  const hasActiveManualPhase = isManualPhaseActive(ev);
   const canAttendNow = ev.status === 'ongoing' || (hasActiveManualPhase && isRegistered);
-  const activePhaseText = phaseLabelVN(ev.manual_phase);
+  const canCancelReg = canCancelRegistration(ev);
+  const activePhaseText = phaseLabelVN(ev.manual_phase, '');
 
   return (
     <div style={{ maxWidth: 960, margin: '0 auto' }}>
@@ -242,19 +252,19 @@ export default function EventDetailPage() {
               className="badge"
               style={{ background: '#FEF3C7', color: '#92400E', fontWeight: 700, fontSize: 13 }}
             >
-              +{ev.drl_points || 5} Điểm Rèn Luyện
+              +{ev.drl_points ?? 0} Điểm Rèn Luyện
             </span>
           </div>
           <h1 style={{ color: '#FFFFFF', fontSize: 30, marginBottom: 8 }}>{ev.title}</h1>
           <div style={{ fontSize: 14, color: 'rgba(255, 255, 255, 0.88)' }}>
             Đơn vị tổ chức: {ev.organizer_name || 'Ban Tổ Chức Học viện Kỹ thuật Mật mã'}
-            {ev.target_audience ? ` • Đối tượng: ${ev.target_audience}` : ''}
+            {ev.target_audience ? ` | Đối tượng: ${ev.target_audience}` : ''}
           </div>
         </div>
       </div>
 
-      <div className="grid grid-cols-3 gap-8">
-        <div style={{ gridColumn: 'span 2' }}>
+      <div className="split-main-aside">
+        <div>
           <div className="meta-box-grid">
             <div className="meta-box">
               <div className="meta-box-icon">
@@ -286,8 +296,8 @@ export default function EventDetailPage() {
                 <div style={{ fontWeight: 700, fontSize: 14 }}>{ev.location_name}</div>
                 <div style={{ fontSize: 12.5, color: 'var(--color-success)', fontWeight: 600 }}>
                   {isKiosk
-                    ? `Kiosk QR + GPS khuôn viên: ${effectiveRadius}m`
-                    : `Bán kính GPS hợp lệ: ${effectiveRadius}m`}
+                    ? `Kiosk QR + GPS khuôn viên: ≤ ${effectiveRadius}m`
+                    : `Bán kính GPS hợp lệ: ≤ ${effectiveRadius}m`}
                 </div>
               </div>
             </div>
@@ -376,7 +386,7 @@ export default function EventDetailPage() {
                   )}{' '}
                   bằng{' '}
                   <strong>{isKiosk ? 'Kiosk QR + GPS khuôn viên + Khuôn mặt' : 'GPS + Khuôn mặt'}</strong> để
-                  được cộng <strong>+{ev.drl_points || 5} ĐRL</strong>.
+                  được cộng <strong>+{ev.drl_points ?? 0} ĐRL</strong>.
                 </p>
                 {hasActiveManualPhase && activePhaseText && (
                   <div style={{ marginTop: 8 }}>
@@ -399,14 +409,16 @@ export default function EventDetailPage() {
                     <div className="badge badge-success" style={{ justifyContent: 'center', padding: '8px 12px' }}>
                       ✓ Bạn đã đăng ký sự kiện này
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-block btn-sm"
-                      disabled={busy}
-                      onClick={handleCancelRegister}
-                    >
-                      {busy ? 'Đang xử lý...' : 'Hủy đăng ký tham gia'}
-                    </button>
+                    {canCancelReg && (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-block btn-sm"
+                        disabled={busy}
+                        onClick={handleCancelRegister}
+                      >
+                        {busy ? 'Đang xử lý...' : 'Hủy đăng ký tham gia'}
+                      </button>
+                    )}
                   </>
                 ) : (
                   <button

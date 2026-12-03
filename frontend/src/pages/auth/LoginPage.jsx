@@ -1,6 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { useAuth, getHomePathForRole } from '../../context/AuthContext.jsx';
+import { useAuth, getHomePathForRole, getAccountPathForRole } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
 
@@ -8,37 +8,59 @@ export default function LoginPage() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [rememberMe, setRememberMe] = useState(true);
+  const [rememberMe, setRememberMe] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [forgotOpen, setForgotOpen] = useState(false);
-  const [resetIdentifier, setResetIdentifier] = useState('');
 
   const { user, login } = useAuth();
   const { toast } = useFeedback();
   const navigate = useNavigate();
   const location = useLocation();
+  const loginInFlightRef = useRef(false);
 
   useEffect(() => {
     document.title = 'Đăng nhập Hệ thống — KMA Hub';
   }, []);
 
   useEffect(() => {
-    if (user.isAuthenticated) {
-      navigate(getHomePathForRole(user.role), { replace: true });
+    if (user.isAuthenticated && !loginInFlightRef.current) {
+      if (user.mustChangePassword) {
+        navigate(getAccountPathForRole(user.role), { replace: true });
+        return;
+      }
+      const from = location.state?.from;
+      if (typeof from === 'string' && from.startsWith(`/${user.role}/`)) {
+        navigate(from, { replace: true });
+      } else {
+        navigate(getHomePathForRole(user.role), { replace: true });
+      }
     }
-  }, [user.isAuthenticated, user.role, navigate]);
+  }, [user.isAuthenticated, user.role, user.mustChangePassword, location.state, navigate]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (submitting) return;
+    if (!username.trim()) {
+      setErrorMsg('Vui lòng nhập mã sinh viên hoặc email.');
+      return;
+    }
+    if (!password) {
+      setErrorMsg('Vui lòng nhập mật khẩu.');
+      return;
+    }
     setErrorMsg('');
     setSubmitting(true);
+    loginInFlightRef.current = true;
     try {
-      const loggedUser = await login(username, password, rememberMe);
+      const loggedUser = await login(username.trim(), password, rememberMe);
       toast.success(`Chào mừng ${loggedUser.userName || loggedUser.userId} quay trở lại!`);
+      if (loggedUser.mustChangePassword) {
+        navigate(getAccountPathForRole(loggedUser.role), { replace: true });
+        return;
+      }
       const from = location.state?.from;
-      if (from && from.startsWith(`/${loggedUser.role}/`)) {
+      if (typeof from === 'string' && from.startsWith(`/${loggedUser.role}/`)) {
         navigate(from, { replace: true });
       } else {
         navigate(getHomePathForRole(loggedUser.role), { replace: true });
@@ -46,18 +68,9 @@ export default function LoginPage() {
     } catch (err) {
       setErrorMsg(err.message || 'Tên đăng nhập hoặc mật khẩu không chính xác.');
     } finally {
+      loginInFlightRef.current = false;
       setSubmitting(false);
     }
-  };
-
-  const handleResetRequest = (e) => {
-    e.preventDefault();
-    if (!resetIdentifier.trim()) return;
-    toast.info(
-      `Đã ghi nhận yêu cầu cấp lại mật khẩu cho "${resetIdentifier.trim()}". Vui lòng kiểm tra email học viện hoặc liên hệ Phòng Đào tạo (P.201 - Nhà A1).`
-    );
-    setResetIdentifier('');
-    setForgotOpen(false);
   };
 
   return (
@@ -87,7 +100,7 @@ export default function LoginPage() {
             </div>
           )}
 
-          <form id="loginForm" onSubmit={handleSubmit}>
+          <form id="loginForm" noValidate onSubmit={handleSubmit}>
             <div className="form-group">
               <label className="form-label" id="usernameLabel" htmlFor="usernameInput">
                 Mã sinh viên / Email
@@ -96,7 +109,8 @@ export default function LoginPage() {
                 type="text"
                 id="usernameInput"
                 className="form-input"
-                placeholder="Nhập mã sinh viên hoặc email công vụ"
+                autoComplete="username"
+                placeholder="Email hoặc mã sinh viên"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 disabled={submitting}
@@ -113,7 +127,8 @@ export default function LoginPage() {
                   type={showPassword ? 'text' : 'password'}
                   id="passwordInput"
                   className="form-input"
-                  placeholder="Nhập mật khẩu"
+                  autoComplete="current-password"
+                  placeholder="Mật khẩu"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   disabled={submitting}
@@ -201,42 +216,42 @@ export default function LoginPage() {
       <Modal
         open={forgotOpen}
         onClose={() => setForgotOpen(false)}
-        title="Hỗ trợ cấp lại mật khẩu"
+        title="Hướng dẫn cấp lại mật khẩu"
         subtitle="Phòng Đào tạo & Công nghệ thông tin — Học viện KMA"
         maxWidth={460}
+        footer={
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => setForgotOpen(false)}
+          >
+            Đã hiểu
+          </button>
+        }
       >
-        <p style={{ fontSize: 14, color: 'var(--color-text-secondary)', marginBottom: 14 }}>
-          Nhập MSSV hoặc email học viện để gửi yêu cầu hỗ trợ, hoặc liên hệ trực tiếp{' '}
-          <strong>Phòng Đào tạo (P.201 - Nhà A1)</strong> trong giờ hành chính.
+        <p style={{ fontSize: 14, color: 'var(--color-text-secondary)', lineHeight: 1.65, marginBottom: 12 }}>
+          Vì lý do bảo mật tài khoản nội bộ, hệ thống <strong>KMA Hub</strong> không hỗ trợ tự đặt lại mật khẩu trực tuyến.
         </p>
-        <form onSubmit={handleResetRequest}>
-          <div className="form-group">
-            <label className="form-label" htmlFor="resetIdInput">
-              Mã sinh viên / Email công vụ
-            </label>
-            <input
-              id="resetIdInput"
-              type="text"
-              className="form-input"
-              placeholder="Ví dụ: AT180123 hoặc email@actvn.edu.vn"
-              value={resetIdentifier}
-              onChange={(e) => setResetIdentifier(e.target.value)}
-              required
-            />
-          </div>
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              onClick={() => setForgotOpen(false)}
-            >
-              Đóng
-            </button>
-            <button type="submit" className="btn btn-primary btn-sm">
-              Gửi yêu cầu
-            </button>
-          </div>
-        </form>
+        <div
+          style={{
+            padding: '12px 14px',
+            borderRadius: 'var(--radius-md)',
+            background: 'var(--color-bg-muted)',
+            border: '1px solid var(--color-border)',
+            fontSize: 13.5,
+            lineHeight: 1.65,
+            color: 'var(--color-text-primary)',
+          }}
+        >
+          <ul style={{ margin: 0, paddingLeft: 18 }}>
+            <li>
+              <strong>Sinh viên:</strong> Mang thẻ sinh viên liên hệ <strong>Phòng Đào tạo (P.201 - Nhà A1)</strong> trong giờ hành chính.
+            </li>
+            <li>
+              <strong>Ban Tổ chức / Cán bộ:</strong> Liên hệ trực tiếp <strong>Quản trị viên hệ thống (Admin)</strong> để được cấp lại mật khẩu tạm thời.
+            </li>
+          </ul>
+        </div>
       </Modal>
     </div>
   );

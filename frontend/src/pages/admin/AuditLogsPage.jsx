@@ -1,14 +1,17 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { KmaApi } from '../../core/api.js';
 import { downloadCsv, formatDateTimeVN } from '../../core/dataStore.js';
+import {
+  DEFAULT_PAGE_SIZE,
+  formatMetaSeparator,
+  classifyActionGroup,
+} from '../../core/listUtils.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import MonthYearFilter, {
   extractAvailableYears,
   matchesMonthYear,
 } from '../../components/MonthYearFilter.jsx';
-
-const PAGE_SIZE = 8;
 
 const ROLE_META = {
   admin: { label: 'Admin', badge: 'badge-warning' },
@@ -24,41 +27,66 @@ const LOGIN_STATUS_META = {
   LOCKED: { label: 'Tài khoản khóa', badge: 'badge-warning' },
 };
 
+const ACTION_GROUP_OPTIONS = [
+  { key: 'all', label: 'Tất cả hành động' },
+  { key: 'account', label: 'Tài khoản & Phân quyền' },
+  { key: 'event', label: 'Sự kiện' },
+  { key: 'attendance', label: 'Điểm danh' },
+  { key: 'makeup', label: 'Điểm danh bù' },
+  { key: 'system', label: 'Hệ thống & Cấu hình' },
+];
+
 export default function AuditLogsPage() {
   const { toast } = useFeedback();
 
   const [viewMode, setViewMode] = useState('audit'); // audit | logins
   const [logs, setLogs] = useState([]);
   const [loginRows, setLoginRows] = useState([]);
+  const [auditLoaded, setAuditLoaded] = useState(false);
+  const [loginsLoaded, setLoginsLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
 
   const [roleFilter, setRoleFilter] = useState('all');
+  const [actionGroupFilter, setActionGroupFilter] = useState('all');
   const [loginStatusFilter, setLoginStatusFilter] = useState('all');
   const [monthFilter, setMonthFilter] = useState('');
   const [yearFilter, setYearFilter] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [auditRes, loginRes] = await Promise.all([
-        KmaApi.get('/admin/audit-logs?limit=500'),
-        KmaApi.get('/admin/login-history?limit=500'),
-      ]);
-      if (Array.isArray(auditRes)) setLogs(auditRes);
-      if (Array.isArray(loginRes)) setLoginRows(loginRes);
-    } catch (err) {
-      toast.error(err.message || 'Không thể tải nhật ký hệ thống từ CSDL.');
-    } finally {
-      setLoading(false);
-    }
-  }, [toast]);
+  const loadTab = useCallback(
+    async (tab, force = false) => {
+      if (!force && ((tab === 'audit' && auditLoaded) || (tab === 'logins' && loginsLoaded))) {
+        return;
+      }
+      setLoading(true);
+      try {
+        if (tab === 'audit') {
+          const auditRes = await KmaApi.get('/admin/audit-logs?limit=1000');
+          if (Array.isArray(auditRes)) setLogs(auditRes);
+          setAuditLoaded(true);
+        } else {
+          const loginRes = await KmaApi.get('/admin/login-history?limit=1000');
+          if (Array.isArray(loginRes)) setLoginRows(loginRes);
+          setLoginsLoaded(true);
+        }
+      } catch (err) {
+        toast.error(err.message || 'Không thể tải nhật ký hệ thống từ CSDL.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [auditLoaded, loginsLoaded, toast]
+  );
 
   useEffect(() => {
     document.title = 'Nhật ký hệ thống & Lịch sử đăng nhập — KMA Hub';
-    loadData();
-  }, [loadData]);
+  }, []);
+
+  useEffect(() => {
+    loadTab(viewMode, false);
+  }, [viewMode, loadTab]);
 
   const availableYears = useMemo(() => {
     const items = viewMode === 'audit' ? logs : loginRows;
@@ -69,16 +97,18 @@ export default function AuditLogsPage() {
     const q = searchTerm.trim().toLowerCase();
     return logs.filter((l) => {
       const roleOk = roleFilter === 'all' || l.actor_role === roleFilter;
+      const groupOk = actionGroupFilter === 'all' || classifyActionGroup(l) === actionGroupFilter;
       const dateOk = matchesMonthYear(l.created_at, monthFilter, yearFilter);
+      const formattedDetail = formatMetaSeparator(l.detail || '');
       const qOk =
         !q ||
         (l.actor_label || '').toLowerCase().includes(q) ||
         (l.action || '').toLowerCase().includes(q) ||
         (l.target || '').toLowerCase().includes(q) ||
-        (l.detail || '').toLowerCase().includes(q);
-      return roleOk && dateOk && qOk;
+        formattedDetail.toLowerCase().includes(q);
+      return roleOk && groupOk && dateOk && qOk;
     });
-  }, [logs, roleFilter, monthFilter, yearFilter, searchTerm]);
+  }, [logs, roleFilter, actionGroupFilter, monthFilter, yearFilter, searchTerm]);
 
   const filteredLogins = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -92,22 +122,22 @@ export default function AuditLogsPage() {
         (r.full_name || '').toLowerCase().includes(q) ||
         (r.student_code || '').toLowerCase().includes(q) ||
         (r.ip_address || '').toLowerCase().includes(q) ||
-        (r.device_label || '').toLowerCase().includes(q) ||
-        (r.detail || '').toLowerCase().includes(q);
+        formatMetaSeparator(r.device_label || '').toLowerCase().includes(q) ||
+        formatMetaSeparator(r.detail || '').toLowerCase().includes(q);
       return roleOk && statusOk && dateOk && qOk;
     });
   }, [loginRows, roleFilter, loginStatusFilter, monthFilter, yearFilter, searchTerm]);
 
   const activeList = viewMode === 'audit' ? filteredAudit : filteredLogins;
-  const totalPages = Math.max(1, Math.ceil(activeList.length / PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(activeList.length / pageSize));
   useEffect(() => {
     if (page > totalPages) setPage(totalPages);
   }, [page, totalPages]);
 
   const paged = useMemo(() => {
-    const start = (page - 1) * PAGE_SIZE;
-    return activeList.slice(start, start + PAGE_SIZE);
-  }, [activeList, page]);
+    const start = (page - 1) * pageSize;
+    return activeList.slice(start, start + pageSize);
+  }, [activeList, page, pageSize]);
 
   const handleExport = () => {
     if (viewMode === 'audit') {
@@ -116,11 +146,11 @@ export default function AuditLogsPage() {
         ['Thời gian', 'Người thực hiện', 'Vai trò', 'Hành động', 'Đối tượng', 'Chi tiết'],
         filteredAudit.map((l) => [
           formatDateTimeVN(l.created_at),
-          l.actor_label,
+          formatMetaSeparator(l.actor_label),
           l.actor_role,
-          l.action,
-          l.target,
-          l.detail || '',
+          formatMetaSeparator(l.action),
+          formatMetaSeparator(l.target),
+          formatMetaSeparator(l.detail || ''),
         ])
       );
       toast.success(`Đã xuất ${filteredAudit.length} dòng nhật ký thao tác.`);
@@ -134,9 +164,9 @@ export default function AuditLogsPage() {
           r.full_name || '',
           r.actor_role,
           r.ip_address,
-          r.device_label || '',
+          formatMetaSeparator(r.device_label || ''),
           r.status,
-          r.detail || '',
+          formatMetaSeparator(r.detail || ''),
         ])
       );
       toast.success(`Đã xuất ${filteredLogins.length} dòng lịch sử đăng nhập.`);
@@ -161,7 +191,12 @@ export default function AuditLogsPage() {
           </h1>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
-          <button type="button" className="btn btn-outline btn-sm" onClick={loadData}>
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={loading}
+            onClick={() => loadTab(viewMode, true)}
+          >
             Làm mới
           </button>
           <button
@@ -185,7 +220,7 @@ export default function AuditLogsPage() {
             setPage(1);
           }}
         >
-          Nhật ký thao tác hệ thống ({logs.length})
+          Nhật ký thao tác hệ thống{auditLoaded ? ` (${logs.length})` : ''}
         </button>
         <button
           type="button"
@@ -195,21 +230,24 @@ export default function AuditLogsPage() {
             setPage(1);
           }}
         >
-          Lịch sử phiên đăng nhập ({loginRows.length})
+          Lịch sử phiên đăng nhập{loginsLoaded ? ` (${loginRows.length})` : ''}
         </button>
       </div>
 
-      {/* Search + Role + Status + Month/Year Filter Bar */}
+      {((viewMode === 'audit' && logs.length >= 1000) ||
+        (viewMode === 'logins' && loginRows.length >= 1000)) && (
+        <div className="notice" style={{ marginBottom: 16, borderLeftColor: 'var(--color-info)' }}>
+          <div className="notice-title">Giới hạn hiển thị 1.000 bản ghi gần nhất</div>
+          <p>
+            Hệ thống đang tải tối đa 1.000 bản ghi mới nhất để đảm bảo hiệu năng trình duyệt. Hãy sử dụng bộ lọc hoặc Xuất CSV cho phạm vi hiện tại.
+          </p>
+        </div>
+      )}
+
+      {/* Search + Role + Action Group / Status + Month/Year Filter Bar */}
       <div className="card" style={{ marginBottom: 20 }}>
-        <div
-          className="card-body"
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 12,
-          }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+        <div className="card-body kma-filter-toolbar">
+          <div className="kma-filter-row">
             <div className="filter-tabs">
               {[
                 { key: 'all', label: 'Tất cả vai trò' },
@@ -231,55 +269,72 @@ export default function AuditLogsPage() {
               ))}
             </div>
 
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-              {viewMode === 'logins' && (
-                <select
-                  className="form-select"
-                  style={{ width: 150 }}
-                  aria-label="Lọc trạng thái đăng nhập"
-                  value={loginStatusFilter}
-                  onChange={(e) => {
-                    setLoginStatusFilter(e.target.value);
-                    setPage(1);
-                  }}
-                >
-                  <option value="all">Mọi trạng thái</option>
-                  <option value="SUCCESS">Thành công</option>
-                  <option value="FAILED">Thất bại</option>
-                  <option value="LOCKED">Tài khoản khóa</option>
-                </select>
-              )}
+            <input
+              type="text"
+              className="form-input"
+              style={{ width: 310, maxWidth: '100%' }}
+              placeholder={
+                viewMode === 'audit'
+                  ? 'Tìm người thực hiện, hành động, chi tiết'
+                  : 'Tìm tài khoản, IP, thiết bị'
+              }
+              value={searchTerm}
+              onChange={(e) => {
+                setSearchTerm(e.target.value);
+                setPage(1);
+              }}
+            />
+          </div>
 
-              <MonthYearFilter
-                month={monthFilter}
-                year={yearFilter}
-                years={availableYears}
-                onMonthChange={(v) => {
-                  setMonthFilter(v);
-                  setPage(1);
-                }}
-                onYearChange={(v) => {
-                  setYearFilter(v);
-                  setPage(1);
-                }}
-              />
-
-              <input
-                type="text"
-                className="form-input"
-                style={{ width: 250 }}
-                placeholder={
-                  viewMode === 'audit'
-                    ? 'Tìm MSSV, hành động, sự kiện...'
-                    : 'Tìm MSSV, họ tên, IP, thiết bị...'
-                }
-                value={searchTerm}
+          <div className="kma-filter-controls">
+            {viewMode === 'audit' ? (
+              <select
+                className="form-select"
+                style={{ width: 215 }}
+                aria-label="Lọc nhóm hành động"
+                value={actionGroupFilter}
                 onChange={(e) => {
-                  setSearchTerm(e.target.value);
+                  setActionGroupFilter(e.target.value);
                   setPage(1);
                 }}
-              />
-            </div>
+              >
+                {ACTION_GROUP_OPTIONS.map((opt) => (
+                  <option key={opt.key} value={opt.key}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <select
+                className="form-select"
+                style={{ width: 165 }}
+                aria-label="Lọc trạng thái đăng nhập"
+                value={loginStatusFilter}
+                onChange={(e) => {
+                  setLoginStatusFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">Mọi trạng thái</option>
+                <option value="SUCCESS">Thành công</option>
+                <option value="FAILED">Thất bại</option>
+                <option value="LOCKED">Tài khoản khóa</option>
+              </select>
+            )}
+
+            <MonthYearFilter
+              month={monthFilter}
+              year={yearFilter}
+              years={availableYears}
+              onMonthChange={(v) => {
+                setMonthFilter(v);
+                setPage(1);
+              }}
+              onYearChange={(v) => {
+                setYearFilter(v);
+                setPage(1);
+              }}
+            />
           </div>
         </div>
       </div>
@@ -316,24 +371,28 @@ export default function AuditLogsPage() {
                     return (
                       <tr key={l.id}>
                         <td style={{ whiteSpace: 'nowrap', fontSize: 12.5 }}>{formatDateTimeVN(l.created_at)}</td>
-                        <td style={{ maxWidth: 210 }}>
+                        <td style={{ minWidth: 210, maxWidth: 280 }}>
                           <div
-                            title={l.actor_label}
+                            title={formatMetaSeparator(l.actor_label)}
                             style={{
                               fontWeight: 700,
+                              fontSize: 13,
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap',
+                              marginBottom: 3,
                             }}
                           >
-                            {l.actor_label}
+                            {formatMetaSeparator(l.actor_label)}
                           </div>
                           <span className={`badge ${rm.badge}`}>{rm.label}</span>
                         </td>
-                        <td style={{ fontWeight: 600, color: 'var(--color-primary)', maxWidth: 180 }}>
-                          {l.action}
+                        <td style={{ fontWeight: 600, color: 'var(--color-primary)', maxWidth: 190 }}>
+                          {formatMetaSeparator(l.action)}
                         </td>
-                        <td style={{ fontWeight: 600, maxWidth: 200, wordBreak: 'break-word' }}>{l.target}</td>
+                        <td style={{ fontWeight: 600, maxWidth: 200, wordBreak: 'break-word' }}>
+                          {formatMetaSeparator(l.target)}
+                        </td>
                         <td
                           style={{
                             color: 'var(--color-text-secondary)',
@@ -343,7 +402,7 @@ export default function AuditLogsPage() {
                             lineHeight: 1.4,
                           }}
                         >
-                          {l.detail}
+                          {formatMetaSeparator(l.detail) || '—'}
                         </td>
                       </tr>
                     );
@@ -390,11 +449,13 @@ export default function AuditLogsPage() {
                           <span className={`badge ${rm.badge}`}>{rm.label}</span>
                         </td>
                         <td style={{ fontFamily: 'monospace', fontWeight: 600, fontSize: 13 }}>{r.ip_address}</td>
-                        <td style={{ fontSize: 13 }}>{r.device_label || '—'}</td>
+                        <td style={{ fontSize: 13 }}>{formatMetaSeparator(r.device_label) || '—'}</td>
                         <td>
                           <span className={`badge ${sm.badge}`}>{sm.label}</span>
                         </td>
-                        <td style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>{r.detail || '—'}</td>
+                        <td style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>
+                          {formatMetaSeparator(r.detail) || '—'}
+                        </td>
                       </tr>
                     );
                   })
@@ -406,8 +467,9 @@ export default function AuditLogsPage() {
         <Pagination
           page={page}
           totalItems={activeList.length}
-          pageSize={PAGE_SIZE}
+          pageSize={pageSize}
           onPageChange={setPage}
+          onPageSizeChange={setPageSize}
           itemLabel={viewMode === 'audit' ? 'nhật ký' : 'phiên đăng nhập'}
         />
       </div>

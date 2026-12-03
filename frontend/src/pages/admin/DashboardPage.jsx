@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import { formatDateTimeVN } from '../../core/dataStore.js';
+import { formatMetaSeparator } from '../../core/listUtils.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 
 export default function DashboardPage() {
@@ -41,7 +42,7 @@ export default function DashboardPage() {
           <div className="stat-label">Tổng tài khoản hệ thống</div>
           <div className="stat-value">{loading ? '—' : stats?.total_users ?? 0}</div>
           <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)', marginTop: 4 }}>
-            Đang khóa: {stats?.locked_users ?? 0} • Ảnh mặt SV: {stats?.total_face_profiles ?? 0}
+            Đang khóa: {stats?.locked_users ?? 0} | Ảnh mặt SV: {stats?.total_face_profiles ?? 0}
           </div>
         </div>
         <div className="stat-card">
@@ -65,8 +66,8 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-3 gap-8">
-        <div className="card" style={{ gridColumn: 'span 2' }}>
+      <div className="split-main-aside">
+        <div className="card">
           <div className="card-header">
             <h3 style={{ fontSize: 16, margin: 0 }}>Hoạt động quản trị gần đây</h3>
             <Link to="/admin/audit-logs" className="action-link" style={{ fontSize: 13 }}>
@@ -100,9 +101,9 @@ export default function DashboardPage() {
                   recentLogs.map((l) => (
                     <tr key={l.id}>
                       <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>{formatDateTimeVN(l.created_at)}</td>
-                      <td style={{ fontWeight: 600 }}>{l.actor_label}</td>
-                      <td style={{ color: 'var(--color-primary)', fontWeight: 600 }}>{l.action}</td>
-                      <td>{l.target}</td>
+                      <td style={{ fontWeight: 600 }}>{formatMetaSeparator(l.actor_label)}</td>
+                      <td style={{ color: 'var(--color-primary)', fontWeight: 600 }}>{formatMetaSeparator(l.action)}</td>
+                      <td>{formatMetaSeparator(l.target)}</td>
                     </tr>
                   ))
                 )}
@@ -116,7 +117,7 @@ export default function DashboardPage() {
             <h3 style={{ fontSize: 16, margin: 0 }}>Lối tắt Quản trị</h3>
           </div>
           <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <Link to="/admin/events" className="btn btn-primary btn-block btn-sm">
+            <Link to="/admin/events" className="btn btn-outline btn-block btn-sm">
               Giám sát &amp; Hậu kiểm sự kiện
             </Link>
             <Link to="/admin/users" className="btn btn-outline btn-block btn-sm">
@@ -128,7 +129,7 @@ export default function DashboardPage() {
             <Link to="/admin/locations" className="btn btn-outline btn-block btn-sm">
               Quản lý Địa điểm &amp; Tọa độ GPS
             </Link>
-            <Link to="/admin/categories" className="btn btn-ghost btn-block btn-sm">
+            <Link to="/admin/categories" className="btn btn-outline btn-block btn-sm">
               Quản lý Danh mục &amp; Khung ĐRL
             </Link>
           </div>

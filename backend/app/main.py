@@ -3,8 +3,11 @@ KMA Hub — Main Application Entry Point (Hardened SEC-03, SEC-04, SEC-06, SEC-1
 File: backend/app/main.py
 """
 
+import anyio
+import logging
 import os
-from fastapi import FastAPI, Depends, Request
+from typing import Optional, Set
+from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -12,7 +15,9 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .core.config import settings
-from .core.database import get_db
+from .core.database import SessionLocal, get_db
+from .core.security import decode_access_token
+from .models.models import User
 from .services.uploads import UPLOAD_ROOT, ensure_upload_dirs
 from .routers import (
     auth,
@@ -24,6 +29,8 @@ from .routers import (
     notifications,
     media,
 )
+
+logger = logging.getLogger(__name__)
 
 is_dev = settings.APP_ENV.strip().lower() == "development"
 
@@ -38,9 +45,12 @@ app = FastAPI(
 )
 
 # -----------------------------------------------------------------------------
-# SEC-06 & SEC-AUD-02: Streaming ASGI Body-Size Guard (handles both Content-Length
-# and Transfer-Encoding: chunked) + Defensive HTTP Security Headers
+# SEC-06, SEC-AUD-02 & SEC-H01: Streaming ASGI Body-Size Guard (handles both
+# Content-Length and Transfer-Encoding: chunked) + Pre-Auth Gate on >1MB routes
+# + Defensive HTTP Security Headers
 # -----------------------------------------------------------------------------
+MAX_UNAUTH_BODY_BYTES = 64 * 1024  # 64 KB cap for unauthenticated / wrong-role requests
+MAX_ELEVATED_THRESHOLD_BYTES = 1024 * 1024  # 1 MB threshold requiring valid Bearer role
 MAX_BULK_FACE_BODY_BYTES = 500 * 1024 * 1024  # Bulk student face photos (.zip / folder up to 500MB)
 MAX_MAKEUP_BODY_BYTES = 16 * 1024 * 1024  # 3 images x 5MB + multipart overhead
 MAX_BULK_IMPORT_BODY_BYTES = 15 * 1024 * 1024  # Excel/CSV up to 10MB + multipart overhead
@@ -55,15 +65,104 @@ _SECURITY_HEADERS = [
 
 
 def _resolve_body_limit(path: str) -> int:
-    if path.endswith("/admin/faces/bulk"):
+    norm_path = (path or "").rstrip("/")
+    if norm_path.endswith("/admin/faces/bulk"):
         return MAX_BULK_FACE_BODY_BYTES
-    if path.endswith("/admin/users/import"):
+    if norm_path.endswith("/admin/users/import"):
         return MAX_BULK_IMPORT_BODY_BYTES
-    if path.endswith("/makeup/submit"):
+    if norm_path.endswith("/admin/system-config/home-banner"):
+        return MAX_DEFAULT_UPLOAD_BODY_BYTES
+    if norm_path.endswith("/btc/events/upload-banner"):
+        return MAX_DEFAULT_UPLOAD_BODY_BYTES
+    if "/admin/faces/" in norm_path and not norm_path.endswith("/bulk-delete"):
+        return MAX_DEFAULT_UPLOAD_BODY_BYTES
+    if norm_path.endswith("/makeup/submit"):
         return MAX_MAKEUP_BODY_BYTES
-    if path.endswith("/attendance/verify"):
+    if norm_path.endswith("/attendance/verify"):
         return MAX_ATTENDANCE_BODY_BYTES
-    return MAX_DEFAULT_UPLOAD_BODY_BYTES
+    return MAX_ELEVATED_THRESHOLD_BYTES
+
+
+def _allowed_roles_for_elevated_path(path: str) -> Set[str]:
+    norm_path = (path or "").rstrip("/")
+    if "/admin/" in norm_path or norm_path.endswith("/admin"):
+        return {"admin"}
+    if "/btc/" in norm_path or norm_path.endswith("/btc"):
+        return {"btc", "admin"}
+    if norm_path.endswith("/makeup/submit") or norm_path.endswith("/attendance/verify"):
+        return {"student"}
+    return {"student", "btc", "admin"}
+
+
+def _verify_elevated_user_in_db(user_id: str, token_version: int, allowed_roles: Set[str]) -> bool:
+    """F-05: Lightweight DB check ensuring revoked/locked/must-change-password tokens cannot claim >64KB limits."""
+    db = SessionLocal()
+    try:
+        row = (
+            db.query(User.role, User.is_active, User.token_version, User.must_change_password)
+            .filter(User.id == user_id)
+            .first()
+        )
+        if not row:
+            return False
+        db_role, db_active, db_tv, db_must_change = row
+        if not bool(db_active):
+            return False
+        if int(db_tv or 1) != token_version:
+            return False
+        if (db_role or "").strip().lower() not in allowed_roles:
+            return False
+        if bool(db_must_change):
+            return False
+        return True
+    except Exception as exc:
+        logger.warning("Pre-auth elevated body-size DB verification failed: %s", exc)
+        return False
+    finally:
+        db.close()
+
+
+async def _check_elevated_auth_status(raw_headers: dict, path: str) -> str:
+    """
+    Returns:
+      - 'ok': valid active user allowed on this elevated path
+      - 'unauth': Authorization Bearer header present, but expired/revoked/invalid -> return 401 instead of 413
+      - 'denied': missing/malformed header or forbidden role/state -> clamp to 64KB
+    """
+    auth_raw: Optional[bytes] = raw_headers.get(b"authorization")
+    if not auth_raw:
+        return "denied"
+    try:
+        auth_str = auth_raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return "denied"
+    if not auth_str.lower().startswith("bearer "):
+        return "denied"
+    token = auth_str[7:].strip()
+    if not token:
+        return "denied"
+    payload = decode_access_token(token)
+    if not isinstance(payload, dict):
+        return "unauth"
+    user_id = payload.get("sub")
+    raw_tv = payload.get("tv")
+    if not user_id or raw_tv is None or payload.get("exp") is None:
+        return "unauth"
+    try:
+        token_version = int(raw_tv)
+    except (TypeError, ValueError):
+        return "unauth"
+    role = (payload.get("role") or "").strip().lower()
+    allowed_roles = _allowed_roles_for_elevated_path(path)
+    if role not in allowed_roles:
+        return "denied"
+    ok = await anyio.to_thread.run_sync(
+        _verify_elevated_user_in_db,
+        str(user_id),
+        token_version,
+        allowed_roles,
+    )
+    return "ok" if ok else "unauth"
 
 
 class _PayloadTooLargeError(Exception):
@@ -83,8 +182,8 @@ class SecurityAndSizeGuardMiddleware:
             return
 
         method = (scope.get("method") or "GET").upper()
-        path = scope.get("path") or ""
-        limit = _resolve_body_limit(path)
+        path = (scope.get("path") or "").rstrip("/")
+        elevated_limit = _resolve_body_limit(path)
         response_started = False
         too_large = False
 
@@ -103,11 +202,14 @@ class SecurityAndSizeGuardMiddleware:
             await send(message)
 
         async def send_413_response(max_bytes: int):
-            limit_mb = max(1, max_bytes // (1024 * 1024))
+            if max_bytes >= 1024 * 1024:
+                limit_label = f"{max_bytes // (1024 * 1024)}MB"
+            else:
+                limit_label = f"{max(1, max_bytes // 1024)}KB"
             resp = JSONResponse(
                 status_code=413,
                 content={
-                    "detail": f"Kích thước dữ liệu tải lên vượt quá giới hạn cho phép (tối đa {limit_mb}MB cho thao tác này)."
+                    "detail": f"Kích thước dữ liệu tải lên vượt quá giới hạn cho phép (tối đa {limit_label} cho thao tác này)."
                 },
             )
             async def _raw_send_with_headers(message):
@@ -121,19 +223,54 @@ class SecurityAndSizeGuardMiddleware:
                 await send(message)
             await resp(scope, receive, _raw_send_with_headers)
 
+        async def send_401_response():
+            resp = JSONResponse(
+                status_code=401,
+                content={"detail": "Phiên làm việc hết hạn hoặc đã bị thu hồi. Vui lòng đăng nhập lại."},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+            async def _raw_send_401(message):
+                if message.get("type") == "http.response.start":
+                    headers = list(message.get("headers") or [])
+                    existing_names = {k.lower() for k, _ in headers}
+                    for h_name, h_val in _SECURITY_HEADERS:
+                        if h_name not in existing_names:
+                            headers.append((h_name, h_val))
+                    message = {**message, "headers": headers}
+                await send(message)
+            await resp(scope, receive, _raw_send_401)
+
         if method in ("POST", "PUT", "PATCH"):
             raw_headers = dict(
                 (k.lower(), v) for k, v in (scope.get("headers") or [])
             )
             cl_raw = raw_headers.get(b"content-length")
+            cl_val: Optional[int] = None
             if cl_raw is not None:
                 try:
                     cl_val = int(cl_raw.decode("ascii").strip())
                 except (ValueError, UnicodeDecodeError):
-                    cl_val = -1
-                if cl_val < 0 or cl_val > limit:
-                    await send_413_response(limit)
+                    await send_413_response(MAX_UNAUTH_BODY_BYTES)
                     return
+                if cl_val < 0:
+                    await send_413_response(MAX_UNAUTH_BODY_BYTES)
+                    return
+
+            if cl_val is not None and cl_val <= MAX_UNAUTH_BODY_BYTES:
+                # Fast-path: small payloads (<=64KB) never need elevated DB pre-auth
+                limit = MAX_UNAUTH_BODY_BYTES
+            elif elevated_limit > MAX_UNAUTH_BODY_BYTES:
+                auth_state = await _check_elevated_auth_status(raw_headers, path)
+                if auth_state == "unauth":
+                    await send_401_response()
+                    return
+                limit = elevated_limit if auth_state == "ok" else MAX_UNAUTH_BODY_BYTES
+            else:
+                limit = elevated_limit
+
+            if cl_val is not None and cl_val > limit:
+                await send_413_response(limit)
+                return
 
             received_bytes = 0
 
@@ -213,7 +350,8 @@ def health_check(db: Session = Depends(get_db)):
         db.execute(text("SELECT 1"))
         db_status = "connected"
         api_status = "healthy"
-    except Exception:
+    except Exception as exc:
+        logger.warning("Database health check failed: %s", exc)
         db_status = "disconnected"
         api_status = "degraded"
 

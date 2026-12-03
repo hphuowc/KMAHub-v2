@@ -1,5 +1,5 @@
 """
-KMA Hub — SQLAlchemy ORM Models (13 Tables)
+KMA Hub — SQLAlchemy ORM Models (16 Tables)
 File: backend/app/models/models.py
 """
 
@@ -16,6 +16,7 @@ from sqlalchemy import (
     ForeignKey,
     JSON,
     Boolean,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import deferred, relationship
 from ..core.database import Base
@@ -79,9 +80,10 @@ class StudentFaceProfile(Base):
     __tablename__ = "student_face_profiles"
 
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
-    image_url = Column(String(500), nullable=False)
+    image_url = Column(String(500), nullable=False, index=True)
     file_name = Column(String(200), nullable=True)
-    face_encoding = Column(JSON, nullable=True)
+    # BUG-02: Defer 512-D embedding JSON so login/user/face listing queries avoid pulling ~10KB per row
+    face_encoding = deferred(Column(JSON, nullable=True))
     updated_by = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(DateTime, default=vn_now, nullable=False)
     updated_at = Column(DateTime, default=vn_now, onupdate=vn_now, nullable=False)
@@ -141,7 +143,7 @@ class Event(Base):
     organizer_name = Column(String(150), nullable=False)
     target_audience = Column(String(255), nullable=True, default="Toàn thể sinh viên Học viện KMA")
 
-    location_id = Column(Integer, ForeignKey("locations.id"), nullable=True)
+    location_id = Column(Integer, ForeignKey("locations.id", ondelete="SET NULL"), nullable=True)
     location_name = Column(String(200), nullable=False)
     latitude = Column(Numeric(10, 8), nullable=False)
     longitude = Column(Numeric(11, 8), nullable=False)
@@ -186,7 +188,7 @@ class EventAgenda(Base):
     __tablename__ = "event_agendas"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    event_id = Column(String(50), ForeignKey("events.id"), nullable=False, index=True)
+    event_id = Column(String(50), ForeignKey("events.id", ondelete="CASCADE"), nullable=False, index=True)
     time_slot = Column(String(50), nullable=False)
     title = Column(String(200), nullable=False)
     description = Column(Text, nullable=True)
@@ -200,10 +202,11 @@ class EventAgenda(Base):
 # ----------------------------------------------------------------------------
 class EventRegistration(Base):
     __tablename__ = "event_registrations"
+    __table_args__ = (UniqueConstraint("event_id", "user_id", name="uk_event_user"),)
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    event_id = Column(String(50), ForeignKey("events.id"), nullable=False, index=True)
-    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
+    event_id = Column(String(50), ForeignKey("events.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     status = Column(Enum("registered", "cancelled", name="reg_status_enum"), default="registered", nullable=False)
     registered_at = Column(DateTime, default=vn_now, nullable=False)
 
@@ -218,24 +221,26 @@ class Attendance(Base):
     __tablename__ = "attendances"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    event_id = Column(String(50), ForeignKey("events.id"), nullable=False, index=True)
-    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
+    event_id = Column(String(50), ForeignKey("events.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     check_type = Column(Enum("CHECKIN", "MIDCHECK", "CHECKOUT", name="check_type_enum"), nullable=False)
     checked_at = Column(DateTime, default=vn_now, nullable=False, index=True)
 
-    # GPS metrics
-    user_latitude = Column(Numeric(10, 8), nullable=False)
-    user_longitude = Column(Numeric(11, 8), nullable=False)
-    distance_meters = Column(Numeric(8, 2), nullable=False)
+    # GPS metrics (nullable for manual makeup approvals without GPS)
+    user_latitude = Column(Numeric(10, 8), nullable=True)
+    user_longitude = Column(Numeric(11, 8), nullable=True)
+    distance_meters = Column(Numeric(8, 2), nullable=True)
     gps_accuracy = Column(Numeric(8, 2), nullable=True)
     gps_valid = Column(Boolean, default=True, nullable=False)
 
     # Face AI & Liveness metrics
-    face_match_percent = Column(Numeric(5, 2), nullable=False)
+    face_match_percent = Column(Numeric(5, 2), nullable=True)
     face_distance = Column(Numeric(6, 4), nullable=True)
     face_valid = Column(Boolean, default=True, nullable=False)
-    captured_image_url = Column(String(255), nullable=True)
-    frame2_image_url = Column(String(255), nullable=True)
+    captured_image_url = Column(String(255), nullable=True, index=True)
+    frame2_image_url = Column(String(255), nullable=True, index=True)
+    frame1_sha256 = Column(String(64), nullable=True, index=True)
+    frame1_phash = Column(String(32), nullable=True, index=True)
     liveness_passed = Column(Boolean, default=False, nullable=False)
     liveness_score = Column(Numeric(5, 2), nullable=True)
     liveness_challenge = Column(String(30), nullable=True)
@@ -251,7 +256,7 @@ class Attendance(Base):
     )
     note = Column(String(255), nullable=True)
 
-    reviewer_id = Column(String(36), ForeignKey("users.id"), nullable=True)
+    reviewer_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     reviewed_at = Column(DateTime, nullable=True)
 
     event = relationship("Event", back_populates="attendances")
@@ -287,9 +292,9 @@ class MakeupRequest(Base):
     __tablename__ = "makeup_requests"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    event_id = Column(String(50), ForeignKey("events.id"), nullable=False, index=True)
-    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
-    check_type = Column(Enum("CHECKIN", "CHECKOUT", "BOTH", name="makeup_type_enum"), default="CHECKIN", nullable=False)
+    event_id = Column(String(50), ForeignKey("events.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    check_type = Column(Enum("CHECKIN", "MIDCHECK", "CHECKOUT", "BOTH", name="makeup_type_enum"), default="CHECKIN", nullable=False)
     reason = Column(Text, nullable=False)
     status = Column(
         Enum("PENDING_REVIEW", "APPROVED", "REJECTED", name="makeup_status_enum"),
@@ -299,7 +304,7 @@ class MakeupRequest(Base):
     )
     submitted_at = Column(DateTime, default=vn_now, nullable=False)
 
-    reviewer_id = Column(String(36), ForeignKey("users.id"), nullable=True)
+    reviewer_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     reviewed_at = Column(DateTime, nullable=True)
     review_note = Column(Text, nullable=True)
 
@@ -316,8 +321,9 @@ class MakeupEvidence(Base):
     __tablename__ = "makeup_evidences"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    makeup_request_id = Column(Integer, ForeignKey("makeup_requests.id"), nullable=False, index=True)
-    image_url = Column(String(255), nullable=False)
+    makeup_request_id = Column(Integer, ForeignKey("makeup_requests.id", ondelete="CASCADE"), nullable=False, index=True)
+    image_url = Column(String(255), nullable=False, index=True)
+    image_sha256 = Column(String(64), nullable=True, index=True)
     file_name = Column(String(150), nullable=True)
     image_order = Column(Integer, default=1, nullable=False)
     uploaded_at = Column(DateTime, default=vn_now, nullable=False)
@@ -346,7 +352,7 @@ class Notification(Base):
     __tablename__ = "notifications"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(String(36), ForeignKey("users.id"), nullable=True, index=True)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
     target_role = Column(Enum("all", "student", "btc", "admin", name="notif_role_enum"), default="all", nullable=False)
     title = Column(String(150), nullable=False)
     content = Column(Text, nullable=False)
@@ -371,6 +377,7 @@ class NotificationRead(Base):
     notification_id = Column(Integer, ForeignKey("notifications.id", ondelete="CASCADE"), primary_key=True)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, index=True)
     read_at = Column(DateTime, default=vn_now, nullable=False)
+    is_deleted = Column(Boolean, default=False, nullable=False)
 
 
 # ----------------------------------------------------------------------------
@@ -383,12 +390,14 @@ class AuditLog(Base):
     actor_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     actor_label = Column(String(120), nullable=False)
     actor_role = Column(Enum("student", "btc", "admin", "system", name="audit_role_enum"), default="admin", nullable=False)
+    event_id = Column(String(50), ForeignKey("events.id", ondelete="SET NULL"), nullable=True, index=True)
     action = Column(String(150), nullable=False)
     target = Column(String(255), nullable=False)
     detail = Column(Text, nullable=True)
     created_at = Column(DateTime, default=vn_now, nullable=False, index=True)
 
     actor = relationship("User", foreign_keys=[actor_id])
+    event = relationship("Event", foreign_keys=[event_id])
 
 
 # ----------------------------------------------------------------------------

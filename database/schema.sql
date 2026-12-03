@@ -2,7 +2,7 @@
 -- KMA Hub — Hệ thống Quản lý Sự kiện & Điểm danh Sinh viên KMA
 -- Database Schema: MySQL 8.0+
 -- File: database/schema.sql
--- Gồm 14 bảng chuẩn hóa quan hệ 3NF, hỗ trợ UTF8MB4 & InnoDB Foreign Keys
+-- Gồm 16 bảng chuẩn hóa quan hệ 3NF, hỗ trợ UTF8MB4 & InnoDB Foreign Keys
 -- (Múi giờ thống nhất: Asia/Ho_Chi_Minh +07:00)
 -- ============================================================================
 
@@ -58,7 +58,7 @@ CREATE TABLE `users` (
   `management_scope` VARCHAR(150) DEFAULT NULL COMMENT 'Phạm vi quản lý sự kiện',
 
   -- Dữ liệu vector khuôn mặt dự phòng (đồng bộ từ student_face_profiles)
-  `face_encoding` JSON DEFAULT NULL COMMENT 'Mảng vector số thực 128 chiều khuôn mặt',
+  `face_encoding` JSON DEFAULT NULL COMMENT 'Mảng vector số thực 512 chiều khuôn mặt (ArcFace)',
   `face_registered_at` DATETIME DEFAULT NULL COMMENT 'Thời điểm cập nhật dữ liệu khuôn mặt',
 
   `is_active` TINYINT(1) NOT NULL DEFAULT 1 COMMENT 'Trạng thái hoạt động (1: Hoạt động, 0: Khóa)',
@@ -81,13 +81,14 @@ CREATE TABLE `student_face_profiles` (
   `user_id` VARCHAR(36) NOT NULL PRIMARY KEY COMMENT 'Khóa chính kiêm khóa ngoại 1-1 tới users.id',
   `image_url` VARCHAR(500) NOT NULL COMMENT 'Đường dẫn ảnh chân dung xác minh bảo vệ qua API (/api/media/faces/...)',
   `file_name` VARCHAR(200) DEFAULT NULL COMMENT 'Tên tệp gốc khi Admin tải lên',
-  `face_encoding` JSON DEFAULT NULL COMMENT 'Vector 128-D (dành cho model AI huấn luyện ngoài)',
+  `face_encoding` JSON DEFAULT NULL COMMENT 'Vector 512-D (ArcFace MobileFaceNet)',
   `updated_by` VARCHAR(36) DEFAULT NULL COMMENT 'Admin đã thêm/cập nhật ảnh',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 
   CONSTRAINT `fk_face_profile_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `fk_face_profile_admin` FOREIGN KEY (`updated_by`) REFERENCES `users` (`id`) ON DELETE SET NULL
+  CONSTRAINT `fk_face_profile_admin` FOREIGN KEY (`updated_by`) REFERENCES `users` (`id`) ON DELETE SET NULL,
+  INDEX `idx_face_profiles_image_url` (`image_url`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Hồ sơ ảnh xác minh khuôn mặt 1-1 của sinh viên';
 
 
@@ -207,7 +208,9 @@ CREATE TABLE `event_registrations` (
   UNIQUE KEY `uk_event_user` (`event_id`, `user_id`),
   CONSTRAINT `fk_reg_event` FOREIGN KEY (`event_id`) REFERENCES `events` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_reg_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
-  INDEX `idx_reg_user` (`user_id`)
+  INDEX `idx_reg_user` (`user_id`),
+  INDEX `idx_reg_event_status` (`event_id`, `status`),
+  INDEX `idx_reg_user_event_status` (`user_id`, `event_id`, `status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Danh sách đăng ký tham gia của sinh viên';
 
 
@@ -221,19 +224,21 @@ CREATE TABLE `attendances` (
   `check_type` ENUM('CHECKIN', 'MIDCHECK', 'CHECKOUT') NOT NULL COMMENT 'Loại điểm danh',
   `checked_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'Thời điểm gửi yêu cầu điểm danh (+07:00)',
 
-  -- Dữ liệu định vị GPS
-  `user_latitude` DECIMAL(10, 8) NOT NULL COMMENT 'Vĩ độ thực tế của thiết bị sinh viên',
-  `user_longitude` DECIMAL(11, 8) NOT NULL COMMENT 'Kinh độ thực tế của thiết bị sinh viên',
-  `distance_meters` DECIMAL(8, 2) NOT NULL COMMENT 'Khoảng cách Haversine tới tâm sự kiện (mét)',
+  -- Dữ liệu định vị GPS (NULL với bản ghi duyệt bù thủ công không qua GPS)
+  `user_latitude` DECIMAL(10, 8) DEFAULT NULL COMMENT 'Vĩ độ thực tế của thiết bị sinh viên',
+  `user_longitude` DECIMAL(11, 8) DEFAULT NULL COMMENT 'Kinh độ thực tế của thiết bị sinh viên',
+  `distance_meters` DECIMAL(8, 2) DEFAULT NULL COMMENT 'Khoảng cách Haversine tới tâm sự kiện (mét)',
   `gps_accuracy` DECIMAL(8, 2) DEFAULT NULL COMMENT 'Sai số GPS do thiết bị báo cáo (mét)',
   `gps_valid` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '1 nếu khoảng cách <= bán kính quy định',
 
   -- Dữ liệu nhận diện khuôn mặt Face AI & Liveness
-  `face_match_percent` DECIMAL(5, 2) NOT NULL COMMENT '% Trùng khớp khuôn mặt hiệu chuẩn (ArcFace)',
+  `face_match_percent` DECIMAL(5, 2) DEFAULT NULL COMMENT '% Trùng khớp khuôn mặt hiệu chuẩn (ArcFace, NULL với duyệt bù thủ công)',
   `face_distance` DECIMAL(6, 4) DEFAULT NULL COMMENT 'Độ tương đồng Cosine gốc (-1..1)',
   `face_valid` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '1 nếu % khớp >= ngưỡng system_configs',
   `captured_image_url` VARCHAR(255) DEFAULT NULL COMMENT 'Frame 1: Ảnh chụp chính diện từ camera',
   `frame2_image_url` VARCHAR(255) DEFAULT NULL COMMENT 'Frame 2: Ảnh quay đầu Liveness từ camera',
+  `frame1_sha256` VARCHAR(64) DEFAULT NULL COMMENT 'SHA-256 ảnh Frame 1 chống phát lại (AC-01)',
+  `frame1_phash` VARCHAR(32) DEFAULT NULL COMMENT '64-bit dHash ảnh Frame 1 chống phát lại (AC-01)',
   `liveness_passed` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '1 nếu đạt Active Liveness (quay đầu) + MiniFASNet',
   `liveness_score` DECIMAL(5, 2) DEFAULT NULL COMMENT 'Điểm xác suất người thật MiniFASNet (0-100%)',
   `liveness_challenge` VARCHAR(30) DEFAULT NULL COMMENT 'Thử thách quay đầu (LEFT / RIGHT)',
@@ -259,7 +264,13 @@ CREATE TABLE `attendances` (
   CONSTRAINT `fk_att_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_att_reviewer` FOREIGN KEY (`reviewer_id`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   INDEX `idx_att_event_user` (`event_id`, `user_id`, `check_type`),
-  INDEX `idx_att_checked_at` (`checked_at`)
+  INDEX `idx_att_checked_at` (`checked_at`),
+  INDEX `idx_att_event_user_phase_status` (`event_id`, `user_id`, `check_type`, `validation_status`),
+  INDEX `idx_att_event_valid_phase` (`event_id`, `is_valid`, `check_type`, `user_id`),
+  INDEX `idx_attendance_captured_img` (`captured_image_url`),
+  INDEX `idx_attendance_frame2_img` (`frame2_image_url`),
+  INDEX `idx_att_user_sha256` (`user_id`, `frame1_sha256`),
+  INDEX `idx_att_user_phash` (`user_id`, `frame1_phash`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Nhật ký điểm danh thời gian thực';
 
 
@@ -273,6 +284,7 @@ CREATE TABLE `attendance_challenges` (
   `check_type` ENUM('CHECKIN', 'MIDCHECK', 'CHECKOUT') NOT NULL,
   `direction` ENUM('LEFT', 'RIGHT') NOT NULL COMMENT 'Hướng quay đầu ngẫu nhiên từ Server',
   `qr_verified` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '1 nếu đã quét đúng mã Kiosk QR 5s',
+  `attempt_count` INT NOT NULL DEFAULT 0 COMMENT 'Số lần thử xác thực trong phiên',
   `expires_at` DATETIME NOT NULL,
   `consumed_at` DATETIME DEFAULT NULL,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -290,7 +302,7 @@ CREATE TABLE `makeup_requests` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `event_id` VARCHAR(50) NOT NULL,
   `user_id` VARCHAR(36) NOT NULL,
-  `check_type` ENUM('CHECKIN', 'CHECKOUT', 'BOTH') NOT NULL DEFAULT 'CHECKIN' COMMENT 'Lượt xin điểm danh bù',
+  `check_type` ENUM('CHECKIN', 'MIDCHECK', 'CHECKOUT', 'BOTH') NOT NULL DEFAULT 'CHECKIN' COMMENT 'Lượt xin điểm danh bù',
   `reason` TEXT NOT NULL COMMENT 'Lý do xin điểm danh bù',
   `status` ENUM('PENDING_REVIEW', 'APPROVED', 'REJECTED') NOT NULL DEFAULT 'PENDING_REVIEW',
 
@@ -314,12 +326,15 @@ CREATE TABLE `makeup_evidences` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `makeup_request_id` INT NOT NULL,
   `image_url` VARCHAR(255) NOT NULL COMMENT 'Đường dẫn ảnh minh chứng có mặt tại sự kiện',
+  `image_sha256` VARCHAR(64) DEFAULT NULL COMMENT 'SHA-256 ảnh minh chứng chống dùng chung giữa nhiều SV (AC-05)',
   `file_name` VARCHAR(150) DEFAULT NULL COMMENT 'Tên file gốc',
   `image_order` TINYINT NOT NULL DEFAULT 1 COMMENT 'Thứ tự ảnh 1, 2, 3',
   `uploaded_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
   CONSTRAINT `fk_evidence_makeup` FOREIGN KEY (`makeup_request_id`) REFERENCES `makeup_requests` (`id`) ON DELETE CASCADE,
-  INDEX `idx_evidence_req` (`makeup_request_id`)
+  INDEX `idx_evidence_req` (`makeup_request_id`),
+  INDEX `idx_makeup_evidences_image_url` (`image_url`),
+  INDEX `idx_makeup_evidences_sha256` (`image_sha256`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Minh chứng ảnh đính kèm đơn điểm danh bù';
 
 
@@ -364,12 +379,13 @@ CREATE TABLE `notification_reads` (
   `notification_id` INT NOT NULL,
   `user_id` VARCHAR(36) NOT NULL,
   `read_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `is_deleted` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '0: Hiển thị, 1: Người dùng đã xóa khỏi hộp thông báo cá nhân',
 
   PRIMARY KEY (`notification_id`, `user_id`),
   CONSTRAINT `fk_notif_read_notif` FOREIGN KEY (`notification_id`) REFERENCES `notifications` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_notif_read_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
   INDEX `idx_notif_read_user` (`user_id`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Trạng thái đã đọc theo từng người dùng cho thông báo broadcast';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Trạng thái đã đọc/đã xóa theo từng người dùng cho thông báo broadcast';
 
 
 -- ----------------------------------------------------------------------------
@@ -380,13 +396,17 @@ CREATE TABLE `audit_logs` (
   `actor_id` VARCHAR(36) DEFAULT NULL COMMENT 'ID người thực hiện (SET NULL nếu user bị xóa)',
   `actor_label` VARCHAR(120) NOT NULL COMMENT 'Email/MSSV hiển thị của người thực hiện',
   `actor_role` ENUM('student', 'btc', 'admin', 'system') NOT NULL DEFAULT 'admin',
+  `event_id` VARCHAR(50) DEFAULT NULL COMMENT 'Mã sự kiện liên quan (SET NULL nếu sự kiện bị xóa)',
   `action` VARCHAR(150) NOT NULL COMMENT 'Tên hành động quản trị',
   `target` VARCHAR(255) NOT NULL COMMENT 'Đối tượng bị tác động',
   `detail` TEXT DEFAULT NULL COMMENT 'Chi tiết thay đổi',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
   CONSTRAINT `fk_audit_actor` FOREIGN KEY (`actor_id`) REFERENCES `users` (`id`) ON DELETE SET NULL,
-  INDEX `idx_audit_role_time` (`actor_role`, `created_at`)
+  CONSTRAINT `fk_audit_logs_event` FOREIGN KEY (`event_id`) REFERENCES `events` (`id`) ON DELETE SET NULL,
+  INDEX `idx_audit_event_id` (`event_id`),
+  INDEX `idx_audit_role_time` (`actor_role`, `created_at`),
+  INDEX `idx_audit_time` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Nhật ký thao tác hệ thống (Audit Logs)';
 
 
@@ -407,5 +427,6 @@ CREATE TABLE `login_history` (
 
   CONSTRAINT `fk_login_history_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
   INDEX `idx_login_user_time` (`user_id`, `logged_in_at`),
-  INDEX `idx_login_time_status` (`logged_in_at`, `status`)
+  INDEX `idx_login_time_status` (`logged_in_at`, `status`),
+  INDEX `idx_login_time` (`logged_in_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Lịch sử phiên đăng nhập người dùng';

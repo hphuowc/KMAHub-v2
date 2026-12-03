@@ -61,6 +61,26 @@ def run_migration() -> None:
             "idx_audit_time",
             "CREATE INDEX `idx_audit_time` ON `audit_logs` (`created_at`)",
         ),
+        (
+            "student_face_profiles",
+            "idx_face_profiles_image_url",
+            "CREATE INDEX `idx_face_profiles_image_url` ON `student_face_profiles` (`image_url`)",
+        ),
+        (
+            "attendances",
+            "idx_attendance_captured_img",
+            "CREATE INDEX `idx_attendance_captured_img` ON `attendances` (`captured_image_url`)",
+        ),
+        (
+            "attendances",
+            "idx_attendance_frame2_img",
+            "CREATE INDEX `idx_attendance_frame2_img` ON `attendances` (`frame2_image_url`)",
+        ),
+        (
+            "makeup_evidences",
+            "idx_makeup_evidences_image_url",
+            "CREATE INDEX `idx_makeup_evidences_image_url` ON `makeup_evidences` (`image_url`)",
+        ),
     ]
 
     with engine.begin() as conn:

@@ -17,8 +17,8 @@ export default function CategoriesPage() {
     name: '',
     slug: 'hoithao',
     desc: '',
-    minDrl: '5',
-    maxDrl: '10',
+    minDrl: '2',
+    maxDrl: '5',
     active: true,
   });
 
@@ -46,8 +46,8 @@ export default function CategoriesPage() {
       name: '',
       slug: 'hoithao',
       desc: '',
-      minDrl: '5',
-      maxDrl: '10',
+      minDrl: '2',
+      maxDrl: '5',
       active: true,
     });
     setModalOpen(true);
@@ -60,8 +60,8 @@ export default function CategoriesPage() {
       name: c.name,
       slug: c.slug || 'hoithao',
       desc: c.description || '',
-      minDrl: String(c.min_drl ?? 5),
-      maxDrl: String(c.max_drl ?? 10),
+      minDrl: String(c.min_drl ?? 2),
+      maxDrl: String(c.max_drl ?? 5),
       active: c.is_active !== false,
     });
     setModalOpen(true);
@@ -69,8 +69,26 @@ export default function CategoriesPage() {
 
   const handleSave = async (e) => {
     e.preventDefault();
-    const minD = Number(form.minDrl) || 4;
-    const maxD = Number(form.maxDrl) || minD;
+    const cleanCode = form.code.trim().toUpperCase();
+    const cleanName = form.name.trim();
+    if (!cleanCode) {
+      toast.error('Vui lòng nhập mã danh mục (không chỉ chứa khoảng trắng).');
+      return;
+    }
+    if (!cleanName) {
+      toast.error('Vui lòng nhập tên danh mục (không chỉ chứa khoảng trắng).');
+      return;
+    }
+    const minD = Number(form.minDrl);
+    const maxD = Number(form.maxDrl);
+    if (!Number.isFinite(minD) || minD < 0 || minD > 25) {
+      toast.error('Điểm RL tối thiểu phải nằm trong khoảng 0 đến 25.');
+      return;
+    }
+    if (!Number.isFinite(maxD) || maxD < 0 || maxD > 25) {
+      toast.error('Điểm RL tối đa phải nằm trong khoảng 0 đến 25.');
+      return;
+    }
     if (maxD < minD) {
       toast.error('Điểm RL tối đa không được nhỏ hơn điểm RL tối thiểu.');
       return;
@@ -144,7 +162,7 @@ export default function CategoriesPage() {
         </button>
       </div>
 
-      <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 24 }}>
+      <div className="grid grid-cols-3 gap-6" style={{ marginBottom: 24 }}>
         <div className="stat-card">
           <div className="stat-label">Tổng nhóm danh mục</div>
           <div className="stat-value">{categories.length}</div>
@@ -159,17 +177,11 @@ export default function CategoriesPage() {
           <div className="stat-label">Sự kiện toàn trường</div>
           <div className="stat-value text-primary">{totalEventsInCats}</div>
         </div>
-        <div className="stat-card">
-          <div className="stat-label">Đồng bộ với form BTC</div>
-          <div className="stat-value" style={{ color: 'var(--color-accent)', fontSize: 22 }}>
-            Trực tiếp
-          </div>
-        </div>
       </div>
 
       <div className="card">
         <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table>
+          <table className="admin-compact-table">
             <thead>
               <tr>
                 <th>Mã danh mục</th>
@@ -187,36 +199,55 @@ export default function CategoriesPage() {
                     Đang tải danh mục sự kiện...
                   </td>
                 </tr>
+              ) : categories.length === 0 ? (
+                <tr>
+                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
+                    Chưa có danh mục sự kiện nào trong hệ thống.
+                  </td>
+                </tr>
               ) : (
                 categories.map((c) => {
                   const drlLabel =
                     c.min_drl === c.max_drl ? `+${c.min_drl} ĐRL` : `+${c.min_drl} đến +${c.max_drl} ĐRL`;
+                  const inUse = (c.event_count || 0) > 0;
                   return (
                     <tr key={c.id}>
                       <td style={{ fontWeight: 700, color: 'var(--color-primary)', whiteSpace: 'nowrap' }}>
                         {c.code}
                       </td>
-                      <td>
+                      <td style={{ maxWidth: 310, wordBreak: 'break-word' }}>
                         <div style={{ fontWeight: 700 }}>{c.name}</div>
-                        <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>{c.description}</div>
+                        <div style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>{c.description}</div>
                       </td>
-                      <td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
                         <span className="badge badge-success">{drlLabel}</span>
                       </td>
-                      <td>{c.event_count || 0}</td>
-                      <td>
+                      <td style={{ whiteSpace: 'nowrap' }}>{c.event_count || 0}</td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
                         <span className={`badge ${c.is_active !== false ? 'badge-success' : 'badge-neutral'}`}>
                           {c.is_active !== false ? 'Đang áp dụng' : 'Đang ẩn'}
                         </span>
                       </td>
                       <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        <div style={{ display: 'inline-flex', gap: 6 }}>
-                          <button type="button" className="btn btn-ghost btn-sm" onClick={() => openEdit(c)}>
+                        <div style={{ display: 'inline-flex', gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ padding: '4px 9px', fontSize: 12 }}
+                            onClick={() => openEdit(c)}
+                          >
                             Sửa
                           </button>
                           <button
                             type="button"
-                            className="btn btn-danger btn-sm"
+                            className={`btn btn-sm ${inUse ? 'btn-ghost' : 'btn-danger'}`}
+                            style={{ padding: '4px 9px', fontSize: 12 }}
+                            disabled={inUse}
+                            title={
+                              inUse
+                                ? `Không thể xóa danh mục đang có ${c.event_count} sự kiện sử dụng`
+                                : 'Xóa danh mục'
+                            }
                             onClick={() => handleDelete(c)}
                           >
                             Xóa
@@ -248,7 +279,7 @@ export default function CategoriesPage() {
                 id="catCode"
                 type="text"
                 className="form-input"
-                placeholder="DM-HOITHAO"
+                placeholder="Nhập mã danh mục"
                 value={form.code}
                 onChange={(e) => setForm((f) => ({ ...f, code: e.target.value }))}
                 required
@@ -280,6 +311,7 @@ export default function CategoriesPage() {
               id="catName"
               type="text"
               className="form-input"
+              placeholder="Nhập tên danh mục"
               value={form.name}
               onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
               required
@@ -294,6 +326,7 @@ export default function CategoriesPage() {
               id="catDesc"
               className="form-input"
               rows={3}
+              placeholder="Nhập mô tả danh mục"
               value={form.desc}
               onChange={(e) => setForm((f) => ({ ...f, desc: e.target.value }))}
             />
@@ -307,7 +340,7 @@ export default function CategoriesPage() {
               <input
                 id="catMin"
                 type="number"
-                min={1}
+                min={0}
                 max={25}
                 className="form-input"
                 value={form.minDrl}
@@ -321,7 +354,7 @@ export default function CategoriesPage() {
               <input
                 id="catMax"
                 type="number"
-                min={1}
+                min={0}
                 max={25}
                 className="form-input"
                 value={form.maxDrl}

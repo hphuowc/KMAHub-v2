@@ -11,6 +11,7 @@ const BtcLayout = lazy(() => import('../layouts/BtcLayout.jsx'));
 const AdminLayout = lazy(() => import('../layouts/AdminLayout.jsx'));
 
 const AccountInfoPage = lazy(() => import('../pages/common/AccountInfoPage.jsx'));
+const ActivityLogsPage = lazy(() => import('../pages/common/ActivityLogsPage.jsx'));
 
 const StudentHomePage = lazy(() => import('../pages/student/HomePage.jsx'));
 const StudentMyEventsPage = lazy(() => import('../pages/student/MyEventsPage.jsx'));
@@ -111,10 +112,10 @@ export default function AppRouter() {
         <Route path="home" element={<StudentHomePage />} />
         <Route path="my-events" element={<StudentMyEventsPage />} />
         <Route path="events/:eventId" element={<StudentEventDetailPage />} />
-        <Route path="event-detail" element={<StudentEventDetailPage />} />
         <Route path="attendance" element={<StudentAttendancePage />} />
         <Route path="history" element={<StudentHistoryPage />} />
         <Route path="makeup" element={<StudentMakeupPage />} />
+        <Route path="activity-logs" element={<ActivityLogsPage roleOverride="student" />} />
         <Route path="account" element={<AccountInfoPage roleOverride="student" />} />
       </Route>
 
@@ -145,6 +146,7 @@ export default function AppRouter() {
         <Route path="registrants" element={<BtcRegistrantsPage />} />
         <Route path="attendance" element={<BtcAttendancePage />} />
         <Route path="reports" element={<BtcReportsPage />} />
+        <Route path="activity-logs" element={<ActivityLogsPage roleOverride="btc" />} />
         <Route path="account" element={<AccountInfoPage roleOverride="btc" />} />
       </Route>
 

@@ -12,7 +12,8 @@ Models loaded lazily from `backend/models/` with single-thread ONNX Runtime sess
 from __future__ import annotations
 
 from collections import OrderedDict
-import math
+import hashlib
+import io
 import os
 import threading
 from dataclasses import dataclass
@@ -112,6 +113,67 @@ class FaceVerificationOutcome:
     reason: str
     borderline_face: bool = False
     borderline_liveness: bool = False
+    fas_score: Optional[float] = None
+
+
+def compute_image_hashes(img_bytes: bytes) -> Tuple[str, Optional[str]]:
+    """
+    AC-01: Computes replay-proof exact SHA-256 hex (64 chars) and perceptual 64-bit dHash
+    (9x8 grayscale horizontal gradient -> 16-char hex) from raw image bytes.
+    """
+    sha256_hex = hashlib.sha256(img_bytes or b"").hexdigest()
+    dhash_hex: Optional[str] = None
+    if not img_bytes:
+        return sha256_hex, None
+
+    gray_9x8 = None
+    if cv2 is not None and np is not None:
+        try:
+            arr = np.frombuffer(img_bytes, dtype=np.uint8)
+            bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if bgr is not None and bgr.size > 0:
+                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                gray_9x8 = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
+        except Exception:
+            gray_9x8 = None
+
+    if gray_9x8 is None:
+        try:
+            from PIL import Image
+
+            with Image.open(io.BytesIO(img_bytes)) as im:
+                g = im.convert("L").resize((9, 8))
+                pixels = list(g.getdata())
+                bits = 0
+                for row in range(8):
+                    row_off = row * 9
+                    for col in range(8):
+                        bits = (bits << 1) | (1 if pixels[row_off + col + 1] > pixels[row_off + col] else 0)
+                dhash_hex = f"{bits:016x}"
+                return sha256_hex, dhash_hex
+        except Exception:
+            return sha256_hex, None
+
+    bits = 0
+    for row in range(8):
+        for col in range(8):
+            bits = (bits << 1) | (1 if int(gray_9x8[row, col + 1]) > int(gray_9x8[row, col]) else 0)
+    dhash_hex = f"{bits:016x}"
+    return sha256_hex, dhash_hex
+
+
+def hamming_distance_hex(h1: Optional[str], h2: Optional[str]) -> int:
+    """AC-01: Returns Hamming bit distance between two hex dHashes (64 on invalid/missing input)."""
+    if not h1 or not h2:
+        return 64
+    s1 = h1.strip().lower()
+    s2 = h2.strip().lower()
+    if len(s1) != len(s2):
+        return 64
+    try:
+        return (int(s1, 16) ^ int(s2, 16)).bit_count()
+    except ValueError:
+        return 64
 
 
 def _create_ort_session(model_path: str):
@@ -140,13 +202,15 @@ def _ensure_sessions() -> Tuple[Optional[object], Optional[object], Optional[obj
 def get_ai_engine_status() -> Dict[str, bool]:
     det, rec, fas = _ensure_sessions()
     deps_ok = cv2 is not None and np is not None and ort is not None
+    fas_ok = deps_ok and fas is not None
     return {
         "onnxruntime_available": ort is not None,
         "opencv_available": cv2 is not None,
         "detector_ready": deps_ok and det is not None,
         "recognizer_ready": deps_ok and rec is not None,
-        "antispoof_ready": deps_ok and fas is not None,
-        "fully_ready": deps_ok and (det is not None and rec is not None),
+        "antispoof_ready": fas_ok,
+        "fas_ready": fas_ok,
+        "fully_ready": deps_ok and (det is not None and rec is not None and fas is not None),
     }
 
 
@@ -438,25 +502,34 @@ def cosine_to_calibrated_percent(cosine_sim: float) -> float:
     return 0.0
 
 
-def calculate_euclidean_distance(vector_a: List[float], vector_b: List[float]) -> float:
-    """Backward-compatible Euclidean distance helper."""
-    if not vector_a or not vector_b:
-        return 1.0
-    min_len = min(len(vector_a), len(vector_b))
-    squared_diff_sum = sum((float(a) - float(b)) ** 2 for a, b in zip(vector_a[:min_len], vector_b[:min_len]))
-    return math.sqrt(squared_diff_sum)
+def calibrated_percent_to_cosine(percent: float) -> float:
+    """Inverse of cosine_to_calibrated_percent for deriving raw cosine threshold from admin % slider."""
+    p = float(percent)
+    if p <= _COSINE_CALIBRATION_POINTS[0][1]:
+        return _COSINE_CALIBRATION_POINTS[0][0]
+    if p >= _COSINE_CALIBRATION_POINTS[-1][1]:
+        return _COSINE_CALIBRATION_POINTS[-1][0]
+    for (x0, y0), (x1, y1) in zip(_COSINE_CALIBRATION_POINTS[:-1], _COSINE_CALIBRATION_POINTS[1:]):
+        if y0 <= p <= y1 and y1 > y0:
+            t = (p - y0) / (y1 - y0)
+            return round(x0 + t * (x1 - x0), 4)
+    return 0.42
 
 
 def extract_embedding_from_image_hook(image_url: Optional[str]) -> Optional[List[float]]:
     """
     Extracts a real 512-D ArcFace embedding strictly server-side from an image on disk.
-    Returns None if no valid face is detected or ONNX models are unavailable.
+    Rejects photos with 0 or >1 faces (`len(faces) != 1`) or face width < 48px.
+    Returns None if invalid or ONNX models are unavailable.
     """
     bgr = _load_bgr_image(image_url)
     if bgr is None:
         return None
     faces = detect_faces(bgr, score_thresh=0.45)
-    if not faces:
+    if len(faces) != 1:
+        return None
+    face_width = float(faces[0].bbox[2] - faces[0].bbox[0])
+    if face_width < 48.0:
         return None
     return align_and_extract_embedding(bgr, faces[0].kps)
 
@@ -547,7 +620,7 @@ def verify_attendance_faces_onnx(
                 raw_cosine=0.45,
                 liveness_passed=True,
                 liveness_score=95.0,
-                reason="[DEMO] Mô hình ONNX chưa tải; áp dụng chế độ demo.",
+                reason="Mô hình nhận diện khuôn mặt chưa sẵn sàng; áp dụng chế độ dự phòng.",
             )
         return FaceVerificationOutcome(
             action="PENDING_REVIEW",
@@ -631,6 +704,7 @@ def verify_attendance_faces_onnx(
     borderline_liveness = False
     liveness_fail_reason = ""
     fas_combined = fas1
+    emb2: Optional[List[float]] = None
 
     if frame2_url:
         img2 = _load_bgr_image(frame2_url)
@@ -639,70 +713,91 @@ def verify_attendance_faces_onnx(
             liveness_fail_reason = "Không phát hiện thấy khuôn mặt ở Bước 2 (quay đầu). Hãy quay nhẹ 15°–20° thôi để mắt mũi vẫn rõ."
         else:
             main_face2 = faces2[0]
-            emb2 = align_and_extract_embedding(img2, main_face2.kps)
-            same_person_cos = calculate_cosine_similarity(emb1, emb2) if emb2 else 0.0
-            yaw1 = compute_yaw_ratio(main_face1.kps)
-            yaw2 = compute_yaw_ratio(main_face2.kps)
-            yaw_delta = abs(yaw2 - yaw1)
+            main_area2 = (main_face2.bbox[2] - main_face2.bbox[0]) * (main_face2.bbox[3] - main_face2.bbox[1])
+            if len(faces2) > 1:
+                sec_area2 = (faces2[1].bbox[2] - faces2[1].bbox[0]) * (faces2[1].bbox[3] - faces2[1].bbox[1])
+                if main_area2 > 0 and (sec_area2 / main_area2) >= 0.45:
+                    liveness_fail_reason = (
+                        "Phát hiện nhiều hơn 1 khuôn mặt ở Bước 2 (quay đầu). "
+                        "Vui lòng chỉ để một mình bạn trước camera."
+                    )
+            if not liveness_fail_reason and (main_face2.bbox[2] - main_face2.bbox[0]) < 48:
+                liveness_fail_reason = (
+                    "Khuôn mặt ở Bước 2 quá nhỏ hoặc quá xa camera. Hãy đưa điện thoại lại gần hơn."
+                )
 
-            fas2 = score_antispoof_minifasnet(img2, main_face2.bbox)
-            if fas1 is not None and fas2 is not None:
-                fas_combined = round(0.65 * fas1 + 0.35 * fas2, 4)
-                liveness_score_pct = round(fas_combined * 100.0, 2)
+            if not liveness_fail_reason:
+                emb2 = align_and_extract_embedding(img2, main_face2.kps)
+                same_person_cos = calculate_cosine_similarity(emb1, emb2) if emb2 else 0.0
+                yaw1 = compute_yaw_ratio(main_face1.kps)
+                yaw2 = compute_yaw_ratio(main_face2.kps)
+                yaw_delta = abs(yaw2 - yaw1)
 
-            if same_person_cos < 0.35:
-                liveness_fail_reason = "Khuôn mặt giữa Frame 1 và Frame 2 không đồng nhất (nghi ngờ đổi người hoặc ảnh giả)."
-            else:
-                # SEC-AUD-05: Enforce signed yaw direction matching server-assigned challenge.
-                # Captured canvas frame is unmirrored: turning head to user's LEFT shifts nose
-                # toward larger x (yaw2 - yaw1 > 0); turning to user's RIGHT shifts nose toward
-                # smaller x (yaw2 - yaw1 < 0).
-                signed_yaw_delta = yaw2 - yaw1
-                expected_dir = (challenge_direction or "").strip().upper()
-                min_yaw_shift = 0.065
+                fas2 = score_antispoof_minifasnet(img2, main_face2.bbox)
+                if fas1 is not None and fas2 is not None:
+                    fas_combined = round(0.65 * fas1 + 0.35 * fas2, 4)
+                    liveness_score_pct = round(fas_combined * 100.0, 2)
 
-                if expected_dir == "LEFT":
-                    if signed_yaw_delta >= min_yaw_shift:
-                        active_ok = True
-                    elif signed_yaw_delta <= -min_yaw_shift:
-                        liveness_fail_reason = (
-                            "Bạn vừa quay đầu sang PHẢI trong khi yêu cầu là sang TRÁI. "
-                            "Hãy quay nhẹ đầu về phía vai TRÁI của bạn rồi chụp lại."
-                        )
-                    else:
-                        liveness_fail_reason = (
-                            f"Chưa ghi nhận chuyển động quay đầu sang TRÁI rõ rệt (độ lệch góc {abs(signed_yaw_delta):.2f}). "
-                            "Hãy quay nhẹ đầu 15°–20° về phía vai TRÁI rồi bấm chụp."
-                        )
-                elif expected_dir == "RIGHT":
-                    if signed_yaw_delta <= -min_yaw_shift:
-                        active_ok = True
-                    elif signed_yaw_delta >= min_yaw_shift:
-                        liveness_fail_reason = (
-                            "Bạn vừa quay đầu sang TRÁI trong khi yêu cầu là sang PHẢI. "
-                            "Hãy quay nhẹ đầu về phía vai PHẢI của bạn rồi chụp lại."
-                        )
-                    else:
-                        liveness_fail_reason = (
-                            f"Chưa ghi nhận chuyển động quay đầu sang PHẢI rõ rệt (độ lệch góc {abs(signed_yaw_delta):.2f}). "
-                            "Hãy quay nhẹ đầu 15°–20° về phía vai PHẢI rồi bấm chụp."
-                        )
+                if same_person_cos < 0.35:
+                    liveness_fail_reason = "Khuôn mặt giữa Frame 1 và Frame 2 không đồng nhất (nghi ngờ đổi người hoặc ảnh giả)."
                 else:
-                    if yaw_delta < min_yaw_shift:
-                        liveness_fail_reason = (
-                            f"Chưa ghi nhận chuyển động quay đầu rõ rệt (độ lệch góc {yaw_delta:.2f}). "
-                            "Hãy quay nhẹ đầu 15°–20° rồi bấm chụp."
-                        )
+                    # SEC-AUD-05: Enforce signed yaw direction matching server-assigned challenge.
+                    # Captured canvas frame is unmirrored: turning head to user's LEFT shifts nose
+                    # toward larger x (yaw2 - yaw1 > 0); turning to user's RIGHT shifts nose toward
+                    # smaller x (yaw2 - yaw1 < 0).
+                    signed_yaw_delta = yaw2 - yaw1
+                    expected_dir = (challenge_direction or "").strip().upper()
+                    min_yaw_shift = 0.065
+
+                    if expected_dir == "LEFT":
+                        if signed_yaw_delta >= min_yaw_shift:
+                            active_ok = True
+                        elif signed_yaw_delta <= -min_yaw_shift:
+                            liveness_fail_reason = (
+                                "Bạn vừa quay đầu sang PHẢI trong khi yêu cầu là sang TRÁI. "
+                                "Hãy quay nhẹ đầu về phía vai TRÁI của bạn rồi chụp lại."
+                            )
+                        else:
+                            liveness_fail_reason = (
+                                f"Chưa ghi nhận chuyển động quay đầu sang TRÁI rõ rệt (độ lệch góc {abs(signed_yaw_delta):.2f}). "
+                                "Hãy quay nhẹ đầu 15°–20° về phía vai TRÁI rồi bấm chụp."
+                            )
+                    elif expected_dir == "RIGHT":
+                        if signed_yaw_delta <= -min_yaw_shift:
+                            active_ok = True
+                        elif signed_yaw_delta >= min_yaw_shift:
+                            liveness_fail_reason = (
+                                "Bạn vừa quay đầu sang TRÁI trong khi yêu cầu là sang PHẢI. "
+                                "Hãy quay nhẹ đầu về phía vai PHẢI của bạn rồi chụp lại."
+                            )
+                        else:
+                            liveness_fail_reason = (
+                                f"Chưa ghi nhận chuyển động quay đầu sang PHẢI rõ rệt (độ lệch góc {abs(signed_yaw_delta):.2f}). "
+                                "Hãy quay nhẹ đầu 15°–20° về phía vai PHẢI rồi bấm chụp."
+                            )
                     else:
-                        active_ok = True
+                        if yaw_delta < min_yaw_shift:
+                            liveness_fail_reason = (
+                                f"Chưa ghi nhận chuyển động quay đầu rõ rệt (độ lệch góc {yaw_delta:.2f}). "
+                                "Hãy quay nhẹ đầu 15°–20° rồi bấm chụp."
+                            )
+                        else:
+                            active_ok = True
     else:
         liveness_fail_reason = "Thiếu ảnh Bước 2 xác nhận người thật (Liveness)."
 
-    # Evaluate Passive MiniFASNet threshold
+    # Evaluate Passive MiniFASNet threshold (SEC-H02: fail-closed when FAS score unavailable)
     passive_strong_spoof = fas_combined is not None and fas_combined < 0.28
     passive_borderline = fas_combined is not None and 0.28 <= fas_combined < 0.50
 
-    if passive_strong_spoof:
+    if fas_combined is None and not allow_demo_auto_pass:
+        liveness_passed = False
+        if not liveness_fail_reason:
+            liveness_fail_reason = (
+                "Không thể đánh giá chống giả mạo MiniFASNet (thiếu điểm FAS). "
+                "Vui lòng chụp lại rõ mặt đủ sáng hoặc chờ BTC đối chiếu."
+            )
+    elif passive_strong_spoof:
         liveness_passed = False
         liveness_fail_reason = (
             f"Cảnh báo chống giả mạo MiniFASNet ({liveness_score_pct}%): "
@@ -733,10 +828,24 @@ def verify_attendance_faces_onnx(
                 "Ảnh mẫu 1:1 trong hồ sơ chưa trích xuất được khuôn mặt chuẩn 512-D (Admin cần thay ảnh chân dung rõ mặt); "
                 "đã chuyển BTC đối chiếu thủ công."
             ),
+            fas_score=fas_combined,
         )
 
     raw_cos = calculate_cosine_similarity(emb1, ref_emb)
     match_pct = cosine_to_calibrated_percent(raw_cos)
+    min_cos = calibrated_percent_to_cosine(float(min_match_percent))
+
+    # AC-08: Verify Frame 2 embedding against 1:1 reference profile too (prevents Frame 2 identity swap)
+    if emb2 is not None:
+        ref_cos2 = calculate_cosine_similarity(emb2, ref_emb)
+        min_ref_cos2 = max(0.32, min_cos - 0.08)
+        if ref_cos2 < min_ref_cos2:
+            liveness_passed = False
+            borderline_liveness = False
+            liveness_fail_reason = (
+                "Khuôn mặt ở Bước 2 (quay đầu) không khớp với hồ sơ đăng ký."
+            )
+
     border_low = max(38.0, float(min_match_percent) - 13.0)
 
     face_valid = match_pct >= float(min_match_percent)
@@ -751,8 +860,9 @@ def verify_attendance_faces_onnx(
             raw_cosine=round(raw_cos, 4),
             liveness_passed=True,
             liveness_score=liveness_score_pct,
-            reason=f"Face AI khớp {match_pct}% (≥ {min_match_percent}%, cos={raw_cos:.3f}) • Liveness đạt"
+            reason=f"Face AI khớp {match_pct}% (≥ {min_match_percent}%, cos={raw_cos:.3f}) | Liveness đạt"
             + (f" ({liveness_score_pct}%)" if liveness_score_pct is not None else ""),
+            fas_score=fas_combined,
         )
 
     # Clear mismatch or failed active liveness / strong spoof -> RETRY on attempts 1..2
@@ -772,6 +882,7 @@ def verify_attendance_faces_onnx(
             reason="; ".join(reasons),
             borderline_face=borderline_face,
             borderline_liveness=borderline_liveness,
+            fas_score=fas_combined,
         )
 
     # Borderline zone -> PENDING_REVIEW for 1-click BTC side-by-side comparison
@@ -790,4 +901,5 @@ def verify_attendance_faces_onnx(
         reason="; ".join(reasons) or "Cần BTC đối chiếu ảnh trực quan.",
         borderline_face=borderline_face,
         borderline_liveness=borderline_liveness,
+        fas_score=fas_combined,
     )

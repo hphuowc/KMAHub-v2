@@ -19,8 +19,9 @@ from ..core.security import (
     create_access_token,
 )
 from ..core.dependencies import get_current_user
-from ..models.models import LoginHistory, User
+from ..models.models import AuditLog, Event, LoginHistory, User
 from ..schemas.schemas import (
+    AuditLogResponse,
     LoginRequest,
     TokenResponse,
     ChangePasswordRequest,
@@ -30,23 +31,23 @@ from ..schemas.schemas import (
 )
 from ..services.event_helpers import serialize_user
 from ..services.login_history_service import extract_client_ip, parse_device_label, record_login_event
-from ..services.system_config_service import record_audit_log
+from ..services.system_config_service import apply_audit_action_group_filter, escape_like, record_audit_log
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 # -----------------------------------------------------------------------------
-# SEC-11 & SEC-AUD-01: Bounded sliding-window login brute-force rate limiter
-# (per IP, per (IP, account), AND IP-independent per account with key eviction)
+# SEC-11 & SEC-02: Bounded sliding-window login brute-force rate limiter
+# (per IP and per (IP, raw_username) — avoids global account lockout DoS & MSSV-email oracle)
 # -----------------------------------------------------------------------------
 _RATE_LOCK = Lock()
 _RATE_WINDOW_SEC = 300  # 5 minutes
 _MAX_FAILS_PER_USER_IP = 8
-_MAX_FAILS_PER_ACCOUNT = 12
-_MAX_FAILS_PER_IP = 30
+_MAX_FAILS_PER_IP = 20
+_MAX_CHANGE_PW_FAILS = 5
 _MAX_TRACKED_KEYS = 5000
 _USER_IP_FAILS: dict[tuple[str, str], deque[float]] = {}
-_ACCOUNT_FAILS: dict[str, deque[float]] = {}
 _IP_FAILS: dict[str, deque[float]] = {}
+_CHANGE_PW_FAILS: dict[str, deque[float]] = {}
 
 
 def _prune_deque(q: deque[float], now_ts: float) -> None:
@@ -92,25 +93,15 @@ def _check_login_rate_limit(client_ip: str, user_key: str) -> None:
             elif len(u_q) >= _MAX_FAILS_PER_USER_IP:
                 raise HTTPException(
                     status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Bạn đã nhập sai mật khẩu quá nhiều lần cho tài khoản này. Vui lòng chờ 5 phút rồi thử lại.",
-                )
-
-        acc_q = _ACCOUNT_FAILS.get(user_key)
-        if acc_q is not None:
-            _prune_deque(acc_q, now_ts)
-            if not acc_q:
-                _ACCOUNT_FAILS.pop(user_key, None)
-            elif len(acc_q) >= _MAX_FAILS_PER_ACCOUNT:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Tài khoản này đang có quá nhiều lần đăng nhập thất bại. Vui lòng chờ 5 phút rồi thử lại.",
+                    detail="Bạn đã nhập sai mật khẩu quá nhiều lần từ thiết bị này. Vui lòng chờ 5 phút rồi thử lại.",
                 )
 
 
-def _record_login_failure(client_ip: str, user_key: str) -> None:
+def _record_login_failure(client_ip: str, *user_keys: str) -> None:
     now_ts = time.monotonic()
+    distinct_keys = {k for k in user_keys if k}
     with _RATE_LOCK:
-        for store in (_IP_FAILS, _USER_IP_FAILS, _ACCOUNT_FAILS):
+        for store in (_IP_FAILS, _USER_IP_FAILS):
             if len(store) >= _MAX_TRACKED_KEYS:
                 _evict_stale_entries(store, now_ts)
 
@@ -118,19 +109,46 @@ def _record_login_failure(client_ip: str, user_key: str) -> None:
         _prune_deque(ip_q, now_ts)
         ip_q.append(now_ts)
 
-        u_q = _USER_IP_FAILS.setdefault((client_ip, user_key), deque())
-        _prune_deque(u_q, now_ts)
-        u_q.append(now_ts)
-
-        acc_q = _ACCOUNT_FAILS.setdefault(user_key, deque())
-        _prune_deque(acc_q, now_ts)
-        acc_q.append(now_ts)
+        for uk in distinct_keys:
+            u_q = _USER_IP_FAILS.setdefault((client_ip, uk), deque())
+            _prune_deque(u_q, now_ts)
+            u_q.append(now_ts)
 
 
-def _clear_login_failure(client_ip: str, user_key: str) -> None:
+def _clear_login_failure(client_ip: str, *user_keys: str) -> None:
     with _RATE_LOCK:
-        _USER_IP_FAILS.pop((client_ip, user_key), None)
-        _ACCOUNT_FAILS.pop(user_key, None)
+        for uk in {k for k in user_keys if k}:
+            _USER_IP_FAILS.pop((client_ip, uk), None)
+
+
+def _check_change_pw_rate_limit(user_id: str) -> None:
+    now_ts = time.monotonic()
+    with _RATE_LOCK:
+        q = _CHANGE_PW_FAILS.get(user_id)
+        if q is not None:
+            _prune_deque(q, now_ts)
+            if not q:
+                _CHANGE_PW_FAILS.pop(user_id, None)
+            elif len(q) >= _MAX_CHANGE_PW_FAILS:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Bạn đã nhập sai mật khẩu hiện tại quá nhiều lần (tối đa 5 lần / 5 phút). Vui lòng thử lại sau.",
+                )
+
+
+def _record_change_pw_failure(user_id: str) -> None:
+    now_ts = time.monotonic()
+    with _RATE_LOCK:
+        if len(_CHANGE_PW_FAILS) >= _MAX_TRACKED_KEYS:
+            _evict_stale_entries(_CHANGE_PW_FAILS, now_ts)
+        q = _CHANGE_PW_FAILS.setdefault(user_id, deque())
+        _prune_deque(q, now_ts)
+        q.append(now_ts)
+
+
+def _clear_change_pw_failure(user_id: str) -> None:
+    with _RATE_LOCK:
+        _CHANGE_PW_FAILS.pop(user_id, None)
 
 
 def _issue_user_token(user: User) -> str:
@@ -239,7 +257,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         user,
         action="Đăng nhập hệ thống",
         target=f"{user.student_code or user.username} ({user.full_name})",
-        detail=f"IP: {client_ip} • Thiết bị: {device_label}",
+        detail=f"IP: {client_ip} | Thiết bị: {device_label}",
     )
     db.commit()
 
@@ -279,18 +297,16 @@ def change_password(
     Changes password for the current authenticated user.
     - SEC-05: Increments `token_version` to revoke all previously issued tokens across devices
       and returns a fresh `access_token` for the current session.
+    - SEC-M01: Per-user sliding-window rate limit (5 failed attempts / 5 min).
     - R2-DEC-02: Clears `must_change_password` and rejects reusing the default ID/current password.
     """
+    _check_change_pw_rate_limit(current_user.id)
+
     if not verify_password(payload.old_password, current_user.password_hash):
+        _record_change_pw_failure(current_user.id)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Mật khẩu hiện tại không chính xác.",
-        )
-
-    if len(payload.new_password) < 6:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Mật khẩu mới phải có ít nhất 6 ký tự.",
         )
 
     if payload.new_password == payload.old_password:
@@ -306,6 +322,13 @@ def change_password(
             detail="Mật khẩu mới không được trùng với mã sinh viên / tên đăng nhập.",
         )
 
+    if current_user.role in ("admin", "btc") and payload.new_password.strip() == "123456@":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Mật khẩu mới không được trùng với mật khẩu mặc định của hệ thống.",
+        )
+
+    _clear_change_pw_failure(current_user.id)
     current_user.password_hash = get_password_hash(payload.new_password)
     current_user.must_change_password = False
     current_user.token_version = int(current_user.token_version or 1) + 1
@@ -367,12 +390,12 @@ def get_my_login_history(
         query = query.filter(extract("year", LoginHistory.logged_in_at) == year)
     if month:
         query = query.filter(extract("month", LoginHistory.logged_in_at) == month)
-    if search:
-        s = f"%{search.strip()}%"
+    if search and search.strip():
+        s = f"%{escape_like(search.strip())}%"
         query = query.filter(
-            (LoginHistory.ip_address.ilike(s))
-            | (LoginHistory.device_label.ilike(s))
-            | (LoginHistory.detail.ilike(s))
+            (LoginHistory.ip_address.ilike(s, escape="\\"))
+            | (LoginHistory.device_label.ilike(s, escape="\\"))
+            | (LoginHistory.detail.ilike(s, escape="\\"))
         )
     rows = query.order_by(LoginHistory.logged_in_at.desc()).limit(limit).all()
     return [
@@ -392,3 +415,55 @@ def get_my_login_history(
         )
         for r in rows
     ]
+
+
+@router.get("/my-audit-logs", response_model=List[AuditLogResponse])
+def get_my_audit_logs(
+    action_group: Optional[str] = Query(None),
+    month: Optional[int] = Query(None, ge=1, le=12),
+    year: Optional[int] = Query(None, ge=2020, le=2100),
+    search: Optional[str] = Query(None),
+    limit: int = Query(500, ge=1, le=1000),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Returns personal activity audit logs for any authenticated user (Student, BTC, Admin).
+    - Student & Admin: scoped strictly to `AuditLog.actor_id == current_user.id`.
+    - BTC: includes own actions plus audit logs related to events owned by the BTC.
+    """
+    query = db.query(AuditLog)
+    if current_user.role == "btc":
+        owned_ids = [
+            r[0]
+            for r in db.query(Event.id)
+            .filter(Event.organizer_id == current_user.id)
+            .all()
+            if r[0]
+        ]
+        if owned_ids:
+            query = query.filter(
+                or_(
+                    AuditLog.actor_id == current_user.id,
+                    AuditLog.event_id.in_(owned_ids),
+                )
+            )
+        else:
+            query = query.filter(AuditLog.actor_id == current_user.id)
+    else:
+        query = query.filter(AuditLog.actor_id == current_user.id)
+
+    query = apply_audit_action_group_filter(query, action_group)
+    if year:
+        query = query.filter(extract("year", AuditLog.created_at) == year)
+    if month:
+        query = query.filter(extract("month", AuditLog.created_at) == month)
+    if search and search.strip():
+        s = f"%{escape_like(search.strip())}%"
+        query = query.filter(
+            (AuditLog.actor_label.ilike(s, escape="\\"))
+            | (AuditLog.action.ilike(s, escape="\\"))
+            | (AuditLog.target.ilike(s, escape="\\"))
+            | (AuditLog.detail.ilike(s, escape="\\"))
+        )
+    return query.order_by(AuditLog.created_at.desc()).limit(limit).all()

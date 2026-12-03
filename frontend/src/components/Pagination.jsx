@@ -1,3 +1,5 @@
+import { PAGE_SIZE_OPTIONS, DEFAULT_PAGE_SIZE } from '../core/listUtils.js';
+
 function buildPageItems(current, total) {
   if (total <= 7) {
     return Array.from({ length: total }, (_, idx) => idx + 1);
@@ -18,23 +20,61 @@ function buildPageItems(current, total) {
 export default function Pagination({
   page,
   totalItems,
-  pageSize = 8,
+  pageSize = DEFAULT_PAGE_SIZE,
   onPageChange,
+  onPageSizeChange,
+  pageSizeOptions = PAGE_SIZE_OPTIONS,
   itemLabel = 'mục',
 }) {
-  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  if (!totalItems || totalItems <= 0) {
+    return null;
+  }
+
+  const safePageSize = Math.max(1, Number(pageSize) || DEFAULT_PAGE_SIZE);
+  const totalPages = Math.max(1, Math.ceil(totalItems / safePageSize));
   const safePage = Math.min(Math.max(1, page), totalPages);
-  const startIdx = totalItems === 0 ? 0 : (safePage - 1) * pageSize + 1;
-  const endIdx = Math.min(totalItems, safePage * pageSize);
+  const startIdx = (safePage - 1) * safePageSize + 1;
+  const endIdx = Math.min(totalItems, safePage * safePageSize);
 
   const pageItems = buildPageItems(safePage, totalPages);
 
+  const normalizedOptions = pageSizeOptions.includes(safePageSize)
+    ? pageSizeOptions
+    : [...pageSizeOptions, safePageSize].sort((a, b) => a - b);
+
   return (
     <div className="kma-pagination">
-      <div className="kma-pagination-info">
-        Hiển thị <strong>{startIdx}</strong>–<strong>{endIdx}</strong> trên tổng{' '}
-        <strong>{totalItems}</strong> {itemLabel}
+      <div className="kma-pagination-left">
+        <div className="kma-pagination-info">
+          Hiển thị <strong>{startIdx}</strong>–<strong>{endIdx}</strong> trên tổng{' '}
+          <strong>{totalItems}</strong> {itemLabel}
+        </div>
+        {typeof onPageSizeChange === 'function' && (
+          <label className="kma-pagination-size">
+            <span>Hiển thị:</span>
+            <select
+              className="form-select kma-pagination-size-select"
+              aria-label="Số mục hiển thị mỗi trang"
+              value={safePageSize}
+              onChange={(e) => {
+                const nextSize = Number(e.target.value);
+                onPageSizeChange(nextSize);
+                if (typeof onPageChange === 'function') {
+                  onPageChange(1);
+                }
+              }}
+            >
+              {normalizedOptions.map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt}
+                </option>
+              ))}
+            </select>
+            <span>/ trang</span>
+          </label>
+        )}
       </div>
+
       {totalPages > 1 && (
         <div className="kma-pagination-controls">
           <button

@@ -1,9 +1,14 @@
+import { useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth, getHomePathForRole } from '../../context/AuthContext.jsx';
 
 export default function NotFoundPage() {
   const { user } = useAuth();
   const homePath = user.isAuthenticated ? getHomePathForRole(user.role) : '/login';
+
+  useEffect(() => {
+    document.title = 'Không tìm thấy trang (404) — KMA Hub';
+  }, []);
 
   return (
     <div className="auth-page-wrapper">

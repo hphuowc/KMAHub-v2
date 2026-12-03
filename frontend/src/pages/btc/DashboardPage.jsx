@@ -47,8 +47,8 @@ export default function DashboardPage() {
         <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', margin: 0 }}>
           Xin chào, {user.userName || 'Ban Tổ Chức'}!
         </h1>
-        <div style={{ display: 'flex', gap: 10 }}>
-          <Link to="/btc/attendance" className="btn btn-outline btn-sm">
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          <Link to="/btc/attendance?tab=makeups" className="btn btn-outline btn-sm">
             Duyệt điểm danh bù ({data?.pending_makeups ?? 0})
           </Link>
           <Link to="/btc/event-create" className="btn btn-primary btn-sm">
@@ -82,8 +82,11 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-3 gap-8">
-        <div className="card" style={{ gridColumn: 'span 2' }}>
+      <div
+        className="split-main-aside"
+        style={!activeEvent ? { gridTemplateColumns: '1fr' } : undefined}
+      >
+        <div className="card">
           <div className="card-header">
             <h3 style={{ fontSize: 16, margin: 0 }}>Lịch trình điều hành sự kiện</h3>
             <Link to="/btc/events" className="action-link" style={{ fontSize: 13 }}>
@@ -119,11 +122,11 @@ export default function DashboardPage() {
                       <td>
                         <div style={{ fontWeight: 700 }}>{ev.title}</div>
                         <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>
-                          {formatEventTimeRange(ev.start_time, ev.end_time)} • {ev.location_name}
+                          {formatEventTimeRange(ev.start_time, ev.end_time)} | {ev.location_name}
                         </div>
                       </td>
                       <td>
-                        <strong>{ev.current_seats || 0}</strong> / {ev.max_seats || 100}
+                        <strong>{ev.current_seats ?? 0}</strong> / {ev.max_seats ?? 0}
                       </td>
                       <td>
                         <span
@@ -183,14 +186,14 @@ export default function DashboardPage() {
                 }}
               >
                 <span className="badge badge-warning" style={{ alignSelf: 'flex-start' }}>
-                  +{activeEvent.drl_points} ĐRL
+                  +{activeEvent.drl_points ?? 0} ĐRL
                 </span>
                 <div style={{ fontSize: 13, opacity: 0.9 }}>{activeEvent.location_name}</div>
               </div>
               <h4 style={{ fontSize: 16, marginBottom: 6 }}>{activeEvent.title}</h4>
               <div style={{ fontSize: 13, color: 'var(--color-text-muted)', marginBottom: 14 }}>
-                {formatEventTimeRange(activeEvent.start_time, activeEvent.end_time)} •{' '}
-                {activeEvent.current_seats}/{activeEvent.max_seats} SV đăng ký
+                {formatEventTimeRange(activeEvent.start_time, activeEvent.end_time)} |{' '}
+                {activeEvent.current_seats ?? 0}/{activeEvent.max_seats ?? 0} SV đăng ký
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <Link

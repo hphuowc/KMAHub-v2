@@ -1,7 +1,9 @@
-import { useState, useEffect, useCallback } from 'react';
+import { lazy, Suspense, useState, useEffect, useCallback } from 'react';
 import { KmaApi } from '../../core/api.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
+
+const TrackAsiaMapPicker = lazy(() => import('../../components/TrackAsiaMapPicker.jsx'));
 
 export default function LocationsPage() {
   const { toast, confirm } = useFeedback();
@@ -13,7 +15,7 @@ export default function LocationsPage() {
   const [editingId, setEditingId] = useState(null);
   const [form, setForm] = useState({
     name: '',
-    address: 'Học viện Kỹ thuật Mật mã • 141 Chiến Thắng, Hà Nội',
+    address: '',
     lat: '20.980833',
     lng: '105.795833',
     radius: '50',
@@ -41,7 +43,7 @@ export default function LocationsPage() {
     setEditingId(null);
     setForm({
       name: '',
-      address: 'Học viện Kỹ thuật Mật mã • 141 Chiến Thắng, Hà Nội',
+      address: '',
       lat: '20.980833',
       lng: '105.795833',
       radius: '50',
@@ -65,11 +67,24 @@ export default function LocationsPage() {
 
   const handleSave = async (e) => {
     e.preventDefault();
-    const latNum = parseFloat(form.lat);
-    const lngNum = parseFloat(form.lng);
+    const cleanName = form.name.trim();
+    if (!cleanName) {
+      toast.error('Vui lòng nhập tên địa điểm GPS (không chỉ chứa khoảng trắng).');
+      return;
+    }
+    const latNum = Number(form.lat);
+    const lngNum = Number(form.lng);
     const radNum = parseInt(form.radius, 10);
-    if (Number.isNaN(latNum) || Number.isNaN(lngNum)) {
-      toast.error('Tọa độ vĩ độ / kinh độ không hợp lệ.');
+    if (!Number.isFinite(latNum) || latNum < -90 || latNum > 90) {
+      toast.error('Vĩ độ (Lat) không hợp lệ (phải nằm trong khoảng -90 đến 90).');
+      return;
+    }
+    if (!Number.isFinite(lngNum) || lngNum < -180 || lngNum > 180) {
+      toast.error('Kinh độ (Lng) không hợp lệ (phải nằm trong khoảng -180 đến 180).');
+      return;
+    }
+    if (!Number.isFinite(radNum) || radNum < 15 || radNum > 500) {
+      toast.error('Bán kính GPS hợp lệ phải từ 15 đến 500 mét.');
       return;
     }
 
@@ -78,7 +93,7 @@ export default function LocationsPage() {
       address: form.address.trim() || 'Học viện Kỹ thuật Mật mã, 141 Chiến Thắng, Hà Nội',
       latitude: latNum,
       longitude: lngNum,
-      default_radius: radNum || 50,
+      default_radius: radNum,
       is_active: form.active,
     };
 
@@ -140,13 +155,13 @@ export default function LocationsPage() {
 
       <div className="card">
         <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table>
+          <table className="admin-compact-table">
             <thead>
               <tr>
                 <th>Tên địa điểm</th>
                 <th>Địa chỉ / Khu vực</th>
                 <th>Tọa độ (Lat, Lng)</th>
-                <th>Bán kính hợp lệ</th>
+                <th>Bán kính</th>
                 <th>Trạng thái</th>
                 <th style={{ textAlign: 'right' }}>Thao tác</th>
               </tr>
@@ -158,38 +173,59 @@ export default function LocationsPage() {
                     Đang tải danh sách địa điểm GPS...
                   </td>
                 </tr>
+              ) : locations.length === 0 ? (
+                <tr>
+                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
+                    Chưa có địa điểm GPS nào được cấu hình.
+                  </td>
+                </tr>
               ) : (
-                locations.map((loc) => (
-                  <tr key={loc.id}>
-                    <td style={{ fontWeight: 700 }}>{loc.name}</td>
-                    <td style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>{loc.address}</td>
-                    <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>
-                      {loc.latitude}, {loc.longitude}
-                    </td>
-                    <td>
-                      <span className="badge badge-primary">{loc.default_radius} m</span>
-                    </td>
-                    <td>
-                      <span className={`badge ${loc.is_active !== false ? 'badge-success' : 'badge-neutral'}`}>
-                        {loc.is_active !== false ? 'Đang dùng' : 'Tạm ẩn'}
-                      </span>
-                    </td>
-                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      <div style={{ display: 'inline-flex', gap: 6 }}>
-                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => openEdit(loc)}>
-                          Sửa
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          onClick={() => handleDelete(loc)}
-                        >
-                          Xóa
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
+                locations.map((loc) => {
+                  const inUse = Boolean(loc.is_in_use) || (loc.event_count || 0) > 0;
+                  return (
+                    <tr key={loc.id}>
+                      <td style={{ fontWeight: 700, maxWidth: 190, wordBreak: 'break-word' }}>{loc.name}</td>
+                      <td style={{ fontSize: 12.5, color: 'var(--color-text-secondary)', maxWidth: 250, wordBreak: 'break-word' }}>{loc.address}</td>
+                      <td style={{ whiteSpace: 'nowrap', fontSize: 12, fontFamily: 'monospace' }}>
+                        {loc.latitude}, {loc.longitude}
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <span className="badge badge-primary">{loc.default_radius} m</span>
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <span className={`badge ${loc.is_active !== false ? 'badge-success' : 'badge-neutral'}`}>
+                          {loc.is_active !== false ? 'Đang dùng' : 'Tạm ẩn'}
+                        </span>
+                      </td>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                        <div style={{ display: 'inline-flex', gap: 4 }}>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            style={{ padding: '4px 9px', fontSize: 12 }}
+                            onClick={() => openEdit(loc)}
+                          >
+                            Sửa
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${inUse ? 'btn-ghost' : 'btn-danger'}`}
+                            style={{ padding: '4px 9px', fontSize: 12 }}
+                            disabled={inUse}
+                            title={
+                              inUse
+                                ? `Không thể xóa địa điểm đang có ${loc.event_count} sự kiện sử dụng`
+                                : 'Xóa địa điểm'
+                            }
+                            onClick={() => handleDelete(loc)}
+                          >
+                            Xóa
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -200,66 +236,27 @@ export default function LocationsPage() {
         open={modalOpen}
         onClose={() => setModalOpen(false)}
         title={editingId ? 'Chỉnh sửa địa điểm GPS' : 'Thêm địa điểm GPS mới'}
-        maxWidth={500}
+        maxWidth={680}
       >
         <form onSubmit={handleSave}>
-          <div className="form-group">
-            <label className="form-label" htmlFor="locName">
-              Tên địa điểm <span className="required">*</span>
-            </label>
-            <input
-              id="locName"
-              type="text"
-              className="form-input"
-              placeholder="Ví dụ: Hội trường A1 • Học viện KMA"
-              value={form.name}
-              onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-              required
-            />
-          </div>
-          <div className="form-group">
-            <label className="form-label" htmlFor="locBuilding">
-              Địa chỉ / Khu vực
-            </label>
-            <input
-              id="locBuilding"
-              type="text"
-              className="form-input"
-              placeholder="Ví dụ: Tầng 1 Nhà A1 • 141 Chiến Thắng"
-              value={form.address}
-              onChange={(e) => setForm((f) => ({ ...f, address: e.target.value }))}
-            />
-          </div>
-          <div className="grid grid-cols-3 gap-4">
+          <div className="kma-location-radius-grid compact">
             <div className="form-group">
-              <label className="form-label" htmlFor="locLat">
-                Vĩ độ (Lat)
+              <label className="form-label" htmlFor="locName">
+                Tên địa điểm <span className="required">*</span>
               </label>
               <input
-                id="locLat"
+                id="locName"
                 type="text"
                 className="form-input"
-                value={form.lat}
-                onChange={(e) => setForm((f) => ({ ...f, lat: e.target.value }))}
-                required
-              />
-            </div>
-            <div className="form-group">
-              <label className="form-label" htmlFor="locLng">
-                Kinh độ (Lng)
-              </label>
-              <input
-                id="locLng"
-                type="text"
-                className="form-input"
-                value={form.lng}
-                onChange={(e) => setForm((f) => ({ ...f, lng: e.target.value }))}
+                placeholder="Nhập tên địa điểm"
+                value={form.name}
+                onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
                 required
               />
             </div>
             <div className="form-group">
               <label className="form-label" htmlFor="locRad">
-                Bán kính (m)
+                Bán kính (m) <span className="required">*</span>
               </label>
               <input
                 id="locRad"
@@ -272,6 +269,50 @@ export default function LocationsPage() {
                 required
               />
             </div>
+          </div>
+
+          <div className="form-group">
+            <label className="form-label" htmlFor="locBuilding">
+              Địa chỉ / Khu vực
+            </label>
+            <input
+              id="locBuilding"
+              type="text"
+              className="form-input"
+              placeholder="Nhập địa chỉ hoặc khu vực"
+              value={form.address}
+              onChange={(e) => setForm((f) => ({ ...f, address: e.target.value }))}
+            />
+          </div>
+
+          <div className="form-group">
+            <label className="form-label">
+              Chọn vị trí trên bản đồ <span className="required">*</span>
+            </label>
+            {modalOpen && (
+              <Suspense
+                fallback={
+                  <div style={{ padding: 20, textAlign: 'center', color: 'var(--color-text-muted)' }}>
+                    Đang tải bản đồ TrackAsia...
+                  </div>
+                }
+              >
+                <TrackAsiaMapPicker
+                  lat={form.lat}
+                  lng={form.lng}
+                  radius={Number(form.radius) || 50}
+                  height={270}
+                  onChange={({ lat: nextLat, lng: nextLng }) =>
+                    setForm((f) => ({ ...f, lat: nextLat, lng: nextLng }))
+                  }
+                  onAddressSuggest={(addr) => {
+                    if (addr) {
+                      setForm((f) => (f.address.trim() ? f : { ...f, address: addr }));
+                    }
+                  }}
+                />
+              </Suspense>
+            )}
           </div>
 
           <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16, fontSize: 14 }}>

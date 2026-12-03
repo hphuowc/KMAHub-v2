@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import { formatShortDate, formatTimeOnly, deriveSemester } from '../../core/dataStore.js';
-import { useAuth } from '../../context/AuthContext.jsx';
+import { DEFAULT_PAGE_SIZE } from '../../core/listUtils.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import MonthYearFilter, {
@@ -10,10 +10,7 @@ import MonthYearFilter, {
   matchesMonthYear,
 } from '../../components/MonthYearFilter.jsx';
 
-const PAGE_SIZE = 6;
-
 export default function HistoryPage() {
-  const { user } = useAuth();
   const { toast } = useFeedback();
 
   const [rows, setRows] = useState([]);
@@ -24,6 +21,7 @@ export default function HistoryPage() {
   const [yearFilter, setYearFilter] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
 
   const loadHistory = useCallback(async () => {
     setLoading(true);
@@ -32,16 +30,36 @@ export default function HistoryPage() {
       if (Array.isArray(data)) {
         setRows(
           data.map((item) => {
-            const latestLog = item.checkout || item.checkin;
-            const gpsText = latestLog
-              ? latestLog.gps_valid
-                ? `Trong ${latestLog.distance_meters}m`
-                : `Lệch ${latestLog.distance_meters}m / ${item.radius_meters}m`
+            const phaseEntries = [
+              { label: 'Check-in', log: item.checkin },
+              ...(item.midcheckEnabled ? [{ label: 'Giữa giờ', log: item.midcheck }] : []),
+              { label: 'Check-out', log: item.checkout },
+            ].filter((p) => p.log);
+            const latestLog = phaseEntries.length ? phaseEntries[phaseEntries.length - 1].log : null;
+            const failedGpsPhase = phaseEntries.find((p) => !p.log.gps_valid);
+            const failedFacePhase = phaseEntries.find((p) => !p.log.face_valid);
+            const gpsTarget = failedGpsPhase || (phaseEntries.length ? phaseEntries[phaseEntries.length - 1] : null);
+            const faceTarget = failedFacePhase || (phaseEntries.length ? phaseEntries[phaseEntries.length - 1] : null);
+
+            const formatPhasePrefix = (entry) => (phaseEntries.length > 1 && entry ? `${entry.label}: ` : '');
+            const gpsLog = gpsTarget?.log;
+            const gpsText = gpsLog
+              ? gpsLog.distance_meters == null
+                ? `${formatPhasePrefix(gpsTarget)}${gpsLog.gps_valid ? 'Duyệt thủ công' : 'Không hợp lệ'}`
+                : gpsLog.gps_valid
+                ? `${formatPhasePrefix(gpsTarget)}Trong ${gpsLog.distance_meters}m`
+                : `${formatPhasePrefix(gpsTarget)}Lệch ${gpsLog.distance_meters}m / ${item.radius_meters}m`
               : '—';
-            const faceText = latestLog
-              ? latestLog.face_valid
-                ? `Khớp ${latestLog.face_match_percent}%`
-                : `${latestLog.face_match_percent}% (Chưa đạt)`
+
+            const faceLog = faceTarget?.log;
+            const faceText = faceLog
+              ? faceLog.face_match_percent != null
+                ? faceLog.face_valid
+                  ? `${formatPhasePrefix(faceTarget)}Khớp ${faceLog.face_match_percent}%`
+                  : `${formatPhasePrefix(faceTarget)}${faceLog.face_match_percent}% (Chưa đạt)`
+                : faceLog.face_valid
+                ? `${formatPhasePrefix(faceTarget)}Duyệt thủ công`
+                : `${formatPhasePrefix(faceTarget)}Không đạt`
               : '—';
 
             return {
@@ -51,12 +69,14 @@ export default function HistoryPage() {
               startTimeRaw: item.start_time,
               date: formatShortDate(item.start_time),
               semester: deriveSemester(item.start_time),
+              midcheckEnabled: Boolean(item.midcheck_enabled),
               checkinAt: item.checkin ? formatTimeOnly(item.checkin.checked_at) : '—',
+              midcheckAt: item.midcheck ? formatTimeOnly(item.midcheck.checked_at) : '—',
               checkoutAt: item.checkout ? formatTimeOnly(item.checkout.checked_at) : '—',
               gps: gpsText,
-              gpsKind: latestLog?.gps_valid ? 'success' : 'warning',
+              gpsKind: !latestLog ? 'muted' : gpsLog?.gps_valid ? 'success' : 'warning',
               face: faceText,
-              faceKind: latestLog?.face_valid ? 'success' : 'error',
+              faceKind: !latestLog ? 'muted' : faceLog?.face_valid ? 'success' : 'error',
               drl: item.earned_drl || 0,
               status: item.status,
               statusLabel: item.status_label,
@@ -100,10 +120,15 @@ export default function HistoryPage() {
     });
   }, [rows, semesterFilter, statusFilter, monthFilter, yearFilter, searchTerm]);
 
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+
   const paged = useMemo(() => {
-    const start = (page - 1) * PAGE_SIZE;
-    return filtered.slice(start, start + PAGE_SIZE);
-  }, [filtered, page]);
+    const start = (page - 1) * pageSize;
+    return filtered.slice(start, start + pageSize);
+  }, [filtered, page, pageSize]);
 
   const totalDrl = useMemo(
     () => filtered.reduce((acc, item) => acc + (item.status === 'valid' ? item.drl : 0), 0),
@@ -126,7 +151,7 @@ export default function HistoryPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 24 }}>
+      <div className="grid grid-cols-3 gap-6" style={{ marginBottom: 24 }}>
         <div className="stat-card">
           <div className="stat-label">Tổng ĐRL tích lũy</div>
           <div className="stat-value text-primary">+{totalDrl}</div>
@@ -141,12 +166,6 @@ export default function HistoryPage() {
           <div className="stat-label">Cần xử lý / Chờ duyệt</div>
           <div className="stat-value" style={{ color: 'var(--color-warning)' }}>
             {pendingCount}
-          </div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Mã sinh viên</div>
-          <div className="stat-value" style={{ fontSize: 22 }}>
-            {user.userId || '—'}
           </div>
         </div>
       </div>
@@ -186,7 +205,7 @@ export default function HistoryPage() {
               type="text"
               className="form-input"
               style={{ width: 260, maxWidth: '100%' }}
-              placeholder="Tìm tên sự kiện, hội trường..."
+              placeholder="Tìm theo tên sự kiện, địa điểm"
               value={searchTerm}
               onChange={(e) => {
                 setSearchTerm(e.target.value);
@@ -264,6 +283,18 @@ export default function HistoryPage() {
                     <td>
                       <div style={{ fontWeight: 700 }}>{r.title}</div>
                       <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>{r.location}</div>
+                      {r.midcheckEnabled && (
+                        <div style={{ marginTop: 4 }}>
+                          <span
+                            className={`badge ${
+                              r.midcheckAt !== '—' ? 'badge-success' : 'badge-warning'
+                            }`}
+                            style={{ fontSize: 11 }}
+                          >
+                            Mid-check (3 lượt): {r.midcheckAt !== '—' ? `✓ ${r.midcheckAt}` : 'Chưa điểm danh'}
+                          </span>
+                        </div>
+                      )}
                     </td>
                     <td>
                       <div>{r.date}</div>
@@ -293,7 +324,11 @@ export default function HistoryPage() {
                           fontSize: 13,
                           fontWeight: 600,
                           color:
-                            r.gpsKind === 'success' ? 'var(--color-success)' : 'var(--color-warning)',
+                            r.gpsKind === 'success'
+                              ? 'var(--color-success)'
+                              : r.gpsKind === 'muted'
+                              ? 'var(--color-text-muted)'
+                              : 'var(--color-warning)',
                         }}
                       >
                         GPS: {r.gps}
@@ -302,7 +337,11 @@ export default function HistoryPage() {
                         style={{
                           fontSize: 12.5,
                           color:
-                            r.faceKind === 'success' ? 'var(--color-success)' : 'var(--color-error)',
+                            r.faceKind === 'success'
+                              ? 'var(--color-success)'
+                              : r.faceKind === 'muted'
+                              ? 'var(--color-text-muted)'
+                              : 'var(--color-error)',
                         }}
                       >
                         Face: {r.face}
@@ -335,8 +374,12 @@ export default function HistoryPage() {
         <Pagination
           page={page}
           totalItems={filtered.length}
-          pageSize={PAGE_SIZE}
+          pageSize={pageSize}
           onPageChange={setPage}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize);
+            setPage(1);
+          }}
           itemLabel="sự kiện"
         />
       </div>

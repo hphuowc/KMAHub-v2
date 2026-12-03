@@ -20,7 +20,3 @@ def to_vn_naive(dt: datetime | None) -> datetime | None:
     if dt.tzinfo is not None:
         return dt.astimezone(VN_TZ).replace(tzinfo=None)
     return dt
-
-
-# Backward-compatible alias so all existing models/routers consistently use +07:00
-utc_now = vn_now

@@ -5,17 +5,20 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:https": "node --input-type=commonjs -e \"process.env.VITE_DEV_HTTPS='true'; const { spawn } = require('child_process'); const p = spawn(process.platform === 'win32' ? 'npx.cmd vite' : 'npx vite', { stdio: 'inherit', shell: true }); p.on('exit', (c) => process.exit(c ?? 0));\"",
     "build": "vite build",
     "preview": "vite preview --port 5173"
   },
   "dependencies": {
     "html5-qrcode": "^2.3.8",
+    "maplibre-gl": "^6.20.0",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
     "react-router-dom": "^7.0.0"
   },
   "devDependencies": {
+    "@vitejs/plugin-basic-ssl": "^2.3.0",
     "@vitejs/plugin-react": "^4.3.4",
     "vite": "^6.0.0"
   }

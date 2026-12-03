@@ -36,6 +36,17 @@ def _table_exists(conn, table: str) -> bool:
     return bool(row)
 
 
+def _index_exists(conn, table: str, index_name: str) -> bool:
+    row = conn.execute(
+        text(
+            "SELECT COUNT(*) FROM information_schema.STATISTICS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND INDEX_NAME = :idx"
+        ),
+        {"t": table, "idx": index_name},
+    ).scalar()
+    return bool(row)
+
+
 def run_migration() -> None:
     with engine.begin() as conn:
         # 1. events table columns
@@ -78,6 +89,8 @@ def run_migration() -> None:
             ("liveness_score", "ADD COLUMN `liveness_score` DECIMAL(5, 2) DEFAULT NULL"),
             ("liveness_challenge", "ADD COLUMN `liveness_challenge` VARCHAR(30) DEFAULT NULL"),
             ("frame2_image_url", "ADD COLUMN `frame2_image_url` VARCHAR(255) DEFAULT NULL"),
+            ("frame1_sha256", "ADD COLUMN `frame1_sha256` VARCHAR(64) DEFAULT NULL"),
+            ("frame1_phash", "ADD COLUMN `frame1_phash` VARCHAR(32) DEFAULT NULL"),
             ("verification_mode", "ADD COLUMN `verification_mode` VARCHAR(20) NOT NULL DEFAULT 'gps_only'"),
             ("attempt_count", "ADD COLUMN `attempt_count` INT NOT NULL DEFAULT 1"),
         ]
@@ -85,6 +98,34 @@ def run_migration() -> None:
             if not _column_exists(conn, "attendances", col):
                 conn.execute(text(f"ALTER TABLE `attendances` {ddl}"))
                 print(f"[MIGRATED] attendances.{col} added")
+
+        # AC-05: Allow NULL GPS coordinates/distance for manual makeup approvals
+        conn.execute(
+            text(
+                "ALTER TABLE `attendances` "
+                "MODIFY COLUMN `user_latitude` DECIMAL(10, 8) DEFAULT NULL, "
+                "MODIFY COLUMN `user_longitude` DECIMAL(11, 8) DEFAULT NULL, "
+                "MODIFY COLUMN `distance_meters` DECIMAL(8, 2) DEFAULT NULL"
+            )
+        )
+        print("[MIGRATED] attendances GPS coords/distance set nullable for manual makeup approvals")
+
+        # AC-01: Indexes on replay-proof selfie hashes
+        if not _index_exists(conn, "attendances", "idx_att_user_sha256"):
+            conn.execute(text("ALTER TABLE `attendances` ADD INDEX `idx_att_user_sha256` (`user_id`, `frame1_sha256`)"))
+            print("[MIGRATED] attendances.idx_att_user_sha256 added")
+        if not _index_exists(conn, "attendances", "idx_att_user_phash"):
+            conn.execute(text("ALTER TABLE `attendances` ADD INDEX `idx_att_user_phash` (`user_id`, `frame1_phash`)"))
+            print("[MIGRATED] attendances.idx_att_user_phash added")
+
+        # AC-05: Duplicate evidence image hash on makeup_evidences
+        if _table_exists(conn, "makeup_evidences"):
+            if not _column_exists(conn, "makeup_evidences", "image_sha256"):
+                conn.execute(text("ALTER TABLE `makeup_evidences` ADD COLUMN `image_sha256` VARCHAR(64) DEFAULT NULL AFTER `image_url`"))
+                print("[MIGRATED] makeup_evidences.image_sha256 added")
+            if not _index_exists(conn, "makeup_evidences", "idx_makeup_evidences_sha256"):
+                conn.execute(text("ALTER TABLE `makeup_evidences` ADD INDEX `idx_makeup_evidences_sha256` (`image_sha256`)"))
+                print("[MIGRATED] makeup_evidences.idx_makeup_evidences_sha256 added")
 
         # 3. attendance_challenges table
         if not _table_exists(conn, "attendance_challenges"):

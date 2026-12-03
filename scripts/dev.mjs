@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { get as httpGet } from 'node:http';
 import { createConnection } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -72,6 +73,40 @@ function killProcessTree(pid) {
   }
 }
 
+function isBackendHealthy(url = 'http://127.0.0.1:8000/api/health', timeoutMs = 800) {
+  return new Promise((resolvePromise) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolvePromise(ok);
+    };
+    const req = httpGet(url, (res) => {
+      res.resume();
+      finish(res.statusCode >= 200 && res.statusCode < 500);
+    });
+    req.setTimeout(timeoutMs, () => {
+      req.destroy();
+      finish(false);
+    });
+    req.on('error', () => finish(false));
+  });
+}
+
+async function waitForBackendReady(backendChild, maxWaitMs = 25000) {
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < maxWaitMs) {
+    if (backendChild && backendChild.exitCode !== null) {
+      return false;
+    }
+    if (await isBackendHealthy()) {
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return false;
+}
+
 async function main() {
   const spawnedChildren = [];
   let shuttingDown = false;
@@ -113,6 +148,17 @@ async function main() {
       }
     });
     spawnedChildren.push(backendChild);
+    console.log('[KMA Hub] Waiting for Backend (http://127.0.0.1:8000/api/health)...');
+    const ready = await waitForBackendReady(backendChild, 25000);
+    if (ready) {
+      console.log('[KMA Hub] Backend is ready on port 8000.');
+    } else if (backendChild.exitCode !== null) {
+      console.error('[KMA Hub] Backend stopped before becoming ready.');
+      cleanup();
+      process.exit(backendChild.exitCode || 1);
+    } else {
+      console.warn('[KMA Hub] Backend is still starting up — launching Frontend anyway.');
+    }
   }
 
   const nodeModulesDir = join(FRONTEND_DIR, 'node_modules');

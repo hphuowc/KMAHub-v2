@@ -2,6 +2,11 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import { formatEventTimeRange, getEventHeaderClass, getSafeBannerUrl } from '../../core/dataStore.js';
+import {
+  subscribeEventsChanged,
+  isManualPhaseActive,
+  canCancelRegistration,
+} from '../../core/listUtils.js';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
@@ -13,15 +18,18 @@ export default function HomePage() {
 
   const [events, setEvents] = useState([]);
   const [categories, setCategories] = useState([]);
+  const [homeBannerUrl, setHomeBannerUrl] = useState('');
+  const [homeBannerMode, setHomeBannerMode] = useState('overlay');
   const [loading, setLoading] = useState(true);
-  const [busyEventId, setBusyEventId] = useState('');
+  const [busyEventIds, setBusyEventIds] = useState(() => new Set());
   const [activeCategory, setActiveCategory] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [modalEventTitle, setModalEventTitle] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const loadData = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const [evRes, catRes] = await Promise.all([
         KmaApi.get('/events'),
@@ -30,45 +38,63 @@ export default function HomePage() {
       if (Array.isArray(evRes)) {
         setEvents(evRes);
       }
-      if (catRes && Array.isArray(catRes.categories)) {
-        setCategories(catRes.categories);
+      if (catRes) {
+        if (Array.isArray(catRes.categories)) {
+          setCategories(catRes.categories);
+        }
+        setHomeBannerUrl(catRes.home_banner_url || '');
+        setHomeBannerMode(catRes.home_banner_mode || 'overlay');
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể tải danh sách sự kiện từ máy chủ.');
+      if (!silent) {
+        toast.error(err.message || 'Không thể tải danh sách sự kiện từ máy chủ.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [toast]);
 
   useEffect(() => {
     document.title = 'Trang chủ — KMA Hub';
-    loadData();
+    loadData(false);
+    return subscribeEventsChanged(() => loadData(true));
   }, [loadData]);
 
   const filterTabs = useMemo(() => {
-    const base = [{ key: 'all', label: 'Tất cả sự kiện' }];
+    const base = [{ key: 'all', label: 'Tất cả danh mục' }];
     const seen = new Set(['all']);
     categories.forEach((c) => {
-      const slug = c.slug || 'hoithao';
-      if (!seen.has(slug)) {
-        seen.add(slug);
-        base.push({ key: slug, label: c.name });
+      const idKey = String(c.id);
+      if (!seen.has(idKey)) {
+        seen.add(idKey);
+        base.push({ key: idKey, label: c.name });
       }
     });
     return base;
   }, [categories]);
 
+  const statusCounts = useMemo(
+    () => ({
+      all: events.length,
+      ongoing: events.filter((e) => e.status === 'ongoing').length,
+      upcoming: events.filter((e) => e.status === 'upcoming').length,
+      ended: events.filter((e) => e.status === 'ended').length,
+    }),
+    [events]
+  );
+
   const visibleEvents = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     return events.filter((ev) => {
-      const catOk = activeCategory === 'all' || (ev.category_slug || 'hoithao') === activeCategory;
+      const catOk = activeCategory === 'all' || String(ev.category_id) === activeCategory;
+      const statusOk = statusFilter === 'all' || ev.status === statusFilter;
       const searchOk =
         !q ||
         (ev.title || '').toLowerCase().includes(q) ||
         (ev.location_name || '').toLowerCase().includes(q);
-      return catOk && searchOk;
+      return catOk && statusOk && searchOk;
     });
-  }, [events, activeCategory, searchTerm]);
+  }, [events, activeCategory, statusFilter, searchTerm]);
 
   const handleStudentCheckin = (ev) => {
     if (ev.is_registered) {
@@ -80,7 +106,8 @@ export default function HomePage() {
   };
 
   const handleStudentRegister = async (ev) => {
-    setBusyEventId(ev.id);
+    if (busyEventIds.has(ev.id)) return;
+    setBusyEventIds((prev) => new Set(prev).add(ev.id));
     try {
       const res = await KmaApi.post(`/events/${encodeURIComponent(ev.id)}/register`);
       const nextSeats = res?.data?.current_seats;
@@ -90,7 +117,7 @@ export default function HomePage() {
             ? {
                 ...item,
                 is_registered: true,
-                current_seats: typeof nextSeats === 'number' ? nextSeats : item.current_seats + 1,
+                current_seats: typeof nextSeats === 'number' ? nextSeats : (item.current_seats ?? 0) + 1,
               }
             : item
         )
@@ -100,20 +127,26 @@ export default function HomePage() {
     } catch (err) {
       toast.error(err.message || 'Không thể đăng ký sự kiện.');
     } finally {
-      setBusyEventId('');
+      setBusyEventIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ev.id);
+        return next;
+      });
     }
   };
 
   const handleCancelRegister = async (ev) => {
+    if (busyEventIds.has(ev.id)) return;
     const ok = await confirm({
       title: 'Hủy đăng ký sự kiện',
       message: `Bạn có chắc muốn hủy đăng ký tham gia "${ev.title}"?`,
-      confirmText: 'Hủy đăng ký',
+      confirmText: 'Xác nhận hủy đăng ký',
+      cancelText: 'Đóng',
       danger: true,
     });
     if (!ok) return;
 
-    setBusyEventId(ev.id);
+    setBusyEventIds((prev) => new Set(prev).add(ev.id));
     try {
       const res = await KmaApi.del(`/events/${encodeURIComponent(ev.id)}/register`);
       const nextSeats = res?.data?.current_seats;
@@ -124,7 +157,7 @@ export default function HomePage() {
                 ...item,
                 is_registered: false,
                 current_seats:
-                  typeof nextSeats === 'number' ? nextSeats : Math.max(0, item.current_seats - 1),
+                  typeof nextSeats === 'number' ? nextSeats : Math.max(0, (item.current_seats ?? 0) - 1),
               }
             : item
         )
@@ -133,7 +166,11 @@ export default function HomePage() {
     } catch (err) {
       toast.error(err.message || 'Không thể hủy đăng ký sự kiện.');
     } finally {
-      setBusyEventId('');
+      setBusyEventIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ev.id);
+        return next;
+      });
     }
   };
 
@@ -162,72 +199,90 @@ export default function HomePage() {
     );
   };
 
+  const safeHomeBanner = getSafeBannerUrl(homeBannerUrl);
+  const heroContent = (
+    <div className="student-hero-content">
+      <h1 className="student-hero-title">
+        KMA <span>Hub</span>
+      </h1>
+      <div className="student-hero-headline">Truyền cảm hứng – Lan tỏa tri thức</div>
+      <div className="student-hero-desc">
+        Nền tảng quản lý sự kiện và điểm danh sinh viên thông minh của Học viện Kỹ thuật Mật mã.
+      </div>
+      <div className="hero-actions">
+        <a href="#featured-events" className="btn btn-primary btn-lg">
+          Khám phá sự kiện
+        </a>
+        <Link
+          to="/student/attendance"
+          className="btn btn-outline btn-lg"
+          style={{ background: '#ffffff' }}
+        >
+          Vào điểm danh ngay
+        </Link>
+      </div>
+    </div>
+  );
+
   return (
     <>
-      <div className="student-hero">
-        <div className="student-hero-content">
-          <div className="student-hero-title">
-            KMA <span>Hub</span>
-          </div>
-          <div className="student-hero-headline">Truyền cảm hứng – Lan tỏa tri thức</div>
-          <div className="student-hero-desc">
-            Nền tảng quản lý sự kiện và điểm danh sinh viên thông minh của Học viện Kỹ thuật Mật mã.
-          </div>
-          <div className="hero-actions">
-            <a href="#featured-events" className="btn btn-primary btn-lg">
-              Khám phá sự kiện
-            </a>
-            <Link
-              to="/student/attendance"
-              className="btn btn-outline btn-lg"
-              style={{ background: '#ffffff' }}
-            >
-              Vào điểm danh ngay
-            </Link>
-          </div>
+      {safeHomeBanner && homeBannerMode === 'image_only' ? (
+        <div className="student-hero student-hero-image-only">
+          <img src={safeHomeBanner} alt="Banner KMA Hub" />
         </div>
-
-        <svg
-          className="hero-wave-graphic"
-          viewBox="0 0 500 250"
-          fill="none"
-          xmlns="http://www.w3.org/2000/svg"
+      ) : safeHomeBanner ? (
+        <div
+          className="student-hero student-hero-with-image"
+          style={{ backgroundImage: `url("${safeHomeBanner}")` }}
         >
-          <path
-            d="M50 200 C 150 120, 280 260, 480 140"
-            stroke="#E08A28"
-            strokeWidth="4"
-            strokeLinecap="round"
-          />
-          <path
-            d="M0 160 C 120 80, 260 220, 480 90"
-            stroke="#8B0000"
-            strokeWidth="6"
-            strokeLinecap="round"
-          />
-          <rect
-            x="280"
-            y="20"
-            width="180"
-            height="120"
-            rx="12"
+          {heroContent}
+        </div>
+      ) : (
+        <div className="student-hero">
+          {heroContent}
+
+          <svg
+            className="hero-wave-graphic"
+            viewBox="0 0 500 250"
             fill="none"
-            stroke="rgba(139,0,0,0.15)"
-            strokeWidth="2"
-          />
-          <path
-            d="M260 50 L370 10 L480 50"
-            fill="none"
-            stroke="rgba(139,0,0,0.25)"
-            strokeWidth="2"
-          />
-        </svg>
-      </div>
+            xmlns="http://www.w3.org/2000/svg"
+          >
+            <path
+              d="M50 200 C 150 120, 280 260, 480 140"
+              stroke="#E08A28"
+              strokeWidth="4"
+              strokeLinecap="round"
+            />
+            <path
+              d="M0 160 C 120 80, 260 220, 480 90"
+              stroke="#8B0000"
+              strokeWidth="6"
+              strokeLinecap="round"
+            />
+            <rect
+              x="280"
+              y="20"
+              width="180"
+              height="120"
+              rx="12"
+              fill="none"
+              stroke="rgba(139,0,0,0.15)"
+              strokeWidth="2"
+            />
+            <path
+              d="M260 50 L370 10 L480 50"
+              fill="none"
+              stroke="rgba(139,0,0,0.25)"
+              strokeWidth="2"
+            />
+          </svg>
+        </div>
+      )}
 
       <div id="featured-events" className="section-title-wrap">
         <h2 className="section-title" style={{ margin: 0 }}>Sự kiện nổi bật</h2>
 
-        <div className="search-bar" style={{ minWidth: 280, maxWidth: 340, width: 'auto' }}>
+        <div className="search-bar" style={{ minWidth: 0, flex: '1 1 260px', maxWidth: 340 }}>
           <span className="search-icon" aria-hidden="true">
             <svg
               width="16"
@@ -246,10 +301,39 @@ export default function HomePage() {
           <input
             type="text"
             id="eventSearch"
-            placeholder="Tìm kiếm sự kiện, địa điểm..."
+            placeholder="Tìm kiếm sự kiện, địa điểm"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
           />
+        </div>
+      </div>
+
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: 12,
+          flexWrap: 'wrap',
+          marginBottom: 16,
+        }}
+      >
+        <div className="filter-scroll filter-tabs" id="eventStatusTabs" style={{ marginBottom: 0 }}>
+          {[
+            { key: 'all', label: `Tất cả (${statusCounts.all})` },
+            { key: 'ongoing', label: `Đang diễn ra (${statusCounts.ongoing})` },
+            { key: 'upcoming', label: `Sắp diễn ra (${statusCounts.upcoming})` },
+            { key: 'ended', label: `Đã kết thúc (${statusCounts.ended})` },
+          ].map((st) => (
+            <button
+              key={st.key}
+              type="button"
+              className={`filter-tab${statusFilter === st.key ? ' active' : ''}`}
+              onClick={() => setStatusFilter(st.key)}
+            >
+              {st.label}
+            </button>
+          ))}
         </div>
       </div>
 
@@ -282,7 +366,7 @@ export default function HomePage() {
         <div className="grid grid-cols-3 gap-6" id="eventsGrid" style={{ marginBottom: 48 }}>
           {visibleEvents.map((ev) => {
             const isRegistered = Boolean(ev.is_registered);
-            const busy = busyEventId === ev.id;
+            const busy = busyEventIds.has(ev.id);
             const safeBanner = getSafeBannerUrl(ev.banner_url);
 
             return (
@@ -310,7 +394,7 @@ export default function HomePage() {
                         fontSize: 12,
                       }}
                     >
-                      +{ev.drl_points || 5} ĐRL
+                      +{ev.drl_points ?? 0} ĐRL
                     </span>
                   </div>
                   {!safeBanner && (
@@ -387,7 +471,7 @@ export default function HomePage() {
                       <circle cx="9" cy="7" r="4" />
                     </svg>
                     <span>
-                      {ev.current_seats} / {ev.max_seats} đã đăng ký
+                      {ev.current_seats ?? 0} / {ev.max_seats ?? 0} đã đăng ký
                     </span>
                   </div>
                 </div>
@@ -411,7 +495,7 @@ export default function HomePage() {
                   </Link>
 
                   <div style={{ display: 'flex', gap: 6 }}>
-                    {ev.status === 'ongoing' ? (
+                    {ev.status === 'ongoing' || (isManualPhaseActive(ev) && isRegistered) ? (
                       <button
                         type="button"
                         className="btn btn-primary btn-sm"
@@ -422,14 +506,18 @@ export default function HomePage() {
                     ) : ev.status === 'ended' ? (
                       <span className="badge badge-neutral">Đã kết thúc</span>
                     ) : isRegistered ? (
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        disabled={busy}
-                        onClick={() => handleCancelRegister(ev)}
-                      >
-                        {busy ? 'Đang xử lý...' : 'Hủy đăng ký'}
-                      </button>
+                      canCancelRegistration(ev) ? (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={busy}
+                          onClick={() => handleCancelRegister(ev)}
+                        >
+                          {busy ? 'Đang xử lý...' : 'Hủy đăng ký'}
+                        </button>
+                      ) : (
+                        <span className="badge badge-success">✓ Đã đăng ký</span>
+                      )
                     ) : (
                       <button
                         type="button"

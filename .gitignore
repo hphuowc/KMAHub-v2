@@ -13,10 +13,17 @@ venv/
 __pycache__/
 *.py[cod]
 
-# Temporary & Cache Uploads
+# Temporary, Sensitive Media & Local Private Seed (Keep .gitkeep placeholders)
+backend/uploads/faces/*
+!backend/uploads/faces/.gitkeep
+backend/uploads/evidences/*
+!backend/uploads/evidences/.gitkeep
+backend/uploads/attendance/*
+!backend/uploads/attendance/.gitkeep
 backend/uploads/.thumbs/
 backend/uploads/**/*.zip
 backend/uploads/**/*.tmp
+database/seed_data.sql
 database/seed_data_backup.sql
 
 # Cloud & Deployment

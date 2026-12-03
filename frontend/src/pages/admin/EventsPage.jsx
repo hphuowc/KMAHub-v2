@@ -1,37 +1,57 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
+import { Link } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import { downloadCsv, formatEventTimeRange } from '../../core/dataStore.js';
+import {
+  DEFAULT_PAGE_SIZE,
+  broadcastEventsChanged,
+  subscribeEventsChanged,
+  formatMetaSeparator,
+} from '../../core/listUtils.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
 import Pagination from '../../components/Pagination.jsx';
-
-const PAGE_SIZE = 6;
+import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
 
 export default function EventsPage() {
-  const { toast, prompt } = useFeedback();
+  const { toast, confirm } = useFeedback();
 
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [busyEventId, setBusyEventId] = useState(null);
+
+  const [statusFilter, setStatusFilter] = useState('all'); // all | upcoming | ongoing | ended
   const [modFilter, setModFilter] = useState('all'); // all | approved | locked
   const [searchTerm, setSearchTerm] = useState('');
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [detailEvent, setDetailEvent] = useState(null);
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
 
-  const loadEvents = useCallback(async () => {
-    setLoading(true);
+  const [reasonModal, setReasonModal] = useState(null);
+  const [reasonText, setReasonText] = useState('');
+  const [reasonError, setReasonError] = useState('');
+  const [reasonSubmitting, setReasonSubmitting] = useState(false);
+
+  const loadEvents = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const res = await KmaApi.get('/admin/events');
       if (Array.isArray(res)) setEvents(res);
     } catch (err) {
-      toast.error(err.message || 'Không thể tải danh sách sự kiện toàn trường.');
+      if (!silent) {
+        toast.error(err.message || 'Không thể tải danh sách sự kiện toàn trường.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [toast]);
 
   useEffect(() => {
     document.title = 'Giám sát & Hậu kiểm sự kiện — KMA Hub';
-    loadEvents();
+    loadEvents(false);
+    return subscribeEventsChanged(() => loadEvents(true));
   }, [loadEvents]);
 
   const filtered = useMemo(() => {
@@ -39,16 +59,24 @@ export default function EventsPage() {
     return events.filter((ev) => {
       const mod = ev.moderation_status || 'approved';
       const modOk = modFilter === 'all' || mod === modFilter;
+
+      const evStatus = ev.status || 'upcoming';
+      const statusOk =
+        statusFilter === 'all' ||
+        (statusFilter === 'upcoming' && evStatus === 'upcoming') ||
+        (statusFilter === 'ongoing' && evStatus === 'ongoing') ||
+        (statusFilter === 'ended' && (evStatus === 'ended' || evStatus === 'cancelled'));
+
       const qOk =
         !q ||
         (ev.title || '').toLowerCase().includes(q) ||
         (ev.organizer_name || '').toLowerCase().includes(q) ||
         (ev.location_name || '').toLowerCase().includes(q);
-      return modOk && qOk;
+      return modOk && statusOk && qOk;
     });
-  }, [events, modFilter, searchTerm]);
+  }, [events, statusFilter, modFilter, searchTerm]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   useEffect(() => {
     if (page > totalPages) {
       setPage(totalPages);
@@ -56,75 +84,268 @@ export default function EventsPage() {
   }, [page, totalPages]);
 
   const paged = useMemo(() => {
-    const start = (page - 1) * PAGE_SIZE;
-    return filtered.slice(start, start + PAGE_SIZE);
-  }, [filtered, page]);
+    const start = (page - 1) * pageSize;
+    return filtered.slice(start, start + pageSize);
+  }, [filtered, page, pageSize]);
+
+  const filteredIds = useMemo(() => filtered.map((ev) => ev.id), [filtered]);
+  const pageIds = useMemo(() => paged.map((ev) => ev.id), [paged]);
+
+  useEffect(() => {
+    const allowed = new Set(filteredIds);
+    setSelectedIds((prev) => {
+      let changed = false;
+      const next = new Set();
+      prev.forEach((id) => {
+        if (allowed.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [filteredIds]);
+
+  const allPageSelected = pageIds.length > 0 && pageIds.every((id) => selectedIds.has(id));
+  const somePageSelected = pageIds.some((id) => selectedIds.has(id));
+  const allFilteredSelected =
+    filteredIds.length > 0 && filteredIds.every((id) => selectedIds.has(id));
+
+  const toggleSelectRow = (id) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectPage = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allPageSelected) {
+        pageIds.forEach((id) => next.delete(id));
+      } else {
+        pageIds.forEach((id) => next.add(id));
+      }
+      return next;
+    });
+  };
+
+  const openReasonModal = (config) => {
+    setReasonText('');
+    setReasonError('');
+    setReasonModal(config);
+  };
+
+  const closeReasonModal = () => {
+    if (reasonSubmitting) return;
+    setReasonModal(null);
+    setReasonText('');
+    setReasonError('');
+  };
+
+  const executeBulkAction = async (action, ids, reason) => {
+    const verb = action === 'delete' ? 'xóa' : action === 'lock' ? 'tạm khóa' : 'mở khóa';
+    setBulkBusy(true);
+    try {
+      let totalSucceeded = 0;
+      let totalSkipped = 0;
+      const CHUNK = 500;
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const chunkIds = ids.slice(i, i + CHUNK);
+        const res = await KmaApi.post('/admin/events/bulk-action', {
+          action,
+          event_ids: chunkIds,
+          reason,
+        });
+        totalSucceeded += Number(res?.succeeded_count ?? 0);
+        totalSkipped += Number(res?.skipped_count ?? 0);
+      }
+
+      await loadEvents();
+      setSelectedIds(new Set());
+      broadcastEventsChanged();
+
+      if (totalSucceeded > 0 && totalSkipped > 0) {
+        toast.warning(
+          `Đã ${verb} thành công ${totalSucceeded} sự kiện (bỏ qua ${totalSkipped} sự kiện).`
+        );
+      } else if (totalSucceeded > 0) {
+        toast.success(`Đã ${verb} thành công ${totalSucceeded} sự kiện.`);
+      } else {
+        toast.warning(`Không có sự kiện nào được ${verb} (bỏ qua ${totalSkipped}).`);
+      }
+      return true;
+    } catch (err) {
+      toast.error(err.message || `Không thể thực hiện thao tác ${verb} hàng loạt.`);
+      return false;
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   const handleToggleLockEvent = async (ev) => {
+    if (busyEventId === ev.id) return;
     const isLocked = ev.moderation_status === 'locked';
     if (isLocked) {
+      setBusyEventId(ev.id);
       try {
         const updated = await KmaApi.patch(
           `/admin/events/${encodeURIComponent(ev.id)}/moderation`,
           { moderation_status: 'approved', reason: 'Admin mở khóa sự kiện.' }
         );
         setEvents((prev) => prev.map((item) => (item.id === ev.id ? updated : item)));
+        broadcastEventsChanged();
         toast.success(`Đã mở khóa sự kiện "${ev.title}".`);
       } catch (err) {
         toast.error(err.message || 'Không thể mở khóa sự kiện.');
+      } finally {
+        setBusyEventId(null);
       }
       return;
     }
 
-    const reason = await prompt({
+    openReasonModal({
+      mode: 'lock',
+      event: ev,
       title: `Tạm khóa sự kiện — ${ev.title}`,
       message: 'Nhập lý do tạm khóa để thông báo cho Ban Tổ Chức:',
-      defaultValue: 'Cần xác minh lại thông tin địa điểm GPS / khung điểm rèn luyện',
+      placeholder: 'Nhập lý do tạm khóa sự kiện...',
       confirmText: 'Tạm khóa sự kiện',
+      danger: false,
     });
-    if (!reason) return;
-
-    try {
-      const updated = await KmaApi.patch(
-        `/admin/events/${encodeURIComponent(ev.id)}/moderation`,
-        { moderation_status: 'locked', reason }
-      );
-      setEvents((prev) => prev.map((item) => (item.id === ev.id ? updated : item)));
-      toast.warning(`Đã tạm khóa sự kiện "${ev.title}".`);
-    } catch (err) {
-      toast.error(err.message || 'Không thể tạm khóa sự kiện.');
-    }
   };
 
-  const handleDeleteEvent = async (ev) => {
+  const handleDeleteEvent = (ev) => {
+    if (busyEventId === ev.id) return;
     if (!ev.can_delete) {
       toast.warning(ev.delete_block_reason || 'Sự kiện này không đủ điều kiện để xóa.');
       return;
     }
 
     const regNote =
-      (ev.current_seats || 0) > 0
+      (ev.current_seats ?? 0) > 0
         ? ` Hiện có ${ev.current_seats} sinh viên đã đăng ký sẽ nhận được thông báo hủy.`
         : '';
-    const reason = await prompt({
+    openReasonModal({
+      mode: 'delete',
+      event: ev,
       title: `Xóa sự kiện — ${ev.title}`,
       message: `Hành động này sẽ xóa vĩnh viễn sự kiện khỏi hệ thống.${regNote} Nhập lý do xóa để lưu nhật ký và thông báo cho BTC:`,
-      defaultValue: 'Dọn sự kiện chưa diễn ra / sự kiện demo',
+      placeholder: 'Nhập lý do xóa sự kiện...',
       confirmText: 'Xóa vĩnh viễn',
+      danger: true,
     });
-    if (!reason) return;
+  };
+
+  const handleReasonSubmit = async (e) => {
+    e.preventDefault();
+    if (!reasonModal || reasonSubmitting) return;
+    const trimmed = reasonText.trim();
+    if (!trimmed) {
+      setReasonError('Vui lòng nhập lý do trước khi xác nhận.');
+      return;
+    }
+    setReasonError('');
+    setReasonSubmitting(true);
 
     try {
-      const res = await KmaApi.del(
-        `/admin/events/${encodeURIComponent(ev.id)}?reason=${encodeURIComponent(reason)}`
-      );
-      setEvents((prev) => prev.filter((item) => item.id !== ev.id));
-      if (detailEvent?.id === ev.id) {
-        setDetailEvent(null);
+      if (reasonModal.mode === 'lock' && reasonModal.event) {
+        const ev = reasonModal.event;
+        setBusyEventId(ev.id);
+        try {
+          const updated = await KmaApi.patch(
+            `/admin/events/${encodeURIComponent(ev.id)}/moderation`,
+            { moderation_status: 'locked', reason: trimmed }
+          );
+          setEvents((prev) => prev.map((item) => (item.id === ev.id ? updated : item)));
+          broadcastEventsChanged();
+          toast.warning(`Đã tạm khóa sự kiện "${ev.title}".`);
+          setReasonModal(null);
+          setReasonText('');
+        } finally {
+          setBusyEventId(null);
+        }
+      } else if (reasonModal.mode === 'delete' && reasonModal.event) {
+        const ev = reasonModal.event;
+        setBusyEventId(ev.id);
+        try {
+          const res = await KmaApi.del(
+            `/admin/events/${encodeURIComponent(ev.id)}?reason=${encodeURIComponent(trimmed)}`
+          );
+          setEvents((prev) => prev.filter((item) => item.id !== ev.id));
+          setSelectedIds((prev) => {
+            if (!prev.has(ev.id)) return prev;
+            const next = new Set(prev);
+            next.delete(ev.id);
+            return next;
+          });
+          if (detailEvent?.id === ev.id) {
+            setDetailEvent(null);
+          }
+          broadcastEventsChanged();
+          toast.success(res?.message || `Đã xóa sự kiện "${ev.title}".`);
+          setReasonModal(null);
+          setReasonText('');
+        } finally {
+          setBusyEventId(null);
+        }
+      } else if (reasonModal.mode === 'bulk_lock' && reasonModal.ids) {
+        const ok = await executeBulkAction('lock', reasonModal.ids, trimmed);
+        if (ok) {
+          setReasonModal(null);
+          setReasonText('');
+        }
+      } else if (reasonModal.mode === 'bulk_delete' && reasonModal.ids) {
+        const ok = await executeBulkAction('delete', reasonModal.ids, trimmed);
+        if (ok) {
+          setReasonModal(null);
+          setReasonText('');
+        }
       }
-      toast.success(res?.message || `Đã xóa sự kiện "${ev.title}".`);
     } catch (err) {
-      toast.error(err.message || 'Không thể xóa sự kiện.');
+      toast.error(err.message || 'Không thể hoàn tất thao tác quản trị sự kiện.');
+    } finally {
+      setReasonSubmitting(false);
+    }
+  };
+
+  const handleBulkAction = async (action) => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+
+    if (action === 'lock') {
+      openReasonModal({
+        mode: 'bulk_lock',
+        ids,
+        title: `Tạm khóa ${ids.length} sự kiện đã chọn`,
+        message: 'Nhập lý do tạm khóa để thông báo cho Ban Tổ Chức:',
+        placeholder: 'Nhập lý do tạm khóa...',
+        confirmText: 'Tạm khóa đã chọn',
+        danger: false,
+      });
+      return;
+    }
+    if (action === 'delete') {
+      openReasonModal({
+        mode: 'bulk_delete',
+        ids,
+        title: `Xóa ${ids.length} sự kiện đã chọn`,
+        message:
+          'Các sự kiện chưa phát sinh dữ liệu điểm danh sẽ bị xóa vĩnh viễn (các sự kiện đã có dữ liệu bảo vệ sẽ được bỏ qua). Nhập lý do xóa:',
+        placeholder: 'Nhập lý do xóa...',
+        confirmText: 'Xóa đã chọn',
+        danger: true,
+      });
+      return;
+    }
+    if (action === 'unlock') {
+      const ok = await confirm({
+        title: `Mở khóa ${ids.length} sự kiện đã chọn`,
+        message: `Công khai trở lại ${ids.length} sự kiện đã chọn trên toàn hệ thống?`,
+        confirmText: 'Mở khóa đã chọn',
+      });
+      if (!ok) return;
+      await executeBulkAction('unlock', ids, 'Admin mở khóa hàng loạt sự kiện.');
     }
   };
 
@@ -137,9 +358,9 @@ export default function EventsPage() {
         ev.title,
         ev.organizer_name || 'BTC KMA',
         ev.location_name,
-        `${ev.current_seats || 0}/${ev.max_seats || 100}`,
-        ev.attended_count || 0,
-        `+${ev.drl_points || 5}`,
+        `${ev.current_seats ?? 0}/${ev.max_seats ?? 0}`,
+        ev.attended_count ?? 0,
+        `+${ev.drl_points ?? 0}`,
         ev.moderation_status === 'locked' ? 'Tạm khóa' : 'Đang công khai',
       ])
     );
@@ -148,7 +369,9 @@ export default function EventsPage() {
 
   const lockedCount = events.filter((e) => e.moderation_status === 'locked').length;
   const approvedCount = events.length - lockedCount;
-  const ongoingCount = events.filter((e) => e.status === 'ongoing' && e.moderation_status !== 'locked').length;
+  const upcomingCount = events.filter((e) => (e.status || 'upcoming') === 'upcoming').length;
+  const ongoingCount = events.filter((e) => e.status === 'ongoing').length;
+  const endedCount = events.filter((e) => e.status === 'ended' || e.status === 'cancelled').length;
 
   return (
     <>
@@ -165,14 +388,19 @@ export default function EventsPage() {
         <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', margin: 0 }}>
           Giám sát sự kiện toàn trường
         </h1>
-        <button
-          type="button"
-          className="btn btn-outline btn-sm"
-          disabled={filtered.length === 0}
-          onClick={handleExportSchoolCsv}
-        >
-          Xuất thống kê năm học (CSV)
-        </button>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button type="button" className="btn btn-outline btn-sm" onClick={() => loadEvents(false)} disabled={loading}>
+            Làm mới
+          </button>
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={filtered.length === 0}
+            onClick={handleExportSchoolCsv}
+          >
+            Xuất thống kê năm học (CSV)
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 24 }}>
@@ -199,57 +427,118 @@ export default function EventsPage() {
       </div>
 
       <div className="card" style={{ marginBottom: 20 }}>
-        <div
-          className="card-body"
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: 12,
-            flexWrap: 'wrap',
-          }}
-        >
-          <div className="filter-tabs">
-            {[
-              { key: 'all', label: `Tất cả (${events.length})` },
-              { key: 'approved', label: `Đang công khai (${approvedCount})` },
-              { key: 'locked', label: `Tạm khóa (${lockedCount})` },
-            ].map((t) => (
-              <button
-                key={t.key}
-                type="button"
-                className={`filter-tab${modFilter === t.key ? ' active' : ''}`}
-                onClick={() => {
-                  setModFilter(t.key);
+        <div className="card-body kma-filter-toolbar">
+          <div className="kma-filter-row">
+            <div className="filter-tabs">
+              {[
+                { key: 'all', label: `Tất cả (${events.length})` },
+                { key: 'upcoming', label: `Sắp diễn ra (${upcomingCount})` },
+                { key: 'ongoing', label: `Đang diễn ra (${ongoingCount})` },
+                { key: 'ended', label: `Đã kết thúc (${endedCount})` },
+              ].map((t) => (
+                <button
+                  key={t.key}
+                  type="button"
+                  className={`filter-tab${statusFilter === t.key ? ' active' : ''}`}
+                  onClick={() => {
+                    setStatusFilter(t.key);
+                    setPage(1);
+                  }}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="kma-filter-controls">
+              <select
+                className="form-select"
+                style={{ width: 175 }}
+                aria-label="Lọc trạng thái kiểm duyệt"
+                value={modFilter}
+                onChange={(e) => {
+                  setModFilter(e.target.value);
                   setPage(1);
                 }}
               >
-                {t.label}
-              </button>
-            ))}
+                <option value="all">Tất cả kiểm duyệt</option>
+                <option value="approved">Đang công khai</option>
+                <option value="locked">Đang tạm khóa</option>
+              </select>
+
+              <input
+                type="text"
+                className="form-input"
+                style={{ width: 280, maxWidth: '100%' }}
+                placeholder="Tìm tên sự kiện, BTC, địa điểm"
+                value={searchTerm}
+                onChange={(e) => {
+                  setSearchTerm(e.target.value);
+                  setPage(1);
+                }}
+              />
+            </div>
           </div>
-          <input
-            type="text"
-            className="form-input"
-            style={{ maxWidth: 280 }}
-            placeholder="Tìm tên sự kiện, đơn vị BTC..."
-            value={searchTerm}
-            onChange={(e) => {
-              setSearchTerm(e.target.value);
-              setPage(1);
-            }}
-          />
         </div>
       </div>
 
       <div className="card">
+        <BulkSelectionBar
+          selectedCount={selectedIds.size}
+          pageSelectableCount={pageIds.length}
+          totalFilteredSelectableCount={filteredIds.length}
+          allPageSelected={allPageSelected}
+          allFilteredSelected={allFilteredSelected}
+          onSelectAllFiltered={() => setSelectedIds(new Set(filteredIds))}
+          onClearSelection={() => setSelectedIds(new Set())}
+          itemLabel="sự kiện"
+        >
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={bulkBusy}
+            onClick={() => handleBulkAction('lock')}
+          >
+            Tạm khóa đã chọn
+          </button>
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={bulkBusy}
+            onClick={() => handleBulkAction('unlock')}
+          >
+            Mở khóa đã chọn
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger btn-sm"
+            disabled={bulkBusy}
+            onClick={() => handleBulkAction('delete')}
+          >
+            Xóa đã chọn
+          </button>
+        </BulkSelectionBar>
+
         <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table>
+          <table className="admin-compact-table">
             <thead>
               <tr>
-                <th>Sự kiện &amp; Đơn vị BTC</th>
+                <th className="kma-checkbox-cell">
+                  <input
+                    type="checkbox"
+                    className="kma-checkbox"
+                    aria-label="Chọn tất cả sự kiện trên trang này"
+                    checked={allPageSelected}
+                    ref={(el) => {
+                      if (el) el.indeterminate = !allPageSelected && somePageSelected;
+                    }}
+                    disabled={pageIds.length === 0}
+                    onChange={toggleSelectPage}
+                  />
+                </th>
+                <th>Sự kiện &amp; BTC</th>
                 <th>Thời gian / Địa điểm</th>
-                <th>Đăng ký / Điểm danh</th>
+                <th>ĐK / Điểm danh</th>
                 <th>Giám sát</th>
                 <th style={{ textAlign: 'right' }}>Thao tác quản trị</th>
               </tr>
@@ -257,13 +546,13 @@ export default function EventsPage() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={5} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
+                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
                     Đang tải danh sách sự kiện...
                   </td>
                 </tr>
               ) : paged.length === 0 ? (
                 <tr>
-                  <td colSpan={5} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
+                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
                     Không có sự kiện nào trong mục này.
                   </td>
                 </tr>
@@ -271,6 +560,8 @@ export default function EventsPage() {
                 paged.map((ev) => {
                   const isLocked = ev.moderation_status === 'locked';
                   const canDelete = Boolean(ev.can_delete);
+                  const isBusy = busyEventId === ev.id;
+                  const isSelected = selectedIds.has(ev.id);
                   const statusLabel =
                     ev.status === 'ongoing'
                       ? 'Đang diễn ra'
@@ -281,36 +572,47 @@ export default function EventsPage() {
                       : 'Sắp diễn ra';
                   const statusBadge =
                     ev.status === 'ongoing'
-                      ? 'badge-primary'
-                      : ev.status === 'ended' || ev.status === 'cancelled'
+                      ? 'badge-success'
+                      : ev.status === 'ended'
                       ? 'badge-neutral'
-                      : 'badge-warning';
-                  const compactBtn = { padding: '4px 8px', fontSize: 12 };
+                      : ev.status === 'cancelled'
+                      ? 'badge-error'
+                      : 'badge-primary';
+                  const compactBtn = { padding: '4px 7px', fontSize: 11.5, whiteSpace: 'nowrap' };
                   return (
-                    <tr key={ev.id}>
-                      <td style={{ maxWidth: 220 }}>
-                        <div style={{ fontWeight: 700, lineHeight: 1.35 }}>{ev.title}</div>
-                        <div style={{ fontSize: 12, color: 'var(--color-text-muted)', marginTop: 2 }}>
-                          {ev.organizer_name || 'Ban Tổ Chức KMA'} • +{ev.drl_points || 5} ĐRL
+                    <tr key={ev.id} className={isSelected ? 'kma-row-selected' : undefined}>
+                      <td className="kma-checkbox-cell">
+                        <input
+                          type="checkbox"
+                          className="kma-checkbox"
+                          aria-label={`Chọn sự kiện ${ev.title}`}
+                          checked={isSelected}
+                          onChange={() => toggleSelectRow(ev.id)}
+                        />
+                      </td>
+                      <td style={{ maxWidth: 215, wordBreak: 'break-word' }}>
+                        <div style={{ fontWeight: 700, lineHeight: 1.3 }}>{ev.title}</div>
+                        <div style={{ fontSize: 11.5, color: 'var(--color-text-muted)', marginTop: 2 }}>
+                          {ev.organizer_name || 'Ban Tổ Chức KMA'} | +{ev.drl_points ?? 0} ĐRL
                         </div>
                       </td>
-                      <td style={{ maxWidth: 165 }}>
-                        <div style={{ fontSize: 12.5, lineHeight: 1.35 }}>
+                      <td style={{ maxWidth: 165, wordBreak: 'break-word' }}>
+                        <div style={{ fontSize: 12, lineHeight: 1.3 }}>
                           {formatEventTimeRange(ev.start_time, ev.end_time)}
                         </div>
-                        <div style={{ fontSize: 12, color: 'var(--color-text-muted)', marginTop: 2 }}>
-                          {ev.location_name} (R={ev.radius_meters || 50}m)
+                        <div style={{ fontSize: 11.5, color: 'var(--color-text-muted)', marginTop: 2 }}>
+                          {ev.location_name} (R={ev.radius_meters ?? 50}m)
                         </div>
                       </td>
-                      <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>
+                      <td style={{ whiteSpace: 'nowrap', fontSize: 12.5 }}>
                         <div>
-                          ĐK: <strong>{ev.current_seats || 0}</strong>/{ev.max_seats || 100}
+                          ĐK: <strong>{ev.current_seats ?? 0}</strong>/{ev.max_seats ?? 0}
                         </div>
-                        <div style={{ fontSize: 12, color: 'var(--color-success)' }}>
-                          Hợp lệ: {ev.attended_count || 0} SV
+                        <div style={{ fontSize: 11.5, color: 'var(--color-success)' }}>
+                          Hợp lệ: {ev.attended_count ?? 0} SV
                         </div>
                       </td>
-                      <td>
+                      <td style={{ whiteSpace: 'nowrap', minWidth: 108 }}>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
                           <span className={`badge ${isLocked ? 'badge-error' : 'badge-success'}`}>
                             {isLocked ? 'Tạm khóa' : 'Đang công khai'}
@@ -318,16 +620,25 @@ export default function EventsPage() {
                           <span className={`badge ${statusBadge}`}>{statusLabel}</span>
                         </div>
                       </td>
-                      <td style={{ textAlign: 'right', minWidth: 155 }}>
+                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                         <div
                           style={{
                             display: 'inline-flex',
                             gap: 4,
-                            flexWrap: 'wrap',
+                            flexWrap: 'nowrap',
                             justifyContent: 'flex-end',
-                            maxWidth: 180,
+                            alignItems: 'center',
                           }}
                         >
+                          {ev.attendance_mode === 'kiosk_qr' && (
+                            <Link
+                              to={`/btc/events/${encodeURIComponent(ev.id)}/kiosk`}
+                              className="btn btn-outline btn-sm"
+                              style={compactBtn}
+                            >
+                              Màn hình QR
+                            </Link>
+                          )}
                           <button
                             type="button"
                             className="btn btn-ghost btn-sm"
@@ -340,18 +651,19 @@ export default function EventsPage() {
                             type="button"
                             className="btn btn-outline btn-sm"
                             style={compactBtn}
+                            disabled={isBusy}
                             onClick={() => handleToggleLockEvent(ev)}
                           >
-                            {isLocked ? 'Mở khóa' : 'Tạm khóa'}
+                            {isBusy ? 'Đang xử lý...' : isLocked ? 'Mở khóa' : 'Tạm khóa'}
                           </button>
                           <button
                             type="button"
                             className={`btn btn-sm ${canDelete ? 'btn-danger' : 'btn-ghost'}`}
                             style={compactBtn}
-                            disabled={!canDelete}
+                            disabled={!canDelete || isBusy}
                             title={
                               canDelete
-                                ? 'Xóa sự kiện chưa diễn ra / sự kiện demo chưa có điểm danh'
+                                ? 'Xóa sự kiện chưa phát sinh dữ liệu điểm danh'
                                 : ev.delete_block_reason || 'Không thể xóa sự kiện này'
                             }
                             onClick={() => handleDeleteEvent(ev)}
@@ -370,8 +682,9 @@ export default function EventsPage() {
         <Pagination
           page={page}
           totalItems={filtered.length}
-          pageSize={PAGE_SIZE}
+          pageSize={pageSize}
           onPageChange={setPage}
+          onPageSizeChange={setPageSize}
           itemLabel="sự kiện"
         />
       </div>
@@ -384,10 +697,19 @@ export default function EventsPage() {
         maxWidth={580}
         footer={
           <>
+            {detailEvent?.attendance_mode === 'kiosk_qr' && (
+              <Link
+                to={`/btc/events/${encodeURIComponent(detailEvent.id)}/kiosk`}
+                className="btn btn-outline btn-sm"
+              >
+                Màn hình QR
+              </Link>
+            )}
             {detailEvent?.can_delete && (
               <button
                 type="button"
                 className="btn btn-danger btn-sm"
+                disabled={busyEventId === detailEvent.id}
                 onClick={() => handleDeleteEvent(detailEvent)}
               >
                 Xóa sự kiện
@@ -403,23 +725,91 @@ export default function EventsPage() {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 12, fontSize: 14 }}>
             <div>
               <strong>Địa điểm GPS:</strong> {detailEvent.location_name} ({detailEvent.latitude},{' '}
-              {detailEvent.longitude} • R = {detailEvent.radius_meters || 50}m)
+              {detailEvent.longitude} | R = {detailEvent.radius_meters ?? 50}m)
             </div>
             <div>
-              <strong>Thời gian:</strong> {formatEventTimeRange(detailEvent.start_time, detailEvent.end_time)} •{' '}
-              <strong>Điểm RL:</strong> +{detailEvent.drl_points || 5} ĐRL
+              <strong>Thời gian:</strong> {formatEventTimeRange(detailEvent.start_time, detailEvent.end_time)} |{' '}
+              <strong>Điểm RL:</strong> +{detailEvent.drl_points ?? 0} ĐRL
             </div>
             <div>
-              <strong>Quy mô:</strong> {detailEvent.current_seats || 0}/{detailEvent.max_seats || 100} sinh
-              viên đăng ký • Đã điểm danh hợp lệ: {detailEvent.attended_count || 0} SV
+              <strong>Quy mô:</strong> {detailEvent.current_seats ?? 0}/{detailEvent.max_seats ?? 0} sinh
+              viên đăng ký | Đã điểm danh hợp lệ: {detailEvent.attended_count ?? 0} SV
             </div>
             {!detailEvent.can_delete && detailEvent.delete_block_reason && (
               <div className="notice" style={{ borderLeftColor: 'var(--color-warning)' }}>
                 <div className="notice-title">Bảo vệ dữ liệu sự kiện</div>
-                <p>{detailEvent.delete_block_reason}</p>
+                <p>{formatMetaSeparator(detailEvent.delete_block_reason)}</p>
               </div>
             )}
           </div>
+        )}
+      </Modal>
+
+      <Modal
+        open={Boolean(reasonModal)}
+        onClose={closeReasonModal}
+        title={reasonModal?.title || 'Xác nhận thao tác'}
+        maxWidth={480}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={reasonSubmitting}
+              onClick={closeReasonModal}
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              form="adminEventReasonForm"
+              className={`btn btn-sm ${reasonModal?.danger ? 'btn-danger' : 'btn-primary'}`}
+              disabled={reasonSubmitting}
+            >
+              {reasonSubmitting ? 'Đang xử lý...' : reasonModal?.confirmText || 'Xác nhận'}
+            </button>
+          </>
+        }
+      >
+        {reasonModal && (
+          <form id="adminEventReasonForm" noValidate onSubmit={handleReasonSubmit}>
+            <p
+              style={{
+                fontSize: 14,
+                color: 'var(--color-text-secondary)',
+                marginBottom: 12,
+                lineHeight: 1.55,
+              }}
+            >
+              {reasonModal.message}
+            </p>
+            <input
+              type="text"
+              className="form-input"
+              placeholder={reasonModal.placeholder}
+              value={reasonText}
+              aria-invalid={Boolean(reasonError)}
+              disabled={reasonSubmitting}
+              onChange={(e) => {
+                setReasonText(e.target.value);
+                if (reasonError) setReasonError('');
+              }}
+              autoFocus
+            />
+            {reasonError && (
+              <div
+                role="alert"
+                style={{
+                  marginTop: 6,
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  color: 'var(--color-error)',
+                }}
+              >
+                {reasonError}
+              </div>
+            )}
+          </form>
         )}
       </Modal>
     </>

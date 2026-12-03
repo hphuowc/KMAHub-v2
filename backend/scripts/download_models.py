@@ -8,18 +8,49 @@ Downloads:
      - minifasnet_v2.onnx
 """
 
+import hashlib
+import logging
 import os
-import sys
 import zipfile
 import urllib.request
+from typing import Dict
+
+logger = logging.getLogger(__name__)
 
 MODELS_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "models"))
+
+# Optional SHA-256 checksums for model integrity verification (populate with pinned digests to enforce)
+EXPECTED_MODEL_SHA256: Dict[str, str] = {}
 
 BUFFALO_SC_URL = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip"
 MINIFASNET_URLS = [
     "https://huggingface.co/danelcsb/face/resolve/main/minifasnet_v2.onnx",
     "https://huggingface.co/garciafido/minifasnet-v2-anti-spoofing-onnx/resolve/main/2.7_80x80_MiniFASNetV2.onnx",
 ]
+
+
+def compute_file_sha256(path: str) -> str:
+    """Computes the hex SHA-256 digest of a file in streaming 64KB chunks."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_model_checksum(path: str, expected_map: Dict[str, str] = EXPECTED_MODEL_SHA256) -> str:
+    """Computes SHA-256 and raises ValueError if an expected digest is configured and does not match."""
+    fname = os.path.basename(path)
+    actual = compute_file_sha256(path)
+    expected = (expected_map or {}).get(fname)
+    if expected and actual.lower() != expected.strip().lower():
+        raise ValueError(
+            f"SHA-256 mismatch for {fname}: expected {expected}, got {actual}"
+        )
+    return actual
 
 
 def _download_file(url: str, dest: str) -> None:
@@ -52,8 +83,9 @@ def ensure_models() -> None:
                     print(f"Extracted {base} ({os.path.getsize(target) / 1024 / 1024:.2f} MB)")
         try:
             os.remove(zip_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("Failed to remove temporary archive %s: %s", zip_path, exc)
+            print(f"WARNING: Could not remove temporary archive {zip_path}: {exc}")
     else:
         print("det_500m.onnx and w600k_mbf.onnx already present.")
 
@@ -68,15 +100,19 @@ def ensure_models() -> None:
                     downloaded = True
                     break
             except Exception as exc:
+                logger.warning("Failed to download MiniFASNetV2 from %s: %s", url, exc)
                 print(f"Failed from {url}: {exc}")
                 if os.path.isfile(fas_path):
-                    os.remove(fas_path)
+                    try:
+                        os.remove(fas_path)
+                    except OSError as rm_exc:
+                        logger.warning("Failed to clean up partial download %s: %s", fas_path, rm_exc)
         if not downloaded:
             print("WARNING: Could not download minifasnet_v2.onnx; passive anti-spoofing will run in degraded mode.")
     else:
         print("minifasnet_v2.onnx already present.")
 
-    # Inspect all downloaded ONNX models via onnxruntime
+    # Inspect all downloaded ONNX models via onnxruntime and verify SHA-256
     import onnxruntime as ort
 
     for fname in ("det_500m.onnx", "w600k_mbf.onnx", "minifasnet_v2.onnx"):
@@ -84,10 +120,11 @@ def ensure_models() -> None:
         if not os.path.isfile(fpath):
             print(f"[MISSING] {fname}")
             continue
+        digest = verify_model_checksum(fpath)
         sess = ort.InferenceSession(fpath, providers=["CPUExecutionProvider"])
         ins = [(i.name, i.shape, i.type) for i in sess.get_inputs()]
         outs = [(o.name, o.shape, o.type) for o in sess.get_outputs()]
-        print(f"[ONNX OK] {fname} ({os.path.getsize(fpath)/1024/1024:.2f} MB)")
+        print(f"[ONNX OK] {fname} ({os.path.getsize(fpath)/1024/1024:.2f} MB) sha256={digest}")
         print(f"   inputs : {ins}")
         print(f"   outputs: {outs}")
 

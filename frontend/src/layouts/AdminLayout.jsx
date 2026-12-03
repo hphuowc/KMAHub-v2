@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Suspense, useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import LiveClock from '../components/LiveClock.jsx';
 import NotificationPopover from '../components/NotificationPopover.jsx';
@@ -20,6 +20,11 @@ export default function AdminLayout() {
 
   return (
     <div className="layout-btc">
+      <div
+        className={`mobile-overlay${sidebarOpen ? ' open' : ''}`}
+        onClick={() => setSidebarOpen(false)}
+        aria-hidden="true"
+      />
       <aside className={`sidebar${sidebarOpen ? ' open' : ''}`}>
         <div className="sidebar-brand">
           <img
@@ -203,6 +208,7 @@ export default function AdminLayout() {
             to="/admin/account"
             className={({ isActive }) => `sidebar-profile-card${isActive ? ' active' : ''}`}
             title="Xem hồ sơ Quản trị viên"
+            onClick={() => setSidebarOpen(false)}
           >
             <div className="sidebar-profile-avatar">AD</div>
             <div className="sidebar-profile-info">
@@ -211,11 +217,14 @@ export default function AdminLayout() {
             </div>
           </NavLink>
 
-          <a
-            href="/login"
-            className="sidebar-link"
+          <button
+            type="button"
+            className="sidebar-link sidebar-logout-btn"
             style={{ color: 'rgba(255, 255, 255, 0.82)' }}
-            onClick={handleLogout}
+            onClick={(e) => {
+              setSidebarOpen(false);
+              handleLogout(e);
+            }}
           >
             <span className="icon">
               <svg
@@ -234,7 +243,7 @@ export default function AdminLayout() {
               </svg>
             </span>
             <span>Đăng xuất</span>
-          </a>
+          </button>
         </div>
       </aside>
 
@@ -300,7 +309,25 @@ export default function AdminLayout() {
         </div>
 
         <div className="btc-content">
-          <Outlet />
+          <Suspense
+            fallback={
+              <div
+                style={{
+                  minHeight: '40vh',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  color: 'var(--color-text-muted)',
+                  fontSize: 14,
+                  fontWeight: 600,
+                }}
+              >
+                Đang tải trang...
+              </div>
+            }
+          >
+            <Outlet />
+          </Suspense>
         </div>
       </div>
     </div>

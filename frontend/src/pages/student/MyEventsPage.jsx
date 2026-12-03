@@ -3,9 +3,13 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import { KmaApi } from '../../core/api.js';
 import { formatEventTimeRange } from '../../core/dataStore.js';
+import {
+  DEFAULT_PAGE_SIZE,
+  subscribeEventsChanged,
+  isManualPhaseActive,
+  canCancelRegistration,
+} from '../../core/listUtils.js';
 import Pagination from '../../components/Pagination.jsx';
-
-const PAGE_SIZE = 6;
 
 export default function MyEventsPage() {
   const { toast, confirm } = useFeedback();
@@ -13,27 +17,32 @@ export default function MyEventsPage() {
 
   const [myEvents, setMyEvents] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [busyEventIds, setBusyEventIds] = useState(() => new Set());
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
 
-  const loadMyEvents = useCallback(async () => {
-    setLoading(true);
+  const loadMyEvents = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const res = await KmaApi.get('/events?registered_only=true');
       if (Array.isArray(res)) {
         setMyEvents(res);
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể tải danh sách sự kiện đã đăng ký.');
+      if (!silent) {
+        toast.error(err.message || 'Không thể tải danh sách sự kiện đã đăng ký.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, [toast]);
 
   useEffect(() => {
     document.title = 'Sự kiện của tôi — KMA Hub';
-    loadMyEvents();
+    loadMyEvents(false);
+    return subscribeEventsChanged(() => loadMyEvents(true));
   }, [loadMyEvents]);
 
   const counts = useMemo(
@@ -58,26 +67,40 @@ export default function MyEventsPage() {
     });
   }, [myEvents, statusFilter, searchTerm]);
 
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+
   const paged = useMemo(() => {
-    const start = (page - 1) * PAGE_SIZE;
-    return filtered.slice(start, start + PAGE_SIZE);
-  }, [filtered, page]);
+    const start = (page - 1) * pageSize;
+    return filtered.slice(start, start + pageSize);
+  }, [filtered, page, pageSize]);
 
   const handleCancelRegistration = async (ev) => {
+    if (busyEventIds.has(ev.id)) return;
     const ok = await confirm({
       title: 'Hủy đăng ký sự kiện',
       message: `Bạn có chắc muốn hủy đăng ký tham gia "${ev.title}"? Chỗ ngồi sẽ được trả lại cho sinh viên khác.`,
-      confirmText: 'Hủy đăng ký',
+      confirmText: 'Xác nhận hủy đăng ký',
+      cancelText: 'Đóng',
       danger: true,
     });
     if (!ok) return;
 
+    setBusyEventIds((prev) => new Set(prev).add(ev.id));
     try {
       const res = await KmaApi.del(`/events/${encodeURIComponent(ev.id)}/register`);
       setMyEvents((prev) => prev.filter((item) => item.id !== ev.id));
       toast.success(res?.message || `Đã hủy đăng ký sự kiện "${ev.title}".`);
     } catch (err) {
       toast.error(err.message || 'Không thể hủy đăng ký sự kiện.');
+    } finally {
+      setBusyEventIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ev.id);
+        return next;
+      });
     }
   };
 
@@ -131,7 +154,7 @@ export default function MyEventsPage() {
             type="text"
             className="form-input"
             style={{ maxWidth: 280 }}
-            placeholder="Tìm theo tên sự kiện, địa điểm..."
+            placeholder="Tìm theo tên sự kiện, địa điểm"
             value={searchTerm}
             onChange={(e) => {
               setSearchTerm(e.target.value);
@@ -200,7 +223,7 @@ export default function MyEventsPage() {
                         >
                           Chi tiết
                         </Link>
-                        {ev.status === 'ongoing' && (
+                        {(ev.status === 'ongoing' || isManualPhaseActive(ev)) && (
                           <button
                             type="button"
                             className="btn btn-primary btn-sm"
@@ -211,13 +234,14 @@ export default function MyEventsPage() {
                             Điểm danh
                           </button>
                         )}
-                        {ev.status === 'upcoming' && ev.registration_open && (
+                        {canCancelRegistration(ev) && (
                           <button
                             type="button"
                             className="btn btn-danger btn-sm"
+                            disabled={busyEventIds.has(ev.id)}
                             onClick={() => handleCancelRegistration(ev)}
                           >
-                            Hủy đăng ký
+                            {busyEventIds.has(ev.id) ? 'Đang xử lý...' : 'Hủy đăng ký'}
                           </button>
                         )}
                       </div>
@@ -231,8 +255,12 @@ export default function MyEventsPage() {
         <Pagination
           page={page}
           totalItems={filtered.length}
-          pageSize={PAGE_SIZE}
+          pageSize={pageSize}
           onPageChange={setPage}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize);
+            setPage(1);
+          }}
           itemLabel="sự kiện"
         />
       </div>

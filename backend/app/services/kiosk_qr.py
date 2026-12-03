@@ -51,8 +51,8 @@ def verify_kiosk_qr_payload(
     now_ts: Optional[float] = None,
 ) -> Tuple[bool, str]:
     """
-    Validates a student-scanned Kiosk QR payload with ±grace_slots window (default ±1 slot = 15s total).
-    Uses constant-time `hmac.compare_digest` to avoid timing attacks.
+    Validates a student-scanned Kiosk QR payload within [cur_slot - grace_slots, cur_slot]
+    (strictly rejecting future slots). Uses constant-time `hmac.compare_digest`.
     """
     cleaned = (payload or "").strip()
     parts = cleaned.split(":")
@@ -72,8 +72,9 @@ def verify_kiosk_qr_payload(
         return False, "Sự kiện chưa kích hoạt khóa Kiosk QR."
 
     cur_slot, _ = compute_kiosk_slot(now_ts=now_ts, step_seconds=step_seconds)
-    if abs(scanned_slot - cur_slot) > max(0, int(grace_slots)):
-        return False, "Mã QR đã hết hiệu lực (mã đổi mỗi 5 giây). Vui lòng hướng camera quét lại màn hình chiếu."
+    slot_age = cur_slot - scanned_slot
+    if slot_age < 0 or slot_age > max(0, int(grace_slots)):
+        return False, "Mã QR đã hết hiệu lực hoặc mốc thời gian không hợp lệ (mã đổi mỗi 5 giây). Vui lòng hướng camera quét lại màn hình chiếu."
 
     expected_sig = _compute_hmac8(expected_event_id, secret, scanned_slot)
     if not hmac.compare_digest(provided_sig, expected_sig):

@@ -20,7 +20,7 @@ from ..services.event_helpers import (
     compute_effective_status,
     count_active_registrations,
 )
-from ..services.system_config_service import record_audit_log
+from ..services.system_config_service import get_runtime_config, record_audit_log
 
 router = APIRouter(prefix="/events", tags=["Events"])
 
@@ -30,10 +30,11 @@ def get_events_catalog(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Returns active categories and GPS locations for authenticated users."""
+    """Returns active categories, GPS locations, and Student Home hero banner settings."""
     _ = current_user
     cats = db.query(Category).filter(Category.is_active == True).order_by(Category.id.asc()).all()  # noqa: E712
     locs = db.query(Location).filter(Location.is_active == True).order_by(Location.id.asc()).all()  # noqa: E712
+    cfg = get_runtime_config(db)
     return {
         "categories": [
             CategoryResponse(
@@ -61,6 +62,8 @@ def get_events_catalog(
             ).model_dump()
             for l in locs
         ],
+        "home_banner_url": cfg["home_banner_url"] or None,
+        "home_banner_mode": cfg["home_banner_mode"] or "overlay",
     }
 
 
@@ -236,7 +239,8 @@ def register_event(
         current_user,
         action="Đăng ký tham gia sự kiện",
         target=ev.title,
-        detail=f"Mã SK: {ev.id} • Địa điểm: {ev.location_name} • +{ev.drl_points} ĐRL",
+        detail=f"Mã SK: {ev.id} | Địa điểm: {ev.location_name} | +{ev.drl_points} ĐRL",
+        event_id=ev.id,
     )
     db.commit()
 
@@ -315,7 +319,8 @@ def cancel_event_registration(
         current_user,
         action="Hủy đăng ký sự kiện",
         target=ev.title,
-        detail=f"Mã SK: {ev.id} • Sinh viên tự hủy trước hạn đăng ký.",
+        detail=f"Mã SK: {ev.id} | Sinh viên tự hủy trước hạn đăng ký.",
+        event_id=ev.id,
     )
     db.commit()
 

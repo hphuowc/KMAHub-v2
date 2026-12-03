@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { Suspense, useState } from 'react';
 import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom';
 import LiveClock from '../components/LiveClock.jsx';
 import NotificationPopover from '../components/NotificationPopover.jsx';
 import ProtectedImage from '../components/ProtectedImage.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
+import { extractCohort } from '../core/listUtils.js';
 
 export default function StudentLayout() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -11,9 +12,8 @@ export default function StudentLayout() {
   const navigate = useNavigate();
 
   const displayName = user.userName || 'Sinh viên KMA';
-  const studentId = user.userId || 'AT180123';
-  const rawCohort =
-    user.cohort || (/^[A-Z]{2}\d{2}/i.test(studentId) ? studentId.slice(0, 4).toUpperCase() : 'KMA');
+  const studentId = user.userId || '';
+  const rawCohort = extractCohort({ cohort: user.cohort, student_code: studentId }) || 'KMA';
   const cohortLabel = String(rawCohort).trim().split(/\s+/)[0] || 'KMA';
   const avatarChar = (displayName.trim().split(/\s+/).pop() || 'S').charAt(0).toUpperCase();
 
@@ -27,7 +27,7 @@ export default function StudentLayout() {
     <>
       <header className={`navbar${mobileMenuOpen ? ' open' : ''}`}>
         <div className="navbar-left">
-          <Link to="/student/home" className="navbar-brand">
+          <Link to="/student/home" className="navbar-brand" onClick={() => setMobileMenuOpen(false)}>
             <img
               src="/images/kma-logo.png"
               alt="Logo Học viện Kỹ thuật Mật mã"
@@ -35,16 +35,7 @@ export default function StudentLayout() {
             />
             <div>
               KMA <span>Hub</span>
-              <div
-                style={{
-                  fontSize: 11,
-                  fontWeight: 500,
-                  color: 'var(--color-text-muted)',
-                  lineHeight: 1.1,
-                }}
-              >
-                Học viện Kỹ thuật Mật mã
-              </div>
+              <div className="navbar-brand-sub">Học viện Kỹ thuật Mật mã</div>
             </div>
           </Link>
 
@@ -52,47 +43,46 @@ export default function StudentLayout() {
             type="button"
             className="mobile-menu-btn"
             onClick={() => setMobileMenuOpen((prev) => !prev)}
-            aria-label="Mở trình đơn"
+            aria-label={mobileMenuOpen ? 'Đóng trình đơn' : 'Mở trình đơn'}
+            aria-expanded={mobileMenuOpen}
           >
-            <svg
-              width="22"
-              height="22"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-            >
-              <line x1="3" y1="6" x2="21" y2="6" />
-              <line x1="3" y1="12" x2="21" y2="12" />
-              <line x1="3" y1="18" x2="21" y2="18" />
-            </svg>
+            <span className="hamburger-lines" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
           </button>
-
-          <nav className="navbar-nav" onClick={() => setMobileMenuOpen(false)}>
-            <NavLink to="/student/home" className={({ isActive }) => (isActive ? 'active' : '')}>
-              Trang chủ
-            </NavLink>
-            <NavLink
-              to="/student/my-events"
-              className={({ isActive }) => (isActive ? 'active' : '')}
-            >
-              Sự kiện của tôi
-            </NavLink>
-            <NavLink
-              to="/student/attendance"
-              className={({ isActive }) => (isActive ? 'active' : '')}
-            >
-              Điểm danh
-            </NavLink>
-            <NavLink to="/student/history" className={({ isActive }) => (isActive ? 'active' : '')}>
-              Lịch sử
-            </NavLink>
-            <NavLink to="/student/makeup" className={({ isActive }) => (isActive ? 'active' : '')}>
-              Điểm danh bù
-            </NavLink>
-          </nav>
         </div>
+
+        <nav className="navbar-nav" onClick={() => setMobileMenuOpen(false)}>
+          <NavLink to="/student/home" className={({ isActive }) => (isActive ? 'active' : '')}>
+            Trang chủ
+          </NavLink>
+          <NavLink
+            to="/student/my-events"
+            className={({ isActive }) => (isActive ? 'active' : '')}
+          >
+            Sự kiện của tôi
+          </NavLink>
+          <NavLink
+            to="/student/attendance"
+            className={({ isActive }) => (isActive ? 'active' : '')}
+          >
+            Điểm danh
+          </NavLink>
+          <NavLink to="/student/history" className={({ isActive }) => (isActive ? 'active' : '')}>
+            Lịch sử
+          </NavLink>
+          <NavLink to="/student/makeup" className={({ isActive }) => (isActive ? 'active' : '')}>
+            Điểm danh bù
+          </NavLink>
+          <NavLink
+            to="/student/activity-logs"
+            className={({ isActive }) => (isActive ? 'active' : '')}
+          >
+            Nhật ký hoạt động
+          </NavLink>
+        </nav>
 
         <div className="navbar-user">
           <LiveClock />
@@ -101,6 +91,7 @@ export default function StudentLayout() {
             to="/student/account"
             className={({ isActive }) => `navbar-profile-link${isActive ? ' active' : ''}`}
             title="Xem thông tin cá nhân"
+            onClick={() => setMobileMenuOpen(false)}
           >
             <div className="avatar" style={{ overflow: 'hidden' }}>
               {user.avatarUrl ? (
@@ -115,21 +106,39 @@ export default function StudentLayout() {
                 avatarChar
               )}
             </div>
-            <div>
+            <div className="navbar-profile-info">
               <div style={{ fontSize: 13, fontWeight: 700, lineHeight: 1.25 }}>{displayName}</div>
               <div style={{ fontSize: 12, color: 'var(--color-text-muted)', lineHeight: 1.25 }}>
-                {studentId} • {cohortLabel}
+                {studentId ? `${studentId} | ${cohortLabel}` : cohortLabel}
               </div>
             </div>
           </NavLink>
-          <a href="/login" className="btn btn-ghost btn-sm" onClick={handleLogout}>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={handleLogout}>
             Đăng xuất
-          </a>
+          </button>
         </div>
       </header>
 
       <main className="page-content">
-        <Outlet />
+        <Suspense
+          fallback={
+            <div
+              style={{
+                minHeight: '40vh',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: 'var(--color-text-muted)',
+                fontSize: 14,
+                fontWeight: 600,
+              }}
+            >
+              Đang tải trang...
+            </div>
+          }
+        >
+          <Outlet />
+        </Suspense>
       </main>
     </>
   );

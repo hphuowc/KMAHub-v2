@@ -46,7 +46,22 @@ def get_protected_media(
 
     authorized = False
 
-    if current_user.role == "admin":
+    # F-04: Users forced to change default password may ONLY access their own face profile image
+    if bool(current_user.must_change_password):
+        if category == "faces":
+            fp = (
+                db.query(StudentFaceProfile)
+                .filter(StudentFaceProfile.image_url.in_([canonical_url, legacy_url]))
+                .first()
+            )
+            if fp and fp.user_id == current_user.id:
+                authorized = True
+        if not authorized:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Bạn cần đổi mật khẩu mặc định trước khi truy cập tài nguyên này.",
+            )
+    elif current_user.role == "admin":
         authorized = True
     elif category == "faces":
         fp = (
@@ -119,7 +134,6 @@ def get_protected_media(
     cache_header = "private, no-store"
     if size in ALLOWED_THUMB_SIZES:
         serve_path, serve_type = get_or_create_lanczos_thumbnail(disk_path, category, filename, size)
-        cache_header = "private, max-age=3600"
 
     return FileResponse(
         path=serve_path,

@@ -22,24 +22,29 @@ const AUTH_KEYS = [
   K.USER_MUST_CHANGE_PW,
 ];
 
-function getItemAny(key) {
-  return localStorage.getItem(key) || sessionStorage.getItem(key) || '';
+function getActiveStorage() {
+  if (sessionStorage.getItem(K.TOKEN)) return sessionStorage;
+  if (localStorage.getItem(K.TOKEN)) return localStorage;
+  return null;
 }
 
 function readStoredUser() {
-  const token = getItemAny(K.TOKEN);
-  const role = getItemAny(K.USER_ROLE).toLowerCase();
-  const dbUserId = getItemAny(K.USER_DB_ID);
-  const userId = getItemAny(K.USER_ID);
-  const userName = getItemAny(K.USER_NAME);
-  const email = getItemAny(K.USER_EMAIL);
-  const classCode = getItemAny(K.USER_CLASS);
-  const cohort = getItemAny(K.USER_COHORT);
-  const department = getItemAny(K.USER_DEPT);
-  const avatarUrl = getItemAny(K.USER_AVATAR);
-  const hasFaceProfile = getItemAny(K.USER_HAS_FACE) === 'true';
-  const faceUpdatedAt = getItemAny(K.USER_FACE_UPDATED_AT);
-  const mustChangePassword = getItemAny(K.USER_MUST_CHANGE_PW) === 'true';
+  const storage = getActiveStorage();
+  const get = (key) => (storage ? storage.getItem(key) || '' : '');
+
+  const token = get(K.TOKEN);
+  const role = get(K.USER_ROLE).toLowerCase();
+  const dbUserId = get(K.USER_DB_ID);
+  const userId = get(K.USER_ID);
+  const userName = get(K.USER_NAME);
+  const email = get(K.USER_EMAIL);
+  const classCode = get(K.USER_CLASS);
+  const cohort = get(K.USER_COHORT);
+  const department = get(K.USER_DEPT);
+  const avatarUrl = get(K.USER_AVATAR);
+  const hasFaceProfile = get(K.USER_HAS_FACE) === 'true';
+  const faceUpdatedAt = get(K.USER_FACE_UPDATED_AT);
+  const mustChangePassword = get(K.USER_MUST_CHANGE_PW) === 'true';
 
   return {
     isAuthenticated: Boolean(token && role),
@@ -59,20 +64,35 @@ function readStoredUser() {
   };
 }
 
-function clearAuthStorage() {
+function clearStorageAuthKeys(storage) {
   AUTH_KEYS.forEach((key) => {
-    localStorage.removeItem(key);
-    sessionStorage.removeItem(key);
+    storage.removeItem(key);
   });
 }
 
+function clearAuthStorage() {
+  clearStorageAuthKeys(localStorage);
+  clearStorageAuthKeys(sessionStorage);
+}
+
 function writeAuthFields(storage, data) {
-  clearAuthStorage();
+  clearStorageAuthKeys(storage);
+  if (storage === localStorage) {
+    // Clear tab-scoped sessionStorage so stale session keys do not shadow the new localStorage login
+    clearStorageAuthKeys(sessionStorage);
+  }
   Object.entries(data).forEach(([key, value]) => {
     if (value !== undefined && value !== null && value !== '') {
       storage.setItem(key, String(value));
     }
   });
+}
+
+function deriveStudentCohort(role, uid, directCohort) {
+  if (directCohort) return directCohort;
+  if (String(role || '').toLowerCase() !== 'student') return '';
+  const match = String(uid || '').trim().match(/^([A-Z]{2,3}\d{2})/i);
+  return match ? match[1].toUpperCase() : '';
 }
 
 export function getHomePathForRole(role) {
@@ -92,13 +112,11 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(readStoredUser);
 
   const persistProfileFromMe = useCallback((me, tokenOverride = null, storageOverride = null) => {
-    const token = tokenOverride || getItemAny(K.TOKEN);
-    const targetStorage =
-      storageOverride || (localStorage.getItem(K.TOKEN) ? localStorage : sessionStorage);
+    const activeStorage = getActiveStorage();
+    const targetStorage = storageOverride || activeStorage || sessionStorage;
+    const token = tokenOverride || targetStorage.getItem(K.TOKEN) || '';
     const uid = me.student_code || me.username || '';
-    const cohortVal =
-      me.cohort ||
-      (me.role === 'student' && /^[A-Z]{2}\d{2}/i.test(uid) ? uid.slice(0, 4).toUpperCase() : '');
+    const cohortVal = deriveStudentCohort(me.role, uid, me.cohort);
 
     writeAuthFields(targetStorage, {
       [K.TOKEN]: token,
@@ -122,24 +140,22 @@ export function AuthProvider({ children }) {
   }, []);
 
   const refreshProfile = useCallback(async () => {
-    const token = getItemAny(K.TOKEN);
+    const activeStorage = getActiveStorage();
+    const token = activeStorage ? activeStorage.getItem(K.TOKEN) : '';
     if (!token) return null;
     try {
       const me = await KmaApi.get('/auth/me');
       if (me && me.id) {
-        return persistProfileFromMe(me, token);
+        return persistProfileFromMe(me, token, activeStorage);
       }
     } catch (err) {
-      const msg = String(err?.message || '');
-      if (
-        msg.includes('401') ||
-        msg.includes('hết hạn') ||
-        msg.includes('không hợp lệ') ||
-        msg.includes('vô hiệu') ||
-        msg.includes('thu hồi')
-      ) {
+      if (err?.status === 401) {
         clearProtectedImageCache();
-        clearAuthStorage();
+        if (activeStorage) {
+          clearStorageAuthKeys(activeStorage);
+        } else {
+          clearAuthStorage();
+        }
         setUser(readStoredUser());
       }
     }
@@ -147,13 +163,55 @@ export function AuthProvider({ children }) {
   }, [persistProfileFromMe]);
 
   useEffect(() => {
-    if (getItemAny(K.TOKEN)) {
+    if (getActiveStorage()) {
       refreshProfile();
     }
   }, [refreshProfile]);
 
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      clearProtectedImageCache();
+      const activeStorage = getActiveStorage();
+      if (activeStorage) {
+        clearStorageAuthKeys(activeStorage);
+      } else {
+        clearAuthStorage();
+      }
+      setUser(readStoredUser());
+    };
+
+    const handleMustChangePw = () => {
+      const targetStorage = getActiveStorage();
+      if (targetStorage && targetStorage.getItem(K.TOKEN)) {
+        targetStorage.setItem(K.USER_MUST_CHANGE_PW, 'true');
+        setUser(readStoredUser());
+      }
+    };
+
+    const handleStorageSync = (e) => {
+      // storage event only fires for localStorage changes from other tabs.
+      // Do not overwrite an active tab-scoped sessionStorage login.
+      if (sessionStorage.getItem(K.TOKEN)) return;
+      if (e.key === null || AUTH_KEYS.includes(e.key)) {
+        if (e.key === null || e.key === K.TOKEN || e.key === K.USER_DB_ID) {
+          clearProtectedImageCache();
+        }
+        setUser(readStoredUser());
+      }
+    };
+
+    window.addEventListener('kma:unauthorized', handleUnauthorized);
+    window.addEventListener('kma:must-change-pw', handleMustChangePw);
+    window.addEventListener('storage', handleStorageSync);
+    return () => {
+      window.removeEventListener('kma:unauthorized', handleUnauthorized);
+      window.removeEventListener('kma:must-change-pw', handleMustChangePw);
+      window.removeEventListener('storage', handleStorageSync);
+    };
+  }, []);
+
   const login = useCallback(
-    async (rawUserInput, rawPassword, rememberMe = true) => {
+    async (rawUserInput, rawPassword, rememberMe = false) => {
       const rawUser = (rawUserInput || '').trim();
       const password = rawPassword || '';
       const storage = rememberMe ? localStorage : sessionStorage;
@@ -162,7 +220,6 @@ export function AuthProvider({ children }) {
         throw new Error('Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.');
       }
 
-      const prevDbUserId = getItemAny(K.USER_DB_ID);
       const res = await KmaApi.post('/auth/login', {
         username: rawUser,
         password,
@@ -172,14 +229,10 @@ export function AuthProvider({ children }) {
         throw new Error('Phản hồi xác thực không hợp lệ từ máy chủ.');
       }
 
-      if (prevDbUserId && res.db_user_id && prevDbUserId !== res.db_user_id) {
-        clearProtectedImageCache();
-      }
+      clearProtectedImageCache();
 
       const uid = res.user_id || rawUser;
-      const derivedCohort =
-        res.cohort ||
-        (res.role === 'student' && /^[A-Z]{2}\d{2}/i.test(uid) ? uid.slice(0, 4).toUpperCase() : '');
+      const derivedCohort = deriveStudentCohort(res.role, uid, res.cohort);
 
       writeAuthFields(storage, {
         [K.TOKEN]: res.access_token,
@@ -202,11 +255,17 @@ export function AuthProvider({ children }) {
         if (me && me.id) {
           return persistProfileFromMe(me, res.access_token, storage);
         }
-      } catch {
-        // Keep login payload fields if /me temporarily fails
+      } catch (err) {
+        clearProtectedImageCache();
+        clearStorageAuthKeys(storage);
+        setUser(readStoredUser());
+        throw err;
       }
 
       const nextUser = readStoredUser();
+      if (!nextUser.isAuthenticated) {
+        throw new Error('Không thể xác thực phiên đăng nhập từ máy chủ.');
+      }
       setUser(nextUser);
       return nextUser;
     },
@@ -214,7 +273,7 @@ export function AuthProvider({ children }) {
   );
 
   const updateSessionToken = useCallback((newToken, mustChangePassword = false) => {
-    const targetStorage = localStorage.getItem(K.TOKEN) ? localStorage : sessionStorage;
+    const targetStorage = getActiveStorage() || sessionStorage;
     if (newToken) {
       targetStorage.setItem(K.TOKEN, newToken);
     }
@@ -222,14 +281,9 @@ export function AuthProvider({ children }) {
     setUser(readStoredUser());
   }, []);
 
-  const logout = useCallback((clearAll = false) => {
+  const logout = useCallback(() => {
     clearProtectedImageCache();
-    if (clearAll) {
-      localStorage.clear();
-      sessionStorage.clear();
-    } else {
-      clearAuthStorage();
-    }
+    clearAuthStorage();
     setUser(readStoredUser());
   }, []);
 
@@ -237,11 +291,10 @@ export function AuthProvider({ children }) {
     try {
       await KmaApi.post('/auth/logout-all', {});
     } catch {
-      // Proceed clearing local storage even if token was already expired
+      // Proceed clearing auth keys even if token was already expired
     }
     clearProtectedImageCache();
-    localStorage.clear();
-    sessionStorage.clear();
+    clearAuthStorage();
     setUser(readStoredUser());
   }, []);
 

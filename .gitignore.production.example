@@ -1,0 +1,44 @@
+# ============================================================================
+# KMA Hub — Production / Public Repository .gitignore Template
+# File: .gitignore.production.example
+#
+# USAGE (SEC-H04 Dual Strategy):
+#   Before publishing this repository publicly or deploying to production,
+#   append/merge these rules into `.gitignore` and remove tracked PII/biometric
+#   artifacts from git history so real student portraits, 512-D ArcFace vectors,
+#   and private seed dumps are NEVER leaked.
+#
+#   Use `database/seed_data_public_clean.sql` for public/CI/fresh deployments.
+# ============================================================================
+
+# --- Environment & Secrets ---
+.env
+.env.*
+!.env.example
+
+# --- Private Biometric Portraits & Uploaded Media (Keep .gitkeep placeholders) ---
+backend/uploads/faces/*
+!backend/uploads/faces/.gitkeep
+
+backend/uploads/banners/*
+!backend/uploads/banners/.gitkeep
+
+backend/uploads/evidences/*
+!backend/uploads/evidences/.gitkeep
+
+backend/uploads/attendance/*
+!backend/uploads/attendance/.gitkeep
+
+backend/uploads/.thumbs/
+backend/uploads/**/*.zip
+backend/uploads/**/*.tmp
+
+# --- Private Full Database Seed Dumps (Contains real student PII & embeddings) ---
+database/seed_data.sql
+database/seed_data_backup.sql
+database/*.bak.sql
+database/*.dump.sql
+
+# Keep schema & clean synthetic public seed tracked
+!database/schema.sql
+!database/seed_data_public_clean.sql

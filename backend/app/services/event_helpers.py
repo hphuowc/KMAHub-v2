@@ -4,8 +4,9 @@ File: backend/app/services/event_helpers.py
 """
 
 from collections import defaultdict
-from typing import List, Optional, Tuple
-from sqlalchemy import func
+from typing import Any, Dict, List, Optional, Tuple
+from fastapi import HTTPException
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from ..core.time_utils import vn_now
@@ -15,10 +16,36 @@ from ..models.models import (
     EventAgenda,
     EventRegistration,
     Attendance,
+    AttendanceChallenge,
     MakeupRequest,
+    Notification,
+    NotificationRead,
+    SystemConfig,
     User,
 )
 from ..schemas.schemas import EventResponse, AgendaItemSchema, UserResponse
+from .system_config_service import record_audit_log
+from .uploads import delete_uploaded_file
+
+
+def safe_delete_event_banner(db: Session, banner_url: Optional[str]) -> None:
+    """SEC-H03: Deletes an uploaded banner ONLY when no Event or home_banner_url still references it."""
+    if not banner_url or not banner_url.startswith("/uploads/banners/"):
+        return
+    still_referenced_event = db.query(Event.id).filter(Event.banner_url == banner_url).first() is not None
+    if still_referenced_event:
+        return
+    still_referenced_home = (
+        db.query(SystemConfig.id)
+        .filter(
+            SystemConfig.config_key == "home_banner_url",
+            SystemConfig.config_value == banner_url,
+        )
+        .first()
+        is not None
+    )
+    if not still_referenced_home:
+        delete_uploaded_file(banner_url)
 
 
 def compute_effective_status(ev: Event, now=None) -> str:
@@ -33,27 +60,175 @@ def compute_effective_status(ev: Event, now=None) -> str:
     return "ended"
 
 
-def evaluate_admin_event_deletable(db: Session, ev: Event, now=None) -> Tuple[bool, Optional[str]]:
+def evaluate_admin_event_deletable(
+    db: Session,
+    ev: Event,
+    now=None,
+    for_update: bool = False,
+) -> Tuple[bool, Optional[str]]:
     """
-    Admin event deletion guard:
+    Event deletion guard (shared across Admin & BTC):
     - Blocks ongoing events (Admin must lock violating live events instead of deleting).
     - Blocks any event that already has attendance logs or makeup requests (preserves DRL history).
-    - Allows deleting unpublished/upcoming events and empty/demo/locked events with zero attendance/makeup.
+    - Allows deleting unpublished/upcoming events and empty/locked events with zero attendance/makeup.
+    - LOW-04: When `for_update=True` (after locking Event FOR UPDATE), uses locking reads on
+      Attendance and MakeupRequest so REPEATABLE READ cannot miss newly committed rows.
     """
     effective_status = compute_effective_status(ev, now or vn_now())
     if effective_status == "ongoing":
         return False, "Không thể xóa sự kiện đang diễn ra (hãy dùng Tạm khóa nếu phát hiện vi phạm)."
 
-    has_attendance = (
-        db.query(Attendance.id).filter(Attendance.event_id == ev.id).first() is not None
-    )
-    has_makeup = (
-        db.query(MakeupRequest.id).filter(MakeupRequest.event_id == ev.id).first() is not None
-    )
+    att_q = db.query(Attendance.id).filter(Attendance.event_id == ev.id)
+    mk_q = db.query(MakeupRequest.id).filter(MakeupRequest.event_id == ev.id)
+    if for_update:
+        att_q = att_q.with_for_update()
+        mk_q = mk_q.with_for_update()
+
+    has_attendance = att_q.first() is not None
+    has_makeup = mk_q.first() is not None
     if has_attendance or has_makeup:
         return False, "Không thể xóa sự kiện đã phát sinh dữ liệu điểm danh hoặc đơn điểm danh bù (bảo toàn lịch sử ĐRL)."
 
     return True, None
+
+
+def perform_event_deletion(
+    db: Session,
+    ev: Event,
+    actor: User,
+    reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Unified event deletion helper synchronized between BTC and Admin:
+    - Validates deletion eligibility via `evaluate_admin_event_deletable` (with locking reads).
+    - Cleans up old event-linked notifications (`NotificationRead` + `Notification`).
+    - Notifies all registered students, plus BTC organizer (when deleted by Admin) or active Admins (when deleted by BTC).
+    - Deletes `AttendanceChallenge` rows, deletes `Event`, and writes an `AuditLog` entry.
+    - Caller MUST commit and invoke `safe_delete_event_banner(db, result["banner_url"])` after commit.
+    """
+    now = vn_now()
+    can_delete, block_reason = evaluate_admin_event_deletable(db, ev, now, for_update=True)
+    if not can_delete:
+        raise HTTPException(
+            status_code=400,
+            detail=block_reason or "Sự kiện này không đủ điều kiện để xóa.",
+        )
+
+    ev_id = ev.id
+    title = ev.title
+    organizer_id = ev.organizer_id
+    banner_url = ev.banner_url
+    clean_reason = (reason or "").strip()[:255]
+    reason_suffix = f" | Lý do: {clean_reason}" if clean_reason else ""
+
+    registered_user_ids = [
+        r[0]
+        for r in db.query(EventRegistration.user_id)
+        .filter(
+            EventRegistration.event_id == ev_id,
+            EventRegistration.status == "registered",
+        )
+        .all()
+    ]
+
+    # MED-02: Escape SQL LIKE wildcards (\, %, _) before matching stale event notifications
+    escaped_id = ev_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    old_notif_ids = [
+        r[0]
+        for r in db.query(Notification.id)
+        .filter(
+            or_(
+                Notification.link == f"/student/events/{ev_id}",
+                Notification.link == f"/events/{ev_id}",
+                Notification.link.like(f"%/events/{escaped_id}", escape="\\"),
+                Notification.link.like(f"%/events/{escaped_id}?%", escape="\\"),
+                Notification.link.like(f"%/events/{escaped_id}/%", escape="\\"),
+                Notification.link.like(f"%?event={escaped_id}", escape="\\"),
+                Notification.link.like(f"%?event={escaped_id}&%", escape="\\"),
+                Notification.link.like(f"%&event={escaped_id}", escape="\\"),
+                Notification.link.like(f"%&event={escaped_id}&%", escape="\\"),
+            )
+        )
+        .all()
+    ]
+    if old_notif_ids:
+        db.query(NotificationRead).filter(
+            NotificationRead.notification_id.in_(old_notif_ids)
+        ).delete(synchronize_session=False)
+        db.query(Notification).filter(
+            Notification.id.in_(old_notif_ids)
+        ).delete(synchronize_session=False)
+
+    actor_role_label = "Quản trị viên" if actor.role == "admin" else "Ban Tổ Chức"
+    for uid in registered_user_ids:
+        db.add(
+            Notification(
+                user_id=uid,
+                target_role="student",
+                title="Thông báo hủy sự kiện đã đăng ký",
+                content=f"Sự kiện \"{title}\" bạn đăng ký đã được {actor_role_label} gỡ bỏ khỏi hệ thống.{reason_suffix}",
+                type="warning",
+                link="/student/my-events",
+                created_at=now,
+            )
+        )
+
+    if actor.role == "admin" and organizer_id:
+        db.add(
+            Notification(
+                user_id=organizer_id,
+                target_role="btc",
+                title="Sự kiện đã bị Quản trị viên xóa",
+                content=f"Sự kiện \"{title}\" đã được Quản trị viên xóa khỏi hệ thống.{reason_suffix}",
+                type="danger",
+                link="/btc/events",
+                created_at=now,
+            )
+        )
+    elif actor.role == "btc":
+        active_admin_ids = [
+            r[0]
+            for r in db.query(User.id)
+            .filter(User.role == "admin", User.is_active == True)  # noqa: E712
+            .all()
+        ]
+        for admin_id in active_admin_ids:
+            db.add(
+                Notification(
+                    user_id=admin_id,
+                    target_role="admin",
+                    title="BTC đã xóa sự kiện",
+                    content=(
+                        f"BTC {actor.full_name} đã xóa sự kiện \"{title}\" "
+                        f"(Mã SK: {ev_id} | {len(registered_user_ids)} SV đăng ký).{reason_suffix}"
+                    ),
+                    type="warning",
+                    link="/admin/events",
+                    created_at=now,
+                )
+            )
+
+    db.query(AttendanceChallenge).filter(
+        AttendanceChallenge.event_id == ev_id
+    ).delete(synchronize_session=False)
+    db.delete(ev)
+
+    action_name = "Xóa sự kiện (Giám sát Admin)" if actor.role == "admin" else "Xóa sự kiện"
+    record_audit_log(
+        db,
+        actor,
+        action=action_name,
+        target=title,
+        detail=f"Mã SK: {ev_id} | Đã thông báo {len(registered_user_ids)} SV đăng ký{reason_suffix}",
+        event_id=None,
+    )
+
+    return {
+        "event_id": ev_id,
+        "title": title,
+        "banner_url": banner_url,
+        "notified_students": len(registered_user_ids),
+    }
 
 
 def count_active_registrations(db: Session, event_id: str) -> int:
@@ -106,7 +281,12 @@ def serialize_event(
     now = vn_now()
     effective_status = compute_effective_status(ev, now)
     live_seats = count_active_registrations(db, ev.id)
-    attended = count_valid_attendees(db, ev.id, bool(getattr(ev, "midcheck_enabled", False)))
+    ev_disqualified = (ev.moderation_status == "locked") or (effective_status == "cancelled")
+    attended = (
+        0
+        if ev_disqualified
+        else count_valid_attendees(db, ev.id, bool(getattr(ev, "midcheck_enabled", False)))
+    )
 
     can_delete_val = None
     delete_block_reason_val = None
@@ -226,7 +406,7 @@ def serialize_events_batch(
         .all()
     }
 
-    # 3. Batch valid attendance phase sets per (event_id, user_id)
+    # 3. Batch valid attendance phase sets per (event_id, user_id) via SQL GROUP BY
     valid_phases_by_event_user: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     for eid, uid, ctype in (
         db.query(Attendance.event_id, Attendance.user_id, Attendance.check_type)
@@ -234,6 +414,7 @@ def serialize_events_batch(
             Attendance.event_id.in_(event_ids),
             Attendance.is_valid == True,  # noqa: E712
         )
+        .group_by(Attendance.event_id, Attendance.user_id, Attendance.check_type)
         .all()
     ):
         valid_phases_by_event_user[eid][uid].add(ctype)
@@ -296,10 +477,15 @@ def serialize_events_batch(
         midcheck = bool(getattr(ev, "midcheck_enabled", False))
         required = {"CHECKIN", "MIDCHECK", "CHECKOUT"} if midcheck else {"CHECKIN", "CHECKOUT"}
         user_phases = valid_phases_by_event_user.get(ev.id)
+        ev_disqualified = (ev.moderation_status == "locked") or (effective_status == "cancelled")
         attended = (
-            sum(1 for phases in user_phases.values() if required.issubset(phases))
-            if user_phases
-            else 0
+            0
+            if ev_disqualified
+            else (
+                sum(1 for phases in user_phases.values() if required.issubset(phases))
+                if user_phases
+                else 0
+            )
         )
 
         can_delete_val = None

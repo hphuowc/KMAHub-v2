@@ -3,11 +3,16 @@ KMA Hub — Ban Tổ Chức (BTC) Management API Router
 File: backend/app/routers/btc.py
 """
 
+from collections import deque
 from datetime import timedelta
+from threading import Lock
+import time
+import uuid
 from typing import List, Optional
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, joinedload
 
 from ..core.config import settings
 from ..core.database import get_db
@@ -20,13 +25,13 @@ from ..models.models import (
     EventAgenda,
     EventRegistration,
     Attendance,
-    AttendanceChallenge,
     MakeupRequest,
-    MakeupEvidence,
     Notification,
+    SystemConfig,
     User,
 )
 from ..schemas.schemas import (
+    ActionReasonRequest,
     EventCreateRequest,
     EventUpdateRequest,
     EventResponse,
@@ -37,13 +42,18 @@ from ..schemas.schemas import (
     MakeupEvidenceResponse,
     MakeupReviewAction,
     MessageResponse,
+    BulkActionResponse,
+    BulkActionSkippedItem,
+    BtcEventsBulkActionRequest,
+    BtcAttendanceBulkReviewRequest,
 )
 from ..services.event_helpers import (
     serialize_event,
     serialize_events_batch,
     compute_effective_status,
     count_active_registrations,
-    evaluate_admin_event_deletable,
+    perform_event_deletion,
+    safe_delete_event_banner,
 )
 from ..services.kiosk_qr import (
     generate_kiosk_secret,
@@ -51,10 +61,118 @@ from ..services.kiosk_qr import (
     build_kiosk_qr_payload,
 )
 from ..services.time_engine import evaluate_attendance_window
-from ..services.system_config_service import get_runtime_config, record_audit_log
-from ..services.uploads import save_uploaded_image, delete_uploaded_file
+from ..services.system_config_service import escape_like, get_runtime_config, record_audit_log
+from ..services.uploads import save_uploaded_image
 
 router = APIRouter(prefix="/btc", tags=["Ban Tổ Chức (BTC)"])
+
+# SEC-L03: Per-user sliding-window rate limiter on banner uploads (20 uploads / 5 min)
+_BANNER_RATE_LOCK = Lock()
+_BANNER_RATE_WINDOW_SEC = 300
+_BANNER_MAX_UPLOADS = 20
+_BANNER_MAX_USERS = 2000
+_BANNER_UPLOAD_CALLS: dict[str, deque[float]] = {}
+
+_NON_NULLABLE_EVENT_UPDATE_FIELDS = (
+    "title",
+    "category_id",
+    "start_time",
+    "end_time",
+    "registration_deadline",
+    "drl_points",
+    "max_seats",
+    "location_name",
+    "latitude",
+    "longitude",
+    "radius_meters",
+    "status",
+    "attendance_mode",
+    "midcheck_enabled",
+    "registration_open",
+)
+
+_LOCKED_AFTER_ACTIVITY_FIELDS = (
+    "title",
+    "category_id",
+    "location_name",
+    "registration_deadline",
+    "drl_points",
+    "start_time",
+    "end_time",
+    "midcheck_enabled",
+    "attendance_mode",
+    "latitude",
+    "longitude",
+    "radius_meters",
+    "status",
+)
+
+
+def _enforce_banner_upload_rate_limit(user_id: str) -> None:
+    now_ts = time.monotonic()
+    cutoff = now_ts - _BANNER_RATE_WINDOW_SEC
+    with _BANNER_RATE_LOCK:
+        if len(_BANNER_UPLOAD_CALLS) >= _BANNER_MAX_USERS:
+            stale = []
+            for k, q in _BANNER_UPLOAD_CALLS.items():
+                while q and q[0] < cutoff:
+                    q.popleft()
+                if not q:
+                    stale.append(k)
+            for k in stale:
+                _BANNER_UPLOAD_CALLS.pop(k, None)
+            if len(_BANNER_UPLOAD_CALLS) >= _BANNER_MAX_USERS:
+                for k in list(_BANNER_UPLOAD_CALLS.keys())[: max(1, len(_BANNER_UPLOAD_CALLS) - _BANNER_MAX_USERS + 1)]:
+                    _BANNER_UPLOAD_CALLS.pop(k, None)
+        q = _BANNER_UPLOAD_CALLS.setdefault(user_id, deque())
+        while q and q[0] < cutoff:
+            q.popleft()
+        if len(q) >= _BANNER_MAX_UPLOADS:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Bạn tải ảnh bìa quá nhiều lần liên tiếp (tối đa 20 lần / 5 phút). Vui lòng thử lại sau.",
+            )
+        q.append(now_ts)
+
+
+def _assert_banner_ownership(
+    db: Session,
+    banner_url: Optional[str],
+    current_user: User,
+    exclude_event_id: Optional[str] = None,
+) -> None:
+    """SEC-H03 / LOW-02: Reject referencing Admin's home_banner_url or another organizer's uploaded banner."""
+    normalized_url = (banner_url or "").strip()
+    if not normalized_url:
+        return
+
+    if current_user.role != "admin":
+        home_banner_row = (
+            db.query(SystemConfig.config_value)
+            .filter(SystemConfig.config_key == "home_banner_url")
+            .first()
+        )
+        home_banner_url = (home_banner_row[0] or "").strip() if home_banner_row else ""
+        if home_banner_url and normalized_url == home_banner_url:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Không được sử dụng ảnh banner hệ thống của trang chủ.",
+            )
+
+    if not normalized_url.startswith("/uploads/banners/"):
+        return
+
+    q = db.query(Event.id).filter(
+        Event.banner_url == normalized_url,
+        Event.organizer_id != current_user.id,
+    )
+    if exclude_event_id:
+        q = q.filter(Event.id != exclude_event_id)
+    if q.first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Không được sử dụng đường dẫn ảnh bìa thuộc sự kiện của đơn vị khác.",
+        )
 
 
 def _owned_events_query(db: Session, current_user: User):
@@ -125,13 +243,17 @@ def get_btc_dashboard(
 ):
     """Returns real KPI metrics and event list scoped to the BTC organizer (or all for Admin)."""
     events = _owned_events_query(db, current_user).order_by(Event.start_time.desc()).all()
-    serialized = serialize_events_batch(db, events, include_delete_meta=True)
+    serialized = serialize_events_batch(db, events, include_agendas=False, include_delete_meta=True)
     event_ids = [ev.id for ev in events]
 
-    ongoing_count = sum(1 for e in serialized if e.status == "ongoing")
-    upcoming_count = sum(1 for e in serialized if e.status == "upcoming")
+    ongoing_count = sum(1 for e in serialized if e.status == "ongoing" and e.moderation_status != "locked")
+    upcoming_count = sum(1 for e in serialized if e.status == "upcoming" and e.moderation_status != "locked")
     total_registrants = sum(e.current_seats for e in serialized)
-    valid_attendances = sum(e.attended_count for e in serialized)
+    valid_attendances = sum(
+        e.attended_count
+        for e in serialized
+        if e.moderation_status != "locked" and e.status != "cancelled"
+    )
     pending_makeups = (
         db.query(MakeupRequest)
         .filter(
@@ -173,8 +295,8 @@ async def upload_event_banner(
     banner: UploadFile = File(...),
     current_user: User = Depends(require_role(["btc", "admin"])),
 ):
-    """Safely uploads an event cover banner to backend/uploads/banners/."""
-    _ = current_user
+    """Safely uploads an event cover banner to backend/uploads/banners/ (rate-limited)."""
+    _enforce_banner_upload_rate_limit(current_user.id)
     url, orig_name = await save_uploaded_image(banner, "banners")
     return {"url": url, "file_name": orig_name}
 
@@ -199,8 +321,9 @@ def create_event(
         deadline_dt=deadline_dt,
         drl_points=payload.drl_points,
     )
+    _assert_banner_ownership(db, payload.banner_url, current_user)
 
-    event_id = (payload.id or f"kma_{int(vn_now().timestamp())}").strip()
+    event_id = (payload.id or f"kma_{int(time.time())}_{uuid.uuid4().hex[:4]}").strip()
     if db.query(Event).filter(Event.id == event_id).first():
         raise HTTPException(status_code=400, detail="Mã sự kiện đã tồn tại.")
 
@@ -256,7 +379,8 @@ def create_event(
         current_user,
         action="Tạo & xuất bản sự kiện",
         target=event.title,
-        detail=f"Mã: {event.id} • Địa điểm: {event.location_name} • +{event.drl_points} ĐRL",
+        detail=f"Mã: {event.id} | Địa điểm: {event.location_name} | +{event.drl_points} ĐRL",
+        event_id=event.id,
     )
     db.add(
         Notification(
@@ -269,7 +393,14 @@ def create_event(
             created_at=vn_now(),
         )
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Mã sự kiện đã tồn tại hoặc xung đột dữ liệu.",
+        )
     return MessageResponse(
         message=f"Đã xuất bản sự kiện '{event.title}' thành công.",
         data={"event_id": event.id},
@@ -284,14 +415,70 @@ def update_event(
     db: Session = Depends(get_db),
 ):
     """Updates an existing event and its agenda items in MySQL."""
-    ev = _assert_event_access(db, event_id, current_user)
+    # Lock Event row FOR UPDATE to prevent race conditions when updating max_seats
+    ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+    if current_user.role == "btc" and ev.organizer_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
+        )
     _assert_event_mutable(ev, current_user)
     update_data = payload.model_dump(exclude_unset=True)
     agendas_payload = update_data.pop("agendas", None)
 
+    # SEC-M04: Reject explicit None on non-nullable fields
+    for req_field in _NON_NULLABLE_EVENT_UPDATE_FIELDS:
+        if req_field in update_data and update_data[req_field] is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Trường '{req_field}' không được phép để trống (null).",
+            )
+
     for dt_field in ("start_time", "end_time", "registration_deadline"):
         if dt_field in update_data and update_data[dt_field] is not None:
             update_data[dt_field] = to_vn_naive(update_data[dt_field])
+
+    now = vn_now()
+    eff_status = compute_effective_status(ev, now)
+
+    # AC-09: Disallow setting status="ended" via PUT before event start_time
+    next_start_check = update_data.get("start_time", ev.start_time)
+    if update_data.get("status") == "ended" and next_start_check and now < next_start_check:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Không thể đặt trạng thái 'đã kết thúc' khi sự kiện chưa đến thời gian bắt đầu.",
+        )
+
+    # SEC-M04 & AC-09: Block modifying core event/attendance/DRL parameters when ended/cancelled or ongoing+activity
+    if current_user.role == "btc":
+        has_activity = (
+            db.query(Attendance.id).filter(Attendance.event_id == ev.id).first() is not None
+            or db.query(MakeupRequest.id).filter(MakeupRequest.event_id == ev.id).first() is not None
+        )
+        if eff_status in ("ended", "cancelled") or (eff_status == "ongoing" and has_activity) or has_activity:
+            for locked_field in _LOCKED_AFTER_ACTIVITY_FIELDS:
+                if locked_field not in update_data:
+                    continue
+                new_val = update_data[locked_field]
+                cur_val = getattr(ev, locked_field)
+                if locked_field in ("latitude", "longitude"):
+                    changed = abs(float(new_val) - float(cur_val)) > 1e-7
+                elif locked_field == "midcheck_enabled":
+                    changed = bool(new_val) != bool(cur_val)
+                elif locked_field in ("title", "location_name"):
+                    changed = (new_val or "").strip() != (cur_val or "").strip()
+                else:
+                    changed = new_val != cur_val
+                if changed:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Không thể thay đổi thông tin lõi, thông số điểm danh/ĐRL hoặc thời gian khi sự kiện đã kết thúc hoặc đã phát sinh điểm danh.",
+                    )
+
+    if "banner_url" in update_data:
+        _assert_banner_ownership(db, update_data["banner_url"], current_user, exclude_event_id=ev.id)
 
     next_start = update_data.get("start_time", ev.start_time)
     next_end = update_data.get("end_time", ev.end_time)
@@ -322,6 +509,13 @@ def update_event(
     for field, val in update_data.items():
         setattr(ev, field, val)
 
+    # Recompute event status cleanly when schedule changes on an editable non-cancelled event
+    if ("start_time" in update_data or "end_time" in update_data) and ev.status != "cancelled":
+        ev.status = compute_effective_status(
+            Event(start_time=ev.start_time, end_time=ev.end_time, status="upcoming"),
+            vn_now(),
+        )
+
     if agendas_payload is not None:
         db.query(EventAgenda).filter(EventAgenda.event_id == ev.id).delete(synchronize_session=False)
         for idx, ag in enumerate(agendas_payload):
@@ -344,12 +538,13 @@ def update_event(
         current_user,
         action="Chỉnh sửa sự kiện",
         target=ev.title,
-        detail=f"Mã: {ev.id} • Địa điểm: {ev.location_name}",
+        detail=f"Mã: {ev.id} | Địa điểm: {ev.location_name}",
+        event_id=ev.id,
     )
     db.commit()
     db.refresh(ev)
     if "banner_url" in update_data and old_banner_url and old_banner_url != ev.banner_url:
-        delete_uploaded_file(old_banner_url)
+        safe_delete_event_banner(db, old_banner_url)
     return serialize_event(db, ev)
 
 
@@ -359,9 +554,26 @@ def toggle_event_registration(
     current_user: User = Depends(require_role(["btc", "admin"])),
     db: Session = Depends(get_db),
 ):
-    """Toggles `registration_open` flag for an event in MySQL."""
+    """Toggles `registration_open` flag for an event in MySQL (blocks ended/cancelled/past-deadline)."""
     ev = _assert_event_access(db, event_id, current_user)
     _assert_event_mutable(ev, current_user)
+    now = vn_now()
+    eff_status = compute_effective_status(ev, now)
+    if eff_status in ("ended", "cancelled"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sự kiện đã kết thúc hoặc đã bị hủy, không thể thay đổi trạng thái đăng ký.",
+        )
+    if ev.moderation_status == "locked":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sự kiện đang bị Quản trị viên tạm khóa, không thể thay đổi trạng thái đăng ký.",
+        )
+    if not bool(ev.registration_open) and ev.registration_deadline and now > ev.registration_deadline:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Đã quá hạn đăng ký sự kiện, không thể mở lại đăng ký.",
+        )
     ev.registration_open = not bool(ev.registration_open)
     state_text = "mở lại" if ev.registration_open else "đóng"
     record_audit_log(
@@ -370,6 +582,7 @@ def toggle_event_registration(
         action="Mở lại đăng ký sự kiện" if ev.registration_open else "Đóng đăng ký sự kiện",
         target=ev.title,
         detail=f"Trạng thái đăng ký hiện tại: {'Đang mở' if ev.registration_open else 'Đã đóng'}.",
+        event_id=ev.id,
     )
     db.commit()
     return MessageResponse(
@@ -378,44 +591,184 @@ def toggle_event_registration(
     )
 
 
+@router.post("/events/bulk-action", response_model=BulkActionResponse)
+def bulk_action_btc_events(
+    payload: BtcEventsBulkActionRequest,
+    current_user: User = Depends(require_role(["btc", "admin"])),
+    db: Session = Depends(get_db),
+):
+    """Performs bulk delete / open_reg / close_reg on BTC-owned events (max 500 IDs)."""
+    unique_ids = sorted(set(payload.event_ids))
+    succeeded_ids: List[str] = []
+    skipped: List[BulkActionSkippedItem] = []
+    banners_to_cleanup: List[str] = []
+    now = vn_now()
+
+    for eid in unique_ids:
+        # LOW-01 / MED-01: Verify existence & ownership BEFORE acquiring FOR UPDATE or reading event title
+        meta = db.query(Event.id, Event.organizer_id).filter(Event.id == eid).first()
+        if not meta or (current_user.role == "btc" and meta.organizer_id != current_user.id):
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=eid,
+                    label=str(eid),
+                    reason="Không tìm thấy sự kiện hoặc bạn không có quyền thao tác.",
+                )
+            )
+            continue
+
+        ev = db.query(Event).filter(Event.id == eid).with_for_update().first()
+        if not ev or (current_user.role == "btc" and ev.organizer_id != current_user.id):
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=eid,
+                    label=str(eid),
+                    reason="Không tìm thấy sự kiện hoặc bạn không có quyền thao tác.",
+                )
+            )
+            continue
+
+        if current_user.role == "btc" and ev.moderation_status == "locked":
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=ev.id,
+                    label=ev.title,
+                    reason="Sự kiện đang bị Quản trị viên tạm khóa hậu kiểm.",
+                )
+            )
+            continue
+
+        if payload.action == "delete":
+            try:
+                res = perform_event_deletion(db, ev, current_user)
+            except HTTPException as exc:
+                skipped.append(
+                    BulkActionSkippedItem(id=ev.id, label=ev.title, reason=str(exc.detail))
+                )
+                continue
+            if res.get("banner_url"):
+                banners_to_cleanup.append(res["banner_url"])
+            succeeded_ids.append(ev.id)
+        elif payload.action == "open_reg":
+            eff_status = compute_effective_status(ev, now)
+            if eff_status in ("ended", "cancelled"):
+                skipped.append(
+                    BulkActionSkippedItem(
+                        id=ev.id,
+                        label=ev.title,
+                        reason="Sự kiện đã kết thúc hoặc đã bị hủy, không thể mở đăng ký.",
+                    )
+                )
+                continue
+            if ev.moderation_status == "locked":
+                skipped.append(
+                    BulkActionSkippedItem(
+                        id=ev.id,
+                        label=ev.title,
+                        reason="Sự kiện đang bị Quản trị viên tạm khóa, không thể mở đăng ký.",
+                    )
+                )
+                continue
+            if ev.registration_deadline and now > ev.registration_deadline:
+                skipped.append(
+                    BulkActionSkippedItem(
+                        id=ev.id,
+                        label=ev.title,
+                        reason="Đã quá hạn đăng ký sự kiện.",
+                    )
+                )
+                continue
+            if bool(ev.registration_open):
+                skipped.append(
+                    BulkActionSkippedItem(
+                        id=ev.id,
+                        label=ev.title,
+                        reason="Sự kiện đang mở đăng ký sẵn.",
+                    )
+                )
+                continue
+            ev.registration_open = True
+            succeeded_ids.append(ev.id)
+        elif payload.action == "close_reg":
+            if not bool(ev.registration_open):
+                skipped.append(
+                    BulkActionSkippedItem(
+                        id=ev.id,
+                        label=ev.title,
+                        reason="Sự kiện đã đóng đăng ký trước đó.",
+                    )
+                )
+                continue
+            ev.registration_open = False
+            succeeded_ids.append(ev.id)
+
+    action_labels = {
+        "delete": ("Xóa sự kiện hàng loạt", "xóa"),
+        "open_reg": ("Mở đăng ký sự kiện hàng loạt", "mở đăng ký"),
+        "close_reg": ("Đóng đăng ký sự kiện hàng loạt", "đóng đăng ký"),
+    }
+    audit_action, verb = action_labels[payload.action]
+    if succeeded_ids:
+        record_audit_log(
+            db,
+            current_user,
+            action=audit_action,
+            target=f"{len(succeeded_ids)} sự kiện",
+            detail=f"Thành công: {len(succeeded_ids)} | Bỏ qua: {len(skipped)}",
+            event_id=(succeeded_ids[0] if payload.action != "delete" and len(succeeded_ids) == 1 else None),
+        )
+    db.commit()
+
+    for b_url in banners_to_cleanup:
+        safe_delete_event_banner(db, b_url)
+
+    return BulkActionResponse(
+        message=f"Đã {verb} {len(succeeded_ids)} sự kiện"
+        + (f" (bỏ qua {len(skipped)} sự kiện)." if skipped else "."),
+        succeeded_count=len(succeeded_ids),
+        skipped_count=len(skipped),
+        succeeded_ids=succeeded_ids,
+        skipped=skipped,
+    )
+
+
 @router.delete("/events/{event_id}", response_model=MessageResponse)
 def delete_event(
     event_id: str,
+    reason: Optional[str] = Query(None, max_length=300),
     current_user: User = Depends(require_role(["btc", "admin"])),
     db: Session = Depends(get_db),
 ):
     """
     Deletes an event from MySQL and cleans up all orphaned disk files (SEC-10, LOGIC-05).
-    Synchronized with Admin deletion policy: blocks ongoing events and events with attendance/makeup data.
+    Synchronized 100% with Admin deletion policy via `perform_event_deletion`.
     """
-    ev = _assert_event_access(db, event_id, current_user)
-    _assert_event_mutable(ev, current_user)
-
-    can_delete, block_reason = evaluate_admin_event_deletable(db, ev)
-    if not can_delete:
+    meta = db.query(Event.id, Event.organizer_id).filter(Event.id == event_id).first()
+    if not meta:
+        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+    if current_user.role == "btc" and meta.organizer_id != current_user.id:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=block_reason or "Không thể xóa sự kiện đang diễn ra hoặc đã có dữ liệu điểm danh.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
         )
 
-    title = ev.title
-    banner_url = ev.banner_url
+    ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+    if current_user.role == "btc" and ev.organizer_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
+        )
+    _assert_event_mutable(ev, current_user)
 
-    db.query(AttendanceChallenge).filter(AttendanceChallenge.event_id == ev.id).delete(synchronize_session=False)
-    db.delete(ev)
-    record_audit_log(
-        db,
-        current_user,
-        action="Xóa sự kiện",
-        target=title,
-        detail=f"Đã xóa sự kiện mã {event_id} khỏi CSDL.",
-    )
+    result = perform_event_deletion(db, ev, current_user, reason=reason)
     db.commit()
 
-    if banner_url:
-        delete_uploaded_file(banner_url)
+    if result.get("banner_url"):
+        safe_delete_event_banner(db, result["banner_url"])
 
-    return MessageResponse(message=f"Đã xóa sự kiện '{title}' thành công.")
+    return MessageResponse(message=f"Đã xóa sự kiện '{result['title']}' thành công.")
 
 
 @router.get("/events/{event_id}/kiosk-token", response_model=KioskTokenResponse)
@@ -430,12 +783,32 @@ def get_event_kiosk_token(
     """
     ev = _assert_event_access(db, event_id, current_user)
     _assert_event_mutable(ev, current_user)
+    if ev.status == "cancelled":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sự kiện đã bị hủy, không thể tạo mã Kiosk QR.",
+        )
+
+    now = vn_now()
+    cfg = get_runtime_config(db)
+    earliest_open = ev.start_time - timedelta(minutes=int(cfg["checkin_window_before"]))
+    checkout_close = ev.end_time + timedelta(minutes=int(cfg["checkout_window_after"]))
+    if current_user.role == "btc":
+        if now < earliest_open:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Chưa đến thời điểm mở phiên điểm danh của sự kiện.",
+            )
+        if now > checkout_close or ev.status == "ended":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Sự kiện đã kết thúc khung điểm danh — Ban Tổ Chức không thể mở lại phiên hoặc tạo mã QR.",
+            )
+
     if not ev.kiosk_secret:
         ev.kiosk_secret = generate_kiosk_secret()
         db.commit()
 
-    now = vn_now()
-    cfg = get_runtime_config(db)
     win = evaluate_attendance_window(
         start_time=ev.start_time,
         end_time=ev.end_time,
@@ -507,6 +880,11 @@ def control_event_phase(
     """
     ev = _assert_event_access(db, event_id, current_user)
     _assert_event_mutable(ev, current_user)
+    if ev.status == "cancelled":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sự kiện đã bị hủy, không thể điều khiển phiên điểm danh.",
+        )
     now = vn_now()
 
     if payload.action == "close":
@@ -518,6 +896,7 @@ def control_event_phase(
             action="Đóng phiên điểm danh thủ công",
             target=ev.title,
             detail="BTC đã đóng phiên điểm danh kích hoạt thủ công.",
+            event_id=ev.id,
         )
         db.commit()
         return MessageResponse(
@@ -525,14 +904,34 @@ def control_event_phase(
             data={"manual_phase": None, "manual_phase_expires_at": None},
         )
 
+    cfg = get_runtime_config(db)
+    earliest_open = ev.start_time - timedelta(minutes=int(cfg["checkin_window_before"]))
+    checkout_close = ev.end_time + timedelta(minutes=int(cfg["checkout_window_after"]))
+    if current_user.role == "btc":
+        if now < earliest_open:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Chưa đến thời điểm mở phiên điểm danh của sự kiện.",
+            )
+        if now > checkout_close or ev.status == "ended":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Sự kiện đã kết thúc khung điểm danh — Ban Tổ Chức không thể mở lại phiên hoặc tạo mã QR.",
+            )
+
     if not payload.phase:
         raise HTTPException(status_code=400, detail="Vui lòng chọn lượt điểm danh (CHECKIN, MIDCHECK hoặc CHECKOUT).")
 
-    expires_at = now + timedelta(minutes=int(payload.duration_minutes))
+    if payload.phase == "MIDCHECK" and not bool(ev.midcheck_enabled):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sự kiện này chưa bật chế độ điểm danh giữa giờ (MIDCHECK). Hãy bật cấu hình giữa giờ trước khi sự kiện diễn ra.",
+        )
+
+    requested_expires_at = now + timedelta(minutes=int(payload.duration_minutes))
+    expires_at = min(requested_expires_at, checkout_close) if current_user.role == "btc" else requested_expires_at
     ev.manual_phase = payload.phase
     ev.manual_phase_expires_at = expires_at
-    if payload.phase == "MIDCHECK":
-        ev.midcheck_enabled = True
 
     phase_vn = (
         "Check-in"
@@ -545,6 +944,7 @@ def control_event_phase(
         action=f"Mở nhanh phiên {phase_vn}",
         target=ev.title,
         detail=f"Mở phiên {payload.phase} trong {payload.duration_minutes} phút (đến {expires_at.strftime('%H:%M:%S')}).",
+        event_id=ev.id,
     )
     db.commit()
     return MessageResponse(
@@ -567,15 +967,20 @@ def get_event_registrants(
     ev = _assert_event_access(db, event_id, current_user)
     query = (
         db.query(EventRegistration)
+        .options(joinedload(EventRegistration.user))
         .filter(
             EventRegistration.event_id == ev.id,
             EventRegistration.status == "registered",
         )
         .join(User, EventRegistration.user_id == User.id)
     )
-    if search:
-        s = f"%{search}%"
-        query = query.filter((User.student_code.ilike(s)) | (User.full_name.ilike(s)) | (User.class_name.ilike(s)))
+    if search and search.strip():
+        s = f"%{escape_like(search.strip())}%"
+        query = query.filter(
+            (User.student_code.ilike(s, escape="\\"))
+            | (User.full_name.ilike(s, escape="\\"))
+            | (User.class_name.ilike(s, escape="\\"))
+        )
 
     regs = query.order_by(EventRegistration.registered_at.desc()).all()
     att_rows = db.query(Attendance).filter(Attendance.event_id == ev.id).all()
@@ -589,6 +994,7 @@ def get_event_registrants(
         makeup_by_user.setdefault(m.user_id, []).append(m)
 
     eff_status = compute_effective_status(ev, vn_now())
+    total_required = 3 if bool(ev.midcheck_enabled) else 2
     results = []
     for r in regs:
         u = r.user
@@ -596,15 +1002,24 @@ def get_event_registrants(
         u_makeups = makeup_by_user.get(u.id, [])
         # LOGIC-02 / R2-DEC-04: Strictly require BOTH valid CHECKIN and valid CHECKOUT (plus MIDCHECK if enabled)
         has_valid_ci = any(a.is_valid and a.check_type == "CHECKIN" for a in u_atts)
-        has_valid_mc = (not bool(ev.midcheck_enabled)) or any(a.is_valid and a.check_type == "MIDCHECK" for a in u_atts)
+        has_valid_mc_raw = any(a.is_valid and a.check_type == "MIDCHECK" for a in u_atts)
+        has_valid_mc = (not bool(ev.midcheck_enabled)) or has_valid_mc_raw
         has_valid_co = any(a.is_valid and a.check_type == "CHECKOUT" for a in u_atts)
         has_full_valid = has_valid_ci and has_valid_mc and has_valid_co
-        has_partial_valid = has_valid_ci or has_valid_co or any(a.is_valid and a.check_type == "MIDCHECK" for a in u_atts)
+        completed_count = (
+            (1 if has_valid_ci else 0)
+            + (1 if (bool(ev.midcheck_enabled) and has_valid_mc_raw) else 0)
+            + (1 if has_valid_co else 0)
+        )
+        has_partial_valid = completed_count > 0
         has_pending = any(a.validation_status == "PENDING_REVIEW" for a in u_atts) or any(
             m.status == "PENDING_REVIEW" for m in u_makeups
         )
 
-        if has_full_valid:
+        if ev.moderation_status == "locked" or eff_status == "cancelled":
+            att_status = "ABSENT"
+            drl_label = "0 ĐRL (Sự kiện đã khóa/hủy)"
+        elif has_full_valid:
             att_status = "ATTENDED"
             drl_label = f"+{ev.drl_points} ĐRL"
         elif has_pending:
@@ -616,7 +1031,7 @@ def get_event_registrants(
         else:
             att_status = "REGISTERED"
             drl_label = (
-                f"Đã xong 1/2 lượt (+{ev.drl_points} ĐRL dự kiến)"
+                f"Đã xong {completed_count}/{total_required} lượt (+{ev.drl_points} ĐRL dự kiến)"
                 if has_partial_valid
                 else f"+{ev.drl_points} ĐRL (Dự kiến)"
             )
@@ -641,7 +1056,7 @@ def get_event_registrants(
 @router.get("/attendance", response_model=List[AttendanceLogResponse])
 def get_attendance_monitor(
     event_id: Optional[str] = Query(None),
-    status_filter: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
     current_user: User = Depends(require_role(["btc", "admin"])),
     db: Session = Depends(get_db),
 ):
@@ -650,7 +1065,14 @@ def get_attendance_monitor(
     if not owned_ids:
         return []
 
-    query = db.query(Attendance).filter(Attendance.event_id.in_(owned_ids))
+    query = (
+        db.query(Attendance)
+        .options(
+            joinedload(Attendance.event),
+            joinedload(Attendance.user).joinedload(User.face_profile),
+        )
+        .filter(Attendance.event_id.in_(owned_ids))
+    )
     if event_id:
         if current_user.role == "btc" and event_id not in owned_ids:
             raise HTTPException(status_code=403, detail="Bạn không có quyền xem điểm danh sự kiện này.")
@@ -678,10 +1100,10 @@ def get_attendance_monitor(
                 class_name=u.class_name if u else "—",
                 check_type=l.check_type,
                 checked_at=l.checked_at,
-                distance_meters=float(l.distance_meters),
+                distance_meters=float(l.distance_meters) if l.distance_meters is not None else None,
                 gps_accuracy=float(l.gps_accuracy) if l.gps_accuracy is not None else None,
                 gps_valid=bool(l.gps_valid),
-                face_match_percent=float(l.face_match_percent),
+                face_match_percent=float(l.face_match_percent) if l.face_match_percent is not None else None,
                 face_valid=bool(l.face_valid),
                 liveness_passed=bool(l.liveness_passed),
                 liveness_score=float(l.liveness_score) if l.liveness_score is not None else None,
@@ -699,14 +1121,239 @@ def get_attendance_monitor(
     return results
 
 
+@router.post("/attendance/bulk-review", response_model=BulkActionResponse)
+def bulk_review_attendance(
+    payload: BtcAttendanceBulkReviewRequest,
+    current_user: User = Depends(require_role(["btc", "admin"])),
+    db: Session = Depends(get_db),
+):
+    """Bulk approves or rejects exception attendance records (sorted FOR UPDATE per row, max 500 IDs)."""
+    unique_ids = sorted(set(payload.attendance_ids))
+    succeeded_ids: List[int] = []
+    succeeded_event_ids: set[str] = set()
+    skipped: List[BulkActionSkippedItem] = []
+    now = vn_now()
+    clean_reason = (payload.reason or "Không đủ bằng chứng có mặt tại sự kiện").strip()[:200]
+    approve_note_suffix = (
+        f": {payload.reason.strip()}" if payload.reason and payload.reason.strip() else ""
+    )
+
+    # Pre-check ownership for all IDs without locking, then sort targets by (event_id, user_id, aid)
+    # so EventRegistration FOR UPDATE locks are acquired in a strict deterministic order (no deadlocks).
+    meta_rows = (
+        db.query(Attendance.id, Attendance.event_id, Attendance.user_id, Event.organizer_id)
+        .outerjoin(Event, Event.id == Attendance.event_id)
+        .filter(Attendance.id.in_(unique_ids))
+        .all()
+    )
+    meta_by_id = {row.id: row for row in meta_rows}
+    authorized_targets = []
+    for aid in unique_ids:
+        meta = meta_by_id.get(aid)
+        if not meta or meta.organizer_id is None or (current_user.role == "btc" and meta.organizer_id != current_user.id):
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=aid,
+                    label=f"#{aid}",
+                    reason="Không tìm thấy bản ghi hoặc không thuộc sự kiện bạn quản lý.",
+                )
+            )
+            continue
+        authorized_targets.append(meta)
+
+    authorized_targets.sort(key=lambda m: (str(m.event_id), str(m.user_id), int(m.id)))
+
+    for meta in authorized_targets:
+        aid = meta.id
+        # LOW-03: Lock EventRegistration BEFORE Attendance on approve (consistent with attendance.py)
+        if payload.action == "approve":
+            (
+                db.query(EventRegistration.id)
+                .filter(
+                    EventRegistration.event_id == meta.event_id,
+                    EventRegistration.user_id == meta.user_id,
+                )
+                .with_for_update()
+                .first()
+            )
+
+        att = (
+            db.query(Attendance)
+            .options(joinedload(Attendance.user))
+            .filter(Attendance.id == aid)
+            .with_for_update()
+            .first()
+        )
+        if not att:
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=aid,
+                    label=f"#{aid}",
+                    reason="Không tìm thấy bản ghi hoặc không thuộc sự kiện bạn quản lý.",
+                )
+            )
+            continue
+
+        ev = db.query(Event).filter(Event.id == att.event_id).first()
+        if not ev or (current_user.role == "btc" and ev.organizer_id != current_user.id):
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=aid,
+                    label=f"#{aid}",
+                    reason="Không tìm thấy bản ghi hoặc không thuộc sự kiện bạn quản lý.",
+                )
+            )
+            continue
+
+        student_code = att.user.student_code if att.user else None
+        student_name = att.user.full_name if att.user else att.user_id
+        label = f"{student_code or student_name} | {att.check_type}"
+
+        if current_user.role == "btc" and ev.moderation_status == "locked":
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=aid,
+                    label=label,
+                    reason="Sự kiện đang bị Quản trị viên tạm khóa hậu kiểm.",
+                )
+            )
+            continue
+
+        if att.validation_status not in ("PENDING_REVIEW", "INVALID"):
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=aid,
+                    label=label,
+                    reason="Bản ghi điểm danh này đã được xử lý trước đó.",
+                )
+            )
+            continue
+
+        if payload.action == "approve":
+            dup_valid = (
+                db.query(Attendance.id)
+                .filter(
+                    Attendance.event_id == att.event_id,
+                    Attendance.user_id == att.user_id,
+                    Attendance.check_type == att.check_type,
+                    Attendance.id != att.id,
+                    Attendance.validation_status.in_(["VALID", "MANUAL_APPROVED"]),
+                )
+                .with_for_update()
+                .first()
+            )
+            if dup_valid:
+                skipped.append(
+                    BulkActionSkippedItem(
+                        id=aid,
+                        label=label,
+                        reason=f"Sinh viên đã có bản ghi hợp lệ cho lượt {att.check_type} trước đó.",
+                    )
+                )
+                continue
+
+            att.is_valid = True
+            att.validation_status = "MANUAL_APPROVED"
+            att.reviewer_id = current_user.id
+            att.reviewed_at = now
+            att.note = f"Đã phê duyệt thủ công bởi {current_user.full_name}{approve_note_suffix}"[:255]
+            db.flush()
+
+            db.add(
+                Notification(
+                    user_id=att.user_id,
+                    target_role="student",
+                    title="Điểm danh đã được phê duyệt",
+                    content=f"Lượt {att.check_type} tại \"{ev.title}\" đã được duyệt hợp lệ.",
+                    type="success",
+                    link="/student/history",
+                    created_at=now,
+                )
+            )
+            succeeded_ids.append(att.id)
+            succeeded_event_ids.add(att.event_id)
+        else:
+            att.is_valid = False
+            att.validation_status = "REJECTED"
+            att.reviewer_id = current_user.id
+            att.reviewed_at = now
+            att.note = f"Từ chối bởi {current_user.full_name}: {clean_reason}"[:255]
+
+            db.add(
+                Notification(
+                    user_id=att.user_id,
+                    target_role="student",
+                    title="Điểm danh không được phê duyệt",
+                    content=f"Lượt {att.check_type} tại \"{ev.title}\" bị từ chối: {clean_reason}",
+                    type="danger",
+                    link="/student/history",
+                    created_at=now,
+                )
+            )
+            succeeded_ids.append(att.id)
+            succeeded_event_ids.add(att.event_id)
+
+    is_approve = payload.action == "approve"
+    if succeeded_ids:
+        detail = f"Thành công: {len(succeeded_ids)} | Bỏ qua: {len(skipped)}"
+        if not is_approve:
+            detail += f" | Lý do: {clean_reason}"
+        record_audit_log(
+            db,
+            current_user,
+            action="Phê duyệt điểm danh hàng loạt" if is_approve else "Từ chối điểm danh hàng loạt",
+            target=f"{len(succeeded_ids)} bản ghi điểm danh",
+            detail=detail,
+            event_id=(next(iter(succeeded_event_ids)) if len(succeeded_event_ids) == 1 else None),
+        )
+    db.commit()
+
+    verb = "phê duyệt" if is_approve else "từ chối"
+    return BulkActionResponse(
+        message=f"Đã {verb} {len(succeeded_ids)} bản ghi điểm danh"
+        + (f" (bỏ qua {len(skipped)} bản ghi)." if skipped else "."),
+        succeeded_count=len(succeeded_ids),
+        skipped_count=len(skipped),
+        succeeded_ids=succeeded_ids,
+        skipped=skipped,
+    )
+
+
 @router.post("/attendance/{attendance_id}/approve", response_model=MessageResponse)
 def approve_attendance(
     attendance_id: int,
     current_user: User = Depends(require_role(["btc", "admin"])),
     db: Session = Depends(get_db),
 ):
-    """Manually approves an exception attendance record."""
-    att = db.query(Attendance).filter(Attendance.id == attendance_id).first()
+    """Manually approves an exception attendance record (locked FOR UPDATE — SEC-M02, LOW-03)."""
+    meta = (
+        db.query(Attendance.id, Attendance.event_id, Attendance.user_id, Event.organizer_id)
+        .outerjoin(Event, Event.id == Attendance.event_id)
+        .filter(Attendance.id == attendance_id)
+        .first()
+    )
+    if not meta:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi điểm danh.")
+    if meta.organizer_id is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+    if current_user.role == "btc" and meta.organizer_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
+        )
+
+    # LOW-03: Lock EventRegistration BEFORE Attendance to serialize concurrent VALID approvals
+    (
+        db.query(EventRegistration.id)
+        .filter(
+            EventRegistration.event_id == meta.event_id,
+            EventRegistration.user_id == meta.user_id,
+        )
+        .with_for_update()
+        .first()
+    )
+
+    att = db.query(Attendance).filter(Attendance.id == attendance_id).with_for_update().first()
     if not att:
         raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi điểm danh.")
     ev = _assert_event_access(db, att.event_id, current_user)
@@ -717,12 +1364,30 @@ def approve_attendance(
             detail="Bản ghi điểm danh này đã được xử lý trước đó.",
         )
 
+    dup_valid = (
+        db.query(Attendance.id)
+        .filter(
+            Attendance.event_id == att.event_id,
+            Attendance.user_id == att.user_id,
+            Attendance.check_type == att.check_type,
+            Attendance.id != att.id,
+            Attendance.validation_status.in_(["VALID", "MANUAL_APPROVED"]),
+        )
+        .with_for_update()
+        .first()
+    )
+    if dup_valid:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Sinh viên đã có bản ghi hợp lệ cho lượt {att.check_type} trước đó.",
+        )
+
     now = vn_now()
     att.is_valid = True
     att.validation_status = "MANUAL_APPROVED"
     att.reviewer_id = current_user.id
     att.reviewed_at = now
-    att.note = f"Đã phê duyệt thủ công bởi {current_user.full_name}"
+    att.note = f"Đã phê duyệt thủ công bởi {current_user.full_name}"[:255]
 
     student_label = att.user.full_name if att.user else att.user_id
     record_audit_log(
@@ -731,6 +1396,7 @@ def approve_attendance(
         action="Phê duyệt điểm danh ngoại lệ",
         target=f"{att.user.student_code if att.user else att.user_id} — {att.event.title if att.event else att.event_id}",
         detail=f"Duyệt lượt {att.check_type} cho {student_label}.",
+        event_id=ev.id,
     )
     db.add(
         Notification(
@@ -750,12 +1416,34 @@ def approve_attendance(
 @router.post("/attendance/{attendance_id}/reject", response_model=MessageResponse)
 def reject_attendance(
     attendance_id: int,
-    reason: str = Query("Không đủ bằng chứng có mặt tại sự kiện"),
+    payload: Optional[ActionReasonRequest] = Body(None),
+    reason: Optional[str] = Query(None, max_length=300),
     current_user: User = Depends(require_role(["btc", "admin"])),
     db: Session = Depends(get_db),
 ):
-    """Rejects an exception attendance record."""
-    att = db.query(Attendance).filter(Attendance.id == attendance_id).first()
+    """Rejects an exception attendance record (locked FOR UPDATE — SEC-M02; accepts JSON body or query)."""
+    clean_reason = (
+        (payload.reason if payload and payload.reason else None)
+        or reason
+        or "Không đủ bằng chứng có mặt tại sự kiện"
+    ).strip()[:300] or "Không đủ bằng chứng có mặt tại sự kiện"
+    meta = (
+        db.query(Attendance.id, Attendance.event_id, Event.organizer_id)
+        .outerjoin(Event, Event.id == Attendance.event_id)
+        .filter(Attendance.id == attendance_id)
+        .first()
+    )
+    if not meta:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi điểm danh.")
+    if meta.organizer_id is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+    if current_user.role == "btc" and meta.organizer_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
+        )
+
+    att = db.query(Attendance).filter(Attendance.id == attendance_id).with_for_update().first()
     if not att:
         raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi điểm danh.")
     ev = _assert_event_access(db, att.event_id, current_user)
@@ -771,7 +1459,7 @@ def reject_attendance(
     att.validation_status = "REJECTED"
     att.reviewer_id = current_user.id
     att.reviewed_at = now
-    att.note = f"Từ chối bởi {current_user.full_name}: {reason}"
+    att.note = f"Từ chối bởi {current_user.full_name}: {clean_reason}"[:255]
 
     student_label = att.user.full_name if att.user else att.user_id
     record_audit_log(
@@ -779,14 +1467,15 @@ def reject_attendance(
         current_user,
         action="Từ chối điểm danh ngoại lệ",
         target=f"{att.user.student_code if att.user else att.user_id} — {att.event.title if att.event else att.event_id}",
-        detail=reason,
+        detail=clean_reason,
+        event_id=ev.id,
     )
     db.add(
         Notification(
             user_id=att.user_id,
             target_role="student",
             title="Điểm danh không được phê duyệt",
-            content=f"Lượt {att.check_type} tại \"{att.event.title if att.event else att.event_id}\" bị từ chối: {reason}",
+            content=f"Lượt {att.check_type} tại \"{att.event.title if att.event else att.event_id}\" bị từ chối: {clean_reason}",
             type="danger",
             link="/student/history",
             created_at=now,
@@ -799,7 +1488,7 @@ def reject_attendance(
 @router.get("/makeup", response_model=List[MakeupResponse])
 def get_btc_makeup_requests(
     event_id: Optional[str] = Query(None),
-    status_filter: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
     current_user: User = Depends(require_role(["btc", "admin"])),
     db: Session = Depends(get_db),
 ):
@@ -808,7 +1497,16 @@ def get_btc_makeup_requests(
     if not owned_ids:
         return []
 
-    query = db.query(MakeupRequest).filter(MakeupRequest.event_id.in_(owned_ids))
+    query = (
+        db.query(MakeupRequest)
+        .options(
+            joinedload(MakeupRequest.event),
+            joinedload(MakeupRequest.user),
+            joinedload(MakeupRequest.reviewer),
+            joinedload(MakeupRequest.evidences),
+        )
+        .filter(MakeupRequest.event_id.in_(owned_ids))
+    )
     if event_id:
         if current_user.role == "btc" and event_id not in owned_ids:
             raise HTTPException(status_code=403, detail="Bạn không có quyền xem đơn điểm danh bù của sự kiện này.")
@@ -854,11 +1552,37 @@ def review_makeup_request(
     current_user: User = Depends(require_role(["btc", "admin"])),
     db: Session = Depends(get_db),
 ):
-    """Reviews (Approves / Rejects) a student's makeup attendance request."""
-    makeup = db.query(MakeupRequest).filter(MakeupRequest.id == makeup_id).first()
+    """Reviews (Approves / Rejects) a student's makeup attendance request (F-06 auth-first + lock order)."""
+    # 1. Lightweight non-locking pre-check (existence + ownership) returning uniform 404
+    precheck = (
+        db.query(MakeupRequest.event_id, MakeupRequest.user_id, Event.organizer_id)
+        .join(Event, MakeupRequest.event_id == Event.id)
+        .filter(MakeupRequest.id == makeup_id)
+        .first()
+    )
+    if not precheck:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đơn điểm danh bù.")
+    ev_id, stu_id, organizer_id = precheck
+    if current_user.role != "admin" and organizer_id != current_user.id:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đơn điểm danh bù.")
+
+    # 2. Consistent lock ordering: EventRegistration -> MakeupRequest (avoids deadlock with attendance.verify)
+    (
+        db.query(EventRegistration)
+        .filter(
+            EventRegistration.event_id == ev_id,
+            EventRegistration.user_id == stu_id,
+        )
+        .with_for_update()
+        .first()
+    )
+    makeup = db.query(MakeupRequest).filter(MakeupRequest.id == makeup_id).with_for_update().first()
     if not makeup:
-        raise HTTPException(status_code=404, detail="Không tìm thấy đơn xin điểm danh bù.")
-    ev = _assert_event_access(db, makeup.event_id, current_user)
+        raise HTTPException(status_code=404, detail="Không tìm thấy đơn điểm danh bù.")
+
+    ev = db.query(Event).filter(Event.id == makeup.event_id).first()
+    if not ev or (current_user.role != "admin" and ev.organizer_id != current_user.id):
+        raise HTTPException(status_code=404, detail="Không tìm thấy đơn điểm danh bù.")
     _assert_event_mutable(ev, current_user)
     if makeup.status != "PENDING_REVIEW":
         raise HTTPException(
@@ -873,8 +1597,27 @@ def review_makeup_request(
     makeup.review_note = payload.review_note
 
     if payload.status == "APPROVED":
-        phases = ["CHECKIN", "CHECKOUT"] if makeup.check_type == "BOTH" else [makeup.check_type]
+        if makeup.check_type == "BOTH":
+            phases = ["CHECKIN", "MIDCHECK", "CHECKOUT"] if bool(ev.midcheck_enabled) else ["CHECKIN", "CHECKOUT"]
+        else:
+            phases = [makeup.check_type]
         for ph in phases:
+            if ph not in ("CHECKIN", "MIDCHECK", "CHECKOUT"):
+                continue
+            already_valid = (
+                db.query(Attendance.id)
+                .filter(
+                    Attendance.event_id == makeup.event_id,
+                    Attendance.user_id == makeup.user_id,
+                    Attendance.check_type == ph,
+                    Attendance.validation_status.in_(["VALID", "MANUAL_APPROVED"]),
+                )
+                .with_for_update()
+                .first()
+            )
+            if already_valid:
+                continue
+
             existing_att = (
                 db.query(Attendance)
                 .filter(
@@ -882,30 +1625,36 @@ def review_makeup_request(
                     Attendance.user_id == makeup.user_id,
                     Attendance.check_type == ph,
                 )
+                .order_by(Attendance.id.desc())
+                .with_for_update()
                 .first()
             )
             if existing_att:
+                if existing_att.validation_status in ("REJECTED", "INVALID"):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Lượt {ph} đã có bản ghi bị từ chối hoặc không hợp lệ, không thể ghi đè qua đơn điểm danh bù.",
+                    )
                 existing_att.is_valid = True
                 existing_att.validation_status = "MANUAL_APPROVED"
                 existing_att.note = "Duyệt bù qua đơn giải trình"
                 existing_att.reviewer_id = current_user.id
                 existing_att.reviewed_at = now
             else:
-                event_lat = makeup.event.latitude if makeup.event else 20.980833
-                event_lng = makeup.event.longitude if makeup.event else 105.795833
                 db.add(
                     Attendance(
                         event_id=makeup.event_id,
                         user_id=makeup.user_id,
                         check_type=ph,
                         checked_at=now,
-                        user_latitude=event_lat,
-                        user_longitude=event_lng,
-                        distance_meters=0.0,
-                        gps_valid=True,
-                        face_match_percent=95.0,
-                        face_distance=0.2,
-                        face_valid=True,
+                        user_latitude=None,
+                        user_longitude=None,
+                        distance_meters=None,
+                        gps_valid=False,
+                        face_match_percent=None,
+                        face_distance=None,
+                        face_valid=False,
+                        liveness_passed=False,
                         is_valid=True,
                         validation_status="MANUAL_APPROVED",
                         note="Duyệt bù qua đơn giải trình",
@@ -921,6 +1670,7 @@ def review_makeup_request(
         action=f"{verdict.capitalize()} đơn điểm danh bù",
         target=f"{makeup.user.student_code if makeup.user else makeup.user_id} — {makeup.event.title if makeup.event else makeup.event_id}",
         detail=payload.review_note or "",
+        event_id=ev.id,
     )
     db.add(
         Notification(

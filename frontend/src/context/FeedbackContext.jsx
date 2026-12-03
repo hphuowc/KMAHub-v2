@@ -1,4 +1,5 @@
 import { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react';
+import { acquireBodyScrollLock, releaseBodyScrollLock } from '../components/Modal.jsx';
 
 const FeedbackContext = createContext(null);
 
@@ -39,11 +40,11 @@ export function FeedbackProvider({ children }) {
   );
 
   const closeDialog = useCallback((result) => {
-    const resolve = resolverRef.current;
+    const pending = resolverRef.current;
     resolverRef.current = null;
     setDialog(null);
     setPromptValue('');
-    if (resolve) resolve(result);
+    if (pending?.resolve) pending.resolve(result);
   }, []);
 
   const confirm = useCallback(
@@ -55,8 +56,11 @@ export function FeedbackProvider({ children }) {
       danger = false,
     }) =>
       new Promise((resolve) => {
-        if (resolverRef.current) resolverRef.current(false);
-        resolverRef.current = resolve;
+        if (resolverRef.current) {
+          const prev = resolverRef.current;
+          prev.resolve(prev.kind === 'confirm' ? false : null);
+        }
+        resolverRef.current = { resolve, kind: 'confirm' };
         setDialog({ kind: 'confirm', title, message, confirmText, cancelText, danger });
       }),
     []
@@ -73,8 +77,11 @@ export function FeedbackProvider({ children }) {
       required = true,
     }) =>
       new Promise((resolve) => {
-        if (resolverRef.current) resolverRef.current(null);
-        resolverRef.current = resolve;
+        if (resolverRef.current) {
+          const prev = resolverRef.current;
+          prev.resolve(prev.kind === 'confirm' ? false : null);
+        }
+        resolverRef.current = { resolve, kind: 'prompt' };
         setPromptValue(defaultValue || '');
         setDialog({
           kind: 'prompt',
@@ -93,11 +100,13 @@ export function FeedbackProvider({ children }) {
     if (!dialog) return undefined;
     const onKeyDown = (e) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         closeDialog(dialog.kind === 'confirm' ? false : null);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [dialog, closeDialog]);
 
   const handlePromptSubmit = (e) => {

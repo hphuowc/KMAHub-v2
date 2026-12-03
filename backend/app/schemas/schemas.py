@@ -4,15 +4,34 @@ File: backend/app/schemas/schemas.py
 """
 
 from datetime import datetime, date
+import math
 import re
 from typing import List, Optional, Any
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 
 _SAFE_EVENT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,50}$")
 _SAFE_BANNER_URL_RE = re.compile(
     r"^(/uploads/banners/[0-9a-f]{32}\.(jpg|png|webp)|/images/[a-zA-Z0-9._-]+)$"
 )
 _ALLOWED_EVENT_STATUSES = {"upcoming", "ongoing", "ended", "cancelled"}
+
+
+def _validate_bcrypt_utf8_limit(val: Optional[str]) -> Optional[str]:
+    if val is not None and len(val.encode("utf-8")) > 72:
+        raise ValueError("Mật khẩu không được vượt quá 72 byte UTF-8.")
+    return val
+
+
+def _validate_latitude_val(val: Optional[float]) -> Optional[float]:
+    if val is not None and (not math.isfinite(val) or val < -90.0 or val > 90.0):
+        raise ValueError("Vĩ độ phải là số hữu hạn trong khoảng [-90, 90].")
+    return val
+
+
+def _validate_longitude_val(val: Optional[float]) -> Optional[float]:
+    if val is not None and (not math.isfinite(val) or val < -180.0 or val > 180.0):
+        raise ValueError("Kinh độ phải là số hữu hạn trong khoảng [-180, 180].")
+    return val
 
 
 # ----------------------------------------------------------------------------
@@ -55,44 +74,59 @@ class ChangePasswordRequest(BaseModel):
     old_password: str
     new_password: str = Field(..., min_length=6, max_length=128)
 
+    @field_validator("new_password")
+    @classmethod
+    def validate_new_password_bytes(cls, val: str) -> str:
+        return _validate_bcrypt_utf8_limit(val)  # type: ignore[return-value]
+
 
 # ----------------------------------------------------------------------------
 # User & Face Profile Schemas
 # ----------------------------------------------------------------------------
 class UserBase(BaseModel):
-    username: str
-    email: str
-    full_name: str
-    role: str = "student"
-    phone: Optional[str] = None
-    student_code: Optional[str] = None
-    class_name: Optional[str] = None
-    cohort: Optional[str] = None
-    faculty: Optional[str] = None
+    username: str = Field(..., min_length=1, max_length=50)
+    email: str = Field(..., min_length=3, max_length=100)
+    full_name: str = Field(..., min_length=1, max_length=100)
+    role: str = Field(default="student", max_length=20)
+    phone: Optional[str] = Field(default=None, max_length=20)
+    student_code: Optional[str] = Field(default=None, max_length=20)
+    class_name: Optional[str] = Field(default=None, max_length=30)
+    cohort: Optional[str] = Field(default=None, max_length=30)
+    faculty: Optional[str] = Field(default=None, max_length=100)
     birth_date: Optional[date] = None
-    unit_code: Optional[str] = None
-    management_scope: Optional[str] = None
+    unit_code: Optional[str] = Field(default=None, max_length=50)
+    management_scope: Optional[str] = Field(default=None, max_length=150)
     is_active: bool = True
 
 
 class UserCreate(UserBase):
-    password: str = Field(..., min_length=6, max_length=128)
+    password: Optional[str] = Field(default=None, min_length=6, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def validate_password_bytes(cls, val: Optional[str]) -> Optional[str]:
+        return _validate_bcrypt_utf8_limit(val)
 
 
 class UserUpdate(BaseModel):
-    full_name: Optional[str] = None
-    role: Optional[str] = None
+    full_name: Optional[str] = Field(default=None, max_length=100)
+    role: Optional[str] = Field(default=None, max_length=20)
     password: Optional[str] = Field(default=None, min_length=6, max_length=128)
-    phone: Optional[str] = None
-    email: Optional[str] = None
-    student_code: Optional[str] = None
-    class_name: Optional[str] = None
-    cohort: Optional[str] = None
-    faculty: Optional[str] = None
+    phone: Optional[str] = Field(default=None, max_length=20)
+    email: Optional[str] = Field(default=None, max_length=100)
+    student_code: Optional[str] = Field(default=None, max_length=20)
+    class_name: Optional[str] = Field(default=None, max_length=30)
+    cohort: Optional[str] = Field(default=None, max_length=30)
+    faculty: Optional[str] = Field(default=None, max_length=100)
     birth_date: Optional[date] = None
-    unit_code: Optional[str] = None
-    management_scope: Optional[str] = None
+    unit_code: Optional[str] = Field(default=None, max_length=50)
+    management_scope: Optional[str] = Field(default=None, max_length=150)
     is_active: Optional[bool] = None
+
+    @field_validator("password")
+    @classmethod
+    def validate_password_bytes(cls, val: Optional[str]) -> Optional[str]:
+        return _validate_bcrypt_utf8_limit(val)
 
 
 class UserResponse(UserBase):
@@ -102,6 +136,7 @@ class UserResponse(UserBase):
     face_image_url: Optional[str] = None
     face_updated_at: Optional[datetime] = None
     must_change_password: bool = False
+    temp_password: Optional[str] = None
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
@@ -127,10 +162,10 @@ class StudentFaceProfileResponse(BaseModel):
 # Category Schemas
 # ----------------------------------------------------------------------------
 class CategoryBase(BaseModel):
-    code: str
-    slug: str = "hoithao"
-    name: str
-    description: Optional[str] = None
+    code: str = Field(..., min_length=1, max_length=50)
+    slug: str = Field(default="hoithao", max_length=50)
+    name: str = Field(..., min_length=1, max_length=120)
+    description: Optional[str] = Field(default=None, max_length=2000)
     min_drl: int = Field(default=5, ge=1, le=25)
     max_drl: int = Field(default=15, ge=1, le=25)
     is_active: bool = True
@@ -141,10 +176,10 @@ class CategoryCreate(CategoryBase):
 
 
 class CategoryUpdate(BaseModel):
-    code: Optional[str] = None
-    slug: Optional[str] = None
-    name: Optional[str] = None
-    description: Optional[str] = None
+    code: Optional[str] = Field(default=None, max_length=50)
+    slug: Optional[str] = Field(default=None, max_length=50)
+    name: Optional[str] = Field(default=None, max_length=120)
+    description: Optional[str] = Field(default=None, max_length=2000)
     min_drl: Optional[int] = Field(default=None, ge=1, le=25)
     max_drl: Optional[int] = Field(default=None, ge=1, le=25)
     is_active: Optional[bool] = None
@@ -161,12 +196,22 @@ class CategoryResponse(CategoryBase):
 # Location Schemas
 # ----------------------------------------------------------------------------
 class LocationBase(BaseModel):
-    name: str
-    address: str = "Học viện Kỹ thuật Mật mã, 141 Chiến Thắng, Hà Nội"
+    name: str = Field(..., min_length=1, max_length=150)
+    address: str = Field(default="Học viện Kỹ thuật Mật mã, 141 Chiến Thắng, Hà Nội", max_length=255)
     latitude: float
     longitude: float
     default_radius: int = Field(default=50, ge=15, le=500)
     is_active: bool = True
+
+    @field_validator("latitude")
+    @classmethod
+    def validate_lat(cls, val: float) -> float:
+        return _validate_latitude_val(val)  # type: ignore[return-value]
+
+    @field_validator("longitude")
+    @classmethod
+    def validate_lng(cls, val: float) -> float:
+        return _validate_longitude_val(val)  # type: ignore[return-value]
 
 
 class LocationCreate(LocationBase):
@@ -174,12 +219,22 @@ class LocationCreate(LocationBase):
 
 
 class LocationUpdate(BaseModel):
-    name: Optional[str] = None
-    address: Optional[str] = None
+    name: Optional[str] = Field(default=None, max_length=150)
+    address: Optional[str] = Field(default=None, max_length=255)
     latitude: Optional[float] = None
     longitude: Optional[float] = None
     default_radius: Optional[int] = Field(default=None, ge=15, le=500)
     is_active: Optional[bool] = None
+
+    @field_validator("latitude")
+    @classmethod
+    def validate_lat(cls, val: Optional[float]) -> Optional[float]:
+        return _validate_latitude_val(val)
+
+    @field_validator("longitude")
+    @classmethod
+    def validate_lng(cls, val: Optional[float]) -> Optional[float]:
+        return _validate_longitude_val(val)
 
 
 class LocationResponse(LocationBase):
@@ -192,18 +247,18 @@ class LocationResponse(LocationBase):
 # Event Agendas & Events
 # ----------------------------------------------------------------------------
 class AgendaItemSchema(BaseModel):
-    time_slot: str
-    title: str
-    description: Optional[str] = None
+    time_slot: str = Field(..., max_length=50)
+    title: str = Field(..., max_length=200)
+    description: Optional[str] = Field(default=None, max_length=2000)
     order_index: int = 0
 
 
 class EventCreateRequest(BaseModel):
-    id: Optional[str] = None
-    title: str
+    id: Optional[str] = Field(default=None, max_length=50)
+    title: str = Field(..., min_length=1, max_length=255)
     category_id: int
     location_id: Optional[int] = None
-    location_name: str
+    location_name: str = Field(..., min_length=1, max_length=200)
     latitude: float
     longitude: float
     radius_meters: int = Field(default=50, ge=15, le=500)
@@ -212,12 +267,20 @@ class EventCreateRequest(BaseModel):
     registration_deadline: datetime
     drl_points: int = Field(default=5, ge=1, le=25)
     max_seats: int = Field(default=100, ge=1, le=5000)
-    target_audience: Optional[str] = "Toàn thể sinh viên Học viện KMA"
-    description: Optional[str] = None
-    banner_url: Optional[str] = None
+    target_audience: Optional[str] = Field(default="Toàn thể sinh viên Học viện KMA", max_length=255)
+    description: Optional[str] = Field(default=None, max_length=20000)
+    banner_url: Optional[str] = Field(default=None, max_length=255)
     attendance_mode: str = Field(default="kiosk_qr", pattern="^(kiosk_qr|gps_only)$")
     midcheck_enabled: bool = False
     agendas: Optional[List[AgendaItemSchema]] = []
+
+    @field_validator("title", "location_name")
+    @classmethod
+    def validate_non_empty_text(cls, val: str) -> str:
+        cleaned = (val or "").strip()
+        if not cleaned:
+            raise ValueError("Tiêu đề sự kiện và địa điểm không được để trống.")
+        return cleaned
 
     @field_validator("id")
     @classmethod
@@ -239,12 +302,22 @@ class EventCreateRequest(BaseModel):
             raise ValueError("Đường dẫn ảnh bìa sự kiện không hợp lệ.")
         return cleaned
 
+    @field_validator("latitude")
+    @classmethod
+    def validate_lat(cls, val: float) -> float:
+        return _validate_latitude_val(val)  # type: ignore[return-value]
+
+    @field_validator("longitude")
+    @classmethod
+    def validate_lng(cls, val: float) -> float:
+        return _validate_longitude_val(val)  # type: ignore[return-value]
+
 
 class EventUpdateRequest(BaseModel):
-    title: Optional[str] = None
+    title: Optional[str] = Field(default=None, max_length=255)
     category_id: Optional[int] = None
     location_id: Optional[int] = None
-    location_name: Optional[str] = None
+    location_name: Optional[str] = Field(default=None, max_length=200)
     latitude: Optional[float] = None
     longitude: Optional[float] = None
     radius_meters: Optional[int] = Field(default=None, ge=15, le=500)
@@ -253,14 +326,24 @@ class EventUpdateRequest(BaseModel):
     registration_deadline: Optional[datetime] = None
     drl_points: Optional[int] = Field(default=None, ge=1, le=25)
     max_seats: Optional[int] = Field(default=None, ge=1, le=5000)
-    target_audience: Optional[str] = None
-    description: Optional[str] = None
-    banner_url: Optional[str] = None
+    target_audience: Optional[str] = Field(default=None, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=20000)
+    banner_url: Optional[str] = Field(default=None, max_length=255)
     status: Optional[str] = None
     registration_open: Optional[bool] = None
     attendance_mode: Optional[str] = Field(default=None, pattern="^(kiosk_qr|gps_only)$")
     midcheck_enabled: Optional[bool] = None
     agendas: Optional[List[AgendaItemSchema]] = None
+
+    @field_validator("title", "location_name")
+    @classmethod
+    def validate_optional_non_empty_text(cls, val: Optional[str]) -> Optional[str]:
+        if val is None:
+            return None
+        cleaned = val.strip()
+        if not cleaned:
+            raise ValueError("Tiêu đề sự kiện và địa điểm không được để trống.")
+        return cleaned
 
     @field_validator("banner_url")
     @classmethod
@@ -271,6 +354,16 @@ class EventUpdateRequest(BaseModel):
         if not _SAFE_BANNER_URL_RE.match(cleaned):
             raise ValueError("Đường dẫn ảnh bìa sự kiện không hợp lệ.")
         return cleaned
+
+    @field_validator("latitude")
+    @classmethod
+    def validate_lat(cls, val: Optional[float]) -> Optional[float]:
+        return _validate_latitude_val(val)
+
+    @field_validator("longitude")
+    @classmethod
+    def validate_lng(cls, val: Optional[float]) -> Optional[float]:
+        return _validate_longitude_val(val)
 
     @field_validator("status")
     @classmethod
@@ -285,7 +378,11 @@ class EventUpdateRequest(BaseModel):
 
 class EventModerationRequest(BaseModel):
     moderation_status: str = Field(..., pattern="^(approved|locked)$")
-    reason: Optional[str] = None
+    reason: Optional[str] = Field(default=None, max_length=300)
+
+
+class ActionReasonRequest(BaseModel):
+    reason: Optional[str] = Field(default=None, max_length=300)
 
 
 class EventResponse(BaseModel):
@@ -374,6 +471,7 @@ class AttendanceSessionResponse(BaseModel):
     expires_at: datetime
     ttl_seconds: int
     max_attempts: int = 3
+    remaining_attempts: int = 3
 
 
 class AttendanceVerifyResponse(BaseModel):
@@ -387,7 +485,7 @@ class AttendanceVerifyResponse(BaseModel):
     radius_meters: int
     gps_valid: bool
     gps_accuracy: Optional[float] = None
-    face_match_percent: float
+    face_match_percent: Optional[float] = None
     raw_cosine: Optional[float] = None
     face_valid: bool
     liveness_passed: bool = False
@@ -413,10 +511,10 @@ class AttendanceLogResponse(BaseModel):
     class_name: Optional[str] = None
     check_type: str
     checked_at: datetime
-    distance_meters: float
+    distance_meters: Optional[float] = None
     gps_accuracy: Optional[float] = None
     gps_valid: bool = True
-    face_match_percent: float
+    face_match_percent: Optional[float] = None
     face_valid: bool = True
     liveness_passed: bool = False
     liveness_score: Optional[float] = None
@@ -467,7 +565,7 @@ class MakeupResponse(BaseModel):
 
 class MakeupReviewAction(BaseModel):
     status: str = Field(..., pattern="^(APPROVED|REJECTED)$")
-    review_note: Optional[str] = None
+    review_note: Optional[str] = Field(default=None, max_length=1000)
 
 
 # ----------------------------------------------------------------------------
@@ -486,6 +584,22 @@ class SystemConfigSchema(BaseModel):
     makeup_hours_after_end: int = Field(default=24, ge=6, le=72)
 
 
+class SystemConfigResponse(SystemConfigSchema):
+    home_banner_url: Optional[str] = None
+    home_banner_mode: str = "overlay"
+
+
+class HomeBannerModeRequest(BaseModel):
+    mode: str = Field(..., pattern="^(overlay|image_only)$")
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_home_banner_mode_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "mode" not in data and "home_banner_mode" in data:
+            return {**data, "mode": data["home_banner_mode"]}
+        return data
+
+
 class NotificationResponse(BaseModel):
     id: int
     title: str
@@ -502,6 +616,7 @@ class AuditLogResponse(BaseModel):
     id: int
     actor_label: str
     actor_role: str
+    event_id: Optional[str] = None
     action: str
     target: str
     detail: Optional[str] = None
@@ -545,6 +660,13 @@ class BulkFaceUploadResponse(BaseModel):
     items: List[BulkFaceItemResult] = []
 
 
+class CreatedCredentialItem(BaseModel):
+    username: str
+    full_name: str
+    role: str
+    temp_password: str
+
+
 class BulkUserItemResult(BaseModel):
     row_number: int
     student_code: str
@@ -561,3 +683,47 @@ class BulkUserImportResponse(BaseModel):
     skipped_count: int
     error_count: int
     items: List[BulkUserItemResult] = []
+    created_credentials: List[CreatedCredentialItem] = []
+
+
+# ----------------------------------------------------------------------------
+# Bulk Action Schemas (Capped at max 500 IDs per request)
+# ----------------------------------------------------------------------------
+class BulkActionSkippedItem(BaseModel):
+    id: Any
+    label: str
+    reason: str
+
+
+class BulkActionResponse(BaseModel):
+    message: str
+    succeeded_count: int
+    skipped_count: int
+    succeeded_ids: List[Any] = []
+    skipped: List[BulkActionSkippedItem] = []
+
+
+class AdminUsersBulkActionRequest(BaseModel):
+    action: str = Field(..., pattern="^(delete|lock|unlock)$")
+    user_ids: List[str] = Field(..., min_length=1, max_length=500)
+
+
+class AdminEventsBulkActionRequest(BaseModel):
+    action: str = Field(..., pattern="^(delete|lock|unlock)$")
+    event_ids: List[str] = Field(..., min_length=1, max_length=500)
+    reason: Optional[str] = Field(default=None, max_length=255)
+
+
+class BtcEventsBulkActionRequest(BaseModel):
+    action: str = Field(..., pattern="^(delete|open_reg|close_reg)$")
+    event_ids: List[str] = Field(..., min_length=1, max_length=500)
+
+
+class BtcAttendanceBulkReviewRequest(BaseModel):
+    action: str = Field(..., pattern="^(approve|reject)$")
+    attendance_ids: List[int] = Field(..., min_length=1, max_length=500)
+    reason: Optional[str] = Field(default=None, max_length=255)
+
+
+class AdminFacesBulkDeleteRequest(BaseModel):
+    user_ids: List[str] = Field(..., min_length=1, max_length=500)

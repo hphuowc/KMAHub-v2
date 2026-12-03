@@ -44,14 +44,14 @@ class Settings(BaseSettings):
 
     def get_database_url(self) -> str:
         """
-        Dynamically constructs the database URL with proper URL-encoding
-        for special characters in password (such as '@', '#', etc.)
+        Returns explicitly configured DATABASE_URL first; otherwise dynamically
+        constructs the MySQL URL with proper URL-encoding for password characters.
         """
+        if self.DATABASE_URL and self.DATABASE_URL.strip():
+            return self.DATABASE_URL.strip()
         if self.DB_PASSWORD:
             encoded_pwd = quote_plus(self.DB_PASSWORD)
             return f"mysql+pymysql://{self.DB_USER}:{encoded_pwd}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}?charset=utf8mb4"
-        if self.DATABASE_URL:
-            return self.DATABASE_URL
         return f"mysql+pymysql://{self.DB_USER}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}?charset=utf8mb4"
 
     # JWT Config (SEC-01: Mandatory strong secret from environment, fail-fast on weak/placeholder)
@@ -61,7 +61,6 @@ class Settings(BaseSettings):
 
     # Face AI & GPS Defaults (overridden at runtime by MySQL system_configs)
     FACE_MATCH_MIN_PERCENT: float = 55.0
-    FACE_MATCH_THRESHOLD_DISTANCE: float = 0.45
     DEFAULT_GPS_RADIUS_METERS: float = 50.0
     # Real ONNX Face AI + Anti-Spoofing + Kiosk QR settings (ATT-DEC-01..05)
     ALLOW_DEMO_FACE_AUTO_PASS: bool = False

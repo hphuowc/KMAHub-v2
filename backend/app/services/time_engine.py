@@ -35,28 +35,43 @@ def evaluate_attendance_window(
     checkout_open = end_time - timedelta(minutes=checkout_before_min)
     checkout_close = end_time + timedelta(minutes=checkout_after_min)
 
+    # Prevent CHECKIN / CHECKOUT window overlap for short events by splitting at midpoint
+    windows_split = False
+    if checkin_close > checkout_open and end_time > start_time:
+        midpoint = start_time + (end_time - start_time) / 2
+        checkin_close = min(checkin_close, midpoint)
+        checkout_open = max(checkout_open, midpoint)
+        windows_split = True
+
     manual_active = (
         manual_phase in ("CHECKIN", "MIDCHECK", "CHECKOUT")
         and manual_phase_expires_at is not None
         and now <= manual_phase_expires_at
     )
 
-    in_checkin = (checkin_open <= now <= checkin_close) or (manual_active and manual_phase == "CHECKIN")
-    in_midcheck = bool(manual_active and manual_phase == "MIDCHECK")
-    in_checkout = (checkout_open <= now <= checkout_close) or (manual_active and manual_phase == "CHECKOUT")
-
     if manual_active:
+        in_checkin = manual_phase == "CHECKIN"
+        in_midcheck = manual_phase == "MIDCHECK"
+        in_checkout = manual_phase == "CHECKOUT"
         active_phase = manual_phase
         remaining_sec = max(0, int((manual_phase_expires_at - now).total_seconds()))
-    elif in_checkin:
-        active_phase = "CHECKIN"
-        remaining_sec = max(0, int((checkin_close - now).total_seconds()))
-    elif in_checkout:
-        active_phase = "CHECKOUT"
-        remaining_sec = max(0, int((checkout_close - now).total_seconds()))
     else:
-        active_phase = "CLOSED"
-        remaining_sec = 0
+        in_checkin = (
+            (checkin_open <= now < checkin_close)
+            if windows_split
+            else (checkin_open <= now <= checkin_close)
+        )
+        in_midcheck = False
+        in_checkout = checkout_open <= now <= checkout_close
+        if in_checkin:
+            active_phase = "CHECKIN"
+            remaining_sec = max(0, int((checkin_close - now).total_seconds()))
+        elif in_checkout:
+            active_phase = "CHECKOUT"
+            remaining_sec = max(0, int((checkout_close - now).total_seconds()))
+        else:
+            active_phase = "CLOSED"
+            remaining_sec = 0
 
     return {
         "in_checkin": in_checkin,

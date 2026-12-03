@@ -1,6 +1,6 @@
 /* ===================================================
    KMA HUB — LAYOUTS & RESPONSIVE (Navbar, Sidebar, Media Queries)
-   File: assets/css/layouts.css
+   File: src/styles/layouts.css
    =================================================== */
 
 /* ---- Student Navbar ---- */
@@ -44,6 +44,13 @@
   color: var(--color-accent);
 }
 
+.navbar-brand-sub {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--color-text-muted);
+  line-height: 1.1;
+}
+
 .navbar-brand:hover {
   color: var(--color-primary);
 }
@@ -51,9 +58,10 @@
 .navbar-left {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 14px;
   height: 64px;
   min-width: 0;
+  flex-shrink: 0;
 }
 
 .navbar-nav {
@@ -61,6 +69,8 @@
   align-items: center;
   gap: 4px;
   height: 64px;
+  margin-right: auto;
+  min-width: 0;
 }
 
 .navbar-nav a {
@@ -148,17 +158,6 @@
   color: var(--color-primary);
 }
 
-.navbar-bell .dot {
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  width: 8px;
-  height: 8px;
-  background-color: var(--color-primary-light);
-  border-radius: var(--radius-full);
-  border: 1.5px solid var(--color-bg-white);
-}
-
 /* ---- BTC Sidebar ---- */
 .layout-btc {
   display: flex;
@@ -243,6 +242,14 @@
   border-radius: var(--radius-md);
   text-decoration: none;
   transition: all 0.15s ease;
+}
+
+.sidebar-logout-btn {
+  width: 100%;
+  background: transparent;
+  border: none;
+  text-align: left;
+  cursor: pointer;
 }
 
 .sidebar-link:hover {
@@ -344,6 +351,7 @@
   flex: 1;
   min-width: 0;
   max-width: calc(100% - 240px);
+  overflow-x: clip;
   min-height: 100vh;
   display: flex;
   flex-direction: column;
@@ -364,31 +372,11 @@
   min-width: 0;
 }
 
-.btc-topbar-tabs {
-  display: flex;
-  gap: 24px;
-}
-
-.btc-topbar-tabs a {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--color-text-muted);
-  text-decoration: none;
-  padding: 6px 0;
-  border-bottom: 2px solid transparent;
-  transition: all 0.15s ease;
-}
-
-.btc-topbar-tabs a:hover,
-.btc-topbar-tabs a.active {
-  color: var(--color-primary);
-  border-bottom-color: var(--color-primary);
-}
-
 .btc-content {
   padding: 24px;
   flex: 1;
   min-width: 0;
+  overflow-x: clip;
   width: 100%;
 }
 
@@ -400,29 +388,8 @@
   padding: 11px 10px;
 }
 
-/* Keep rightmost action column reliably visible & clickable on narrow split-screen widths (~940-1180px) */
-@media (max-width: 1180px) {
-  .btc-content .table-wrapper table th:last-child,
-  .btc-content .table-wrapper table td:last-child {
-    position: sticky;
-    right: 0;
-    z-index: 2;
-    box-shadow: -4px 0 10px rgba(15, 23, 42, 0.05);
-  }
-  .btc-content .table-wrapper table thead th:last-child {
-    background-color: var(--color-bg-table);
-    z-index: 3;
-  }
-  .btc-content .table-wrapper table tbody td:last-child {
-    background-color: var(--color-bg-white);
-  }
-  .btc-content .table-wrapper table tbody tr:hover td:last-child {
-    background-color: #FDF7F7;
-  }
-}
-
 /* ===================================================
-   NEW CLASSES FOR V2
+   MOBILE NAVIGATION CONTROLS & OVERLAY
    =================================================== */
 
 /* 1. Mobile Menu Button (Hamburger) */
@@ -452,21 +419,42 @@
   transform: scale(0.95);
 }
 
-.mobile-menu-btn .bar-icon {
-  display: flex;
+.hamburger-lines {
+  position: relative;
+  display: inline-flex;
   flex-direction: column;
   justify-content: space-between;
   width: 20px;
-  height: 15px;
+  height: 14px;
 }
 
-.mobile-menu-btn .bar-icon span {
+.hamburger-lines span {
   display: block;
-  height: 2px;
   width: 100%;
+  height: 2px;
   background-color: currentColor;
   border-radius: 2px;
-  transition: all 0.2s ease;
+  transform-origin: center;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+}
+
+.navbar.open .mobile-menu-btn {
+  background-color: var(--color-bg-rose);
+  border-color: var(--color-primary-light);
+  color: var(--color-primary);
+}
+
+.navbar.open .mobile-menu-btn .hamburger-lines span:nth-child(1) {
+  transform: translateY(6px) rotate(45deg);
+}
+
+.navbar.open .mobile-menu-btn .hamburger-lines span:nth-child(2) {
+  opacity: 0;
+  transform: scaleX(0);
+}
+
+.navbar.open .mobile-menu-btn .hamburger-lines span:nth-child(3) {
+  transform: translateY(-6px) rotate(-45deg);
 }
 
 /* 2. Mobile Overlay */
@@ -495,64 +483,147 @@
 
 @media (max-width: 1320px) {
   .navbar {
-    padding: 0 18px;
+    padding: 0 16px;
     gap: 10px;
   }
   .navbar-left {
-    gap: 14px;
+    gap: 10px;
   }
   .navbar-nav a {
     padding: 0 8px;
-    font-size: 13.5px;
+    font-size: 13px;
   }
+  .navbar-profile-link {
+    padding: 4px 6px;
+    gap: 8px;
+  }
+}
+
+@media (max-width: 1240px) {
+  .navbar-brand-sub {
+    display: none;
+  }
+}
+
+@media (max-width: 1120px) {
   .navbar .kma-clock-pill {
     display: none;
   }
 }
 
-@media (max-width: 1080px) {
+@media (max-width: 1180px) {
   .navbar {
-    padding: 0 16px;
+    padding: 0 12px;
+    gap: 8px;
+  }
+  .navbar-brand {
+    font-size: 19px;
+    gap: 8px;
+  }
+  .navbar-brand-logo {
+    width: 32px;
+    height: 32px;
+  }
+  .navbar-nav {
+    gap: 2px;
+  }
+  .navbar-nav a {
+    padding: 0 6px;
+    font-size: 12.5px;
+  }
+  .navbar-user {
+    gap: 6px;
+  }
+  .navbar-user .avatar {
+    width: 32px;
+    height: 32px;
+    font-size: 12.5px;
+  }
+  .navbar-profile-info {
+    max-width: 118px;
+    overflow: hidden;
+  }
+  .navbar-profile-info > div {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .navbar-user .btn-sm {
+    padding: 5px 10px;
+    font-size: 12.5px;
+  }
+}
+
+@media (max-width: 1023px) {
+  .navbar {
+    padding: 0 14px;
     flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0;
     height: auto;
-    min-height: 62px;
+    min-height: 60px;
   }
   .navbar-left {
     height: auto;
-    min-height: 62px;
-    gap: 12px;
+    min-height: 60px;
+    gap: 10px;
+    flex-shrink: 0;
   }
   .navbar-user {
     height: auto;
-    min-height: 62px;
+    min-height: 60px;
     gap: 8px;
+    flex-shrink: 0;
   }
   .navbar .mobile-menu-btn {
     display: inline-flex;
   }
   .navbar-nav {
-    display: none;
+    display: flex;
+    order: 10;
+    flex: 0 0 100%;
     width: 100%;
+    margin-right: 0;
     height: auto;
     flex-direction: column;
     align-items: stretch;
     gap: 4px;
-    padding: 12px 0 16px;
-    border-top: 1px solid var(--color-border-rose);
-    order: 10;
+    max-height: 0;
+    opacity: 0;
+    overflow: hidden;
+    padding: 0;
+    border-top: 1px solid transparent;
+    transform: translateY(-8px);
+    visibility: hidden;
+    pointer-events: none;
+    box-sizing: border-box;
+    transition:
+      max-height 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.24s ease,
+      transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+      padding 0.28s ease,
+      border-color 0.24s ease,
+      visibility 0.34s;
   }
   .navbar.open .navbar-nav,
   .navbar-nav.open {
-    display: flex;
-    animation: fadeInDown 0.2s ease forwards;
+    max-height: 460px;
+    opacity: 1;
+    padding: 10px 0 14px;
+    border-top-color: var(--color-border-rose);
+    transform: translateY(0);
+    visibility: visible;
+    pointer-events: auto;
   }
   .navbar-nav a {
     height: auto;
+    width: 100%;
     justify-content: flex-start;
     padding: 10px 12px;
     border-radius: var(--radius-md);
     border-bottom: none;
     font-size: 15px;
+    white-space: normal;
   }
   .navbar-nav a:hover,
   .navbar-nav a.active {
@@ -560,14 +631,43 @@
     color: var(--color-primary);
     border-bottom: none;
   }
-}
 
-@media (max-width: 1024px) {
   .grid-cols-3 {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .grid-cols-4 {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .split-main-aside {
+    grid-template-columns: 1fr;
+    gap: 20px;
+  }
+}
+
+@media (max-width: 520px) {
+  .navbar {
+    padding: 0 12px;
+  }
+  .navbar-brand {
+    font-size: 18px;
+    gap: 6px;
+  }
+  .navbar-brand-logo {
+    width: 30px;
+    height: 30px;
+  }
+  .navbar-profile-info {
+    display: none;
+  }
+  .navbar-profile-link {
+    padding: 2px;
+  }
+  .navbar-user {
+    gap: 6px;
+  }
+  .navbar-user .btn-sm {
+    padding: 5px 9px;
+    font-size: 12px;
   }
 }
 
@@ -631,42 +731,6 @@
     font-size: 12px;
   }
 
-  /* Camera viewport height constraint */
-  .camera-viewport {
-    height: 300px;
-  }
-
-  /* Auth container single column layout */
-  .auth-container {
-    grid-template-columns: 1fr;
-    max-width: 100%;
-    min-height: auto;
-    border-radius: var(--radius-lg);
-  }
-
-  .auth-banner {
-    padding: 32px 24px;
-  }
-
-  .auth-form-side {
-    padding: 32px 20px;
-  }
-
-  /* Student Hero smaller padding */
-  .student-hero {
-    padding: 24px 18px;
-    margin: 16px 0 24px 0;
-    border-radius: var(--radius-xl);
-  }
-
-  .student-hero-title {
-    font-size: 30px;
-  }
-
-  .student-hero-headline {
-    font-size: 20px;
-  }
-
   /* Page & BTC Content padding */
   .page-content,
   .btc-content {
@@ -701,10 +765,6 @@
     align-items: flex-start;
     gap: 12px;
   }
-
-  .evidence-meta-grid {
-    grid-template-columns: 1fr;
-  }
 }
 
 @media (max-width: 480px) {
@@ -712,13 +772,16 @@
     padding: 10px 20px;
     font-size: 14px;
   }
+}
 
-  .student-hero-title {
-    font-size: 26px;
-  }
-
-  .auth-banner-center h2 {
-    font-size: 28px;
+@media (prefers-reduced-motion: reduce) {
+  .navbar-nav,
+  .hamburger-lines span,
+  .kma-notif-popover,
+  .sidebar,
+  .mobile-overlay {
+    transition: none !important;
+    animation: none !important;
   }
 }
 

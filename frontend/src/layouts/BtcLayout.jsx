@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Suspense, useState } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import LiveClock from '../components/LiveClock.jsx';
 import NotificationPopover from '../components/NotificationPopover.jsx';
@@ -25,6 +25,11 @@ export default function BtcLayout() {
 
   return (
     <div className="layout-btc">
+      <div
+        className={`mobile-overlay${sidebarOpen ? ' open' : ''}`}
+        onClick={() => setSidebarOpen(false)}
+        aria-hidden="true"
+      />
       <aside className={`sidebar${sidebarOpen ? ' open' : ''}`}>
         <div className="sidebar-brand">
           <img
@@ -157,6 +162,30 @@ export default function BtcLayout() {
             </span>
             <span>Thống kê &amp; Báo cáo</span>
           </NavLink>
+
+          <NavLink
+            to="/btc/activity-logs"
+            className={({ isActive }) => `sidebar-link${isActive ? ' active' : ''}`}
+          >
+            <span className="icon">
+              <svg
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <polyline points="14 2 14 8 20 8" />
+                <line x1="16" y1="13" x2="8" y2="13" />
+                <line x1="16" y1="17" x2="8" y2="17" />
+              </svg>
+            </span>
+            <span>Nhật ký hoạt động</span>
+          </NavLink>
         </nav>
 
         <div className="sidebar-footer">
@@ -164,6 +193,7 @@ export default function BtcLayout() {
             to="/btc/account"
             className={({ isActive }) => `sidebar-profile-card${isActive ? ' active' : ''}`}
             title="Xem hồ sơ Ban Tổ Chức"
+            onClick={() => setSidebarOpen(false)}
           >
             <div className="sidebar-profile-avatar">BTC</div>
             <div className="sidebar-profile-info">
@@ -172,11 +202,14 @@ export default function BtcLayout() {
             </div>
           </NavLink>
 
-          <a
-            href="/login"
-            className="sidebar-link"
+          <button
+            type="button"
+            className="sidebar-link sidebar-logout-btn"
             style={{ color: 'rgba(255, 255, 255, 0.82)' }}
-            onClick={handleLogout}
+            onClick={(e) => {
+              setSidebarOpen(false);
+              handleLogout(e);
+            }}
           >
             <span className="icon">
               <svg
@@ -195,7 +228,7 @@ export default function BtcLayout() {
               </svg>
             </span>
             <span>Đăng xuất</span>
-          </a>
+          </button>
         </div>
       </aside>
 
@@ -261,7 +294,25 @@ export default function BtcLayout() {
         </div>
 
         <div className="btc-content">
-          <Outlet />
+          <Suspense
+            fallback={
+              <div
+                style={{
+                  minHeight: '40vh',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  color: 'var(--color-text-muted)',
+                  fontSize: 14,
+                  fontWeight: 600,
+                }}
+              >
+                Đang tải trang...
+              </div>
+            }
+          >
+            <Outlet />
+          </Suspense>
         </div>
       </div>
     </div>

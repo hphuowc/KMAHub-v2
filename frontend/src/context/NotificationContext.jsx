@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useCallback, useEffect } from 'react';
+import { createContext, useContext, useState, useCallback, useEffect, useMemo } from 'react';
 import { KmaApi } from '../core/api.js';
 import { formatRelativeTimeVN } from '../core/dataStore.js';
 import { useAuth } from './AuthContext.jsx';
@@ -13,12 +13,19 @@ const DEFAULT_ROUTE_BY_ROLE = {
 
 export function resolveNotificationRoute(rawRoute, role) {
   const fallback = DEFAULT_ROUTE_BY_ROLE[role] || '/student/home';
-  if (!rawRoute) return fallback;
-  let cleaned = String(rawRoute)
+  if (!rawRoute || typeof rawRoute !== 'string') return fallback;
+  const trimmed = rawRoute.trim();
+  if (!trimmed || /^\/\//.test(trimmed) || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return fallback;
+  }
+  let cleaned = trimmed
     .replace(/^(\.\.\/)+/, '')
     .replace(/\.html(?=\?|$)/, '');
   if (!cleaned.startsWith('/')) {
     cleaned = '/' + cleaned;
+  }
+  if (/^\/\//.test(cleaned)) {
+    return fallback;
   }
   return cleaned;
 }
@@ -40,7 +47,7 @@ export function NotificationProvider({ children }) {
   const [items, setItems] = useState([]);
 
   const refreshNotifications = useCallback(async () => {
-    if (!user?.isAuthenticated) {
+    if (!user?.isAuthenticated || user?.mustChangePassword) {
       setItems([]);
       return;
     }
@@ -52,36 +59,94 @@ export function NotificationProvider({ children }) {
     } catch {
       // Giữ trạng thái hiện tại nếu lỗi mạng tạm thời
     }
-  }, [user?.isAuthenticated, user?.role]);
+  }, [user?.isAuthenticated, user?.role, user?.dbUserId, user?.mustChangePassword]);
 
   useEffect(() => {
     refreshNotifications();
   }, [refreshNotifications]);
 
+  useEffect(() => {
+    if (!user?.isAuthenticated || user?.mustChangePassword) return undefined;
+    const pollId = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refreshNotifications();
+      }
+    }, 60000);
+    return () => clearInterval(pollId);
+  }, [user?.isAuthenticated, user?.mustChangePassword, refreshNotifications]);
+
   const getItems = useCallback(() => items, [items]);
 
-  const markAsRead = useCallback(async (_role, id) => {
-    setItems((prev) => prev.map((i) => (i.id === id ? { ...i, unread: false } : i)));
-    try {
-      await KmaApi.post(`/notifications/${id}/read`);
-    } catch {
-      // Ignore silent failure
-    }
-  }, []);
+  const markAsRead = useCallback(
+    async (idOrRole, maybeId) => {
+      const id = maybeId !== undefined ? maybeId : idOrRole;
+      if (!id) return;
+      setItems((prev) => prev.map((i) => (i.id === id ? { ...i, unread: false } : i)));
+      try {
+        await KmaApi.post(`/notifications/${id}/read`);
+      } catch {
+        await refreshNotifications();
+      }
+    },
+    [refreshNotifications]
+  );
 
   const markAllAsRead = useCallback(async () => {
     setItems((prev) => prev.map((i) => ({ ...i, unread: false })));
     try {
       await KmaApi.post('/notifications/read-all');
     } catch {
-      // Ignore silent failure
+      await refreshNotifications();
     }
-  }, []);
+  }, [refreshNotifications]);
+
+  const deleteNotification = useCallback(
+    async (id) => {
+      if (!id) return false;
+      setItems((prev) => prev.filter((i) => i.id !== id));
+      try {
+        await KmaApi.del(`/notifications/${id}`);
+        return true;
+      } catch {
+        await refreshNotifications();
+        return false;
+      }
+    },
+    [refreshNotifications]
+  );
+
+  const deleteAllNotifications = useCallback(async () => {
+    setItems([]);
+    try {
+      await KmaApi.del('/notifications');
+      return true;
+    } catch {
+      await refreshNotifications();
+      return false;
+    }
+  }, [refreshNotifications]);
+
+  const contextValue = useMemo(
+    () => ({
+      getItems,
+      markAsRead,
+      markAllAsRead,
+      deleteNotification,
+      deleteAllNotifications,
+      refreshNotifications,
+    }),
+    [
+      getItems,
+      markAsRead,
+      markAllAsRead,
+      deleteNotification,
+      deleteAllNotifications,
+      refreshNotifications,
+    ]
+  );
 
   return (
-    <NotificationContext.Provider
-      value={{ getItems, markAsRead, markAllAsRead, refreshNotifications }}
-    >
+    <NotificationContext.Provider value={contextValue}>
       {children}
     </NotificationContext.Provider>
   );

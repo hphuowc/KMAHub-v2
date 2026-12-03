@@ -58,7 +58,7 @@ def extract_client_ip(request: Optional[Request]) -> str:
 
 
 def parse_device_label(user_agent: str) -> str:
-    """Parses raw User-Agent into a concise human-readable `Browser • OS` label."""
+    """Parses raw User-Agent into a concise human-readable `Browser | OS` label."""
     ua = (user_agent or "").strip()
     if not ua:
         return "Thiết bị không xác định"
@@ -100,7 +100,7 @@ def parse_device_label(user_agent: str) -> str:
     else:
         os_name = "Hệ điều hành khác"
 
-    return f"{browser} • {os_name}"
+    return f"{browser} | {os_name}"
 
 
 def record_login_event(

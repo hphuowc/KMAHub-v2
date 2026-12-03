@@ -4,10 +4,18 @@
  * (All data storage lives exclusively in MySQL via FastAPI — zero mock fallbacks.)
  */
 
-import { normalizeVietnamIso } from './config.js';
+import { normalizeVietnamIso, getVietnamDateParts } from './config.js';
 
-const pad = (n) => String(n).padStart(2, '0');
 const SAFE_BANNER_RE = /^(\/uploads\/banners\/[0-9a-f]{32}\.(jpg|png|webp)|\/images\/[a-zA-Z0-9._-]+)$/;
+const VN_WEEKDAYS = {
+  Sun: 'Chủ Nhật',
+  Mon: 'Thứ Hai',
+  Tue: 'Thứ Ba',
+  Wed: 'Thứ Tư',
+  Thu: 'Thứ Năm',
+  Fri: 'Thứ Sáu',
+  Sat: 'Thứ Bảy',
+};
 
 export function getSafeBannerUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
@@ -15,65 +23,59 @@ export function getSafeBannerUrl(rawUrl) {
   return SAFE_BANNER_RE.test(trimmed) ? trimmed : '';
 }
 
-export function parseServerDate(iso) {
+function parseServerDate(iso) {
   if (!iso) return null;
   const d = new Date(normalizeVietnamIso(iso));
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
 export function isSameCalendarDay(aIso, bIso) {
-  const a = parseServerDate(aIso);
-  const b = parseServerDate(bIso);
+  const a = getVietnamDateParts(aIso);
+  const b = getVietnamDateParts(bIso);
   if (!a || !b) return true;
-  return (
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate()
-  );
+  return a.year === b.year && a.month === b.month && a.day === b.day;
 }
 
 export function formatShortDate(iso) {
-  const d = parseServerDate(iso);
-  if (!d) return '—';
-  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()}`;
+  const p = getVietnamDateParts(iso);
+  if (!p) return '—';
+  return `${p.dayStr}/${p.monthStr}/${p.yearStr}`;
 }
 
 export function formatTimeOnly(iso) {
-  const d = parseServerDate(iso);
-  if (!d) return '—';
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const p = getVietnamDateParts(iso);
+  if (!p) return '—';
+  return `${p.hourStr}:${p.minuteStr}`;
 }
 
 export function formatDateTimeVN(iso) {
-  const d = parseServerDate(iso);
-  if (!d) return '—';
-  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const p = getVietnamDateParts(iso);
+  if (!p) return '—';
+  return `${p.dayStr}/${p.monthStr}/${p.yearStr} ${p.hourStr}:${p.minuteStr}`;
 }
 
 export function formatEventTimeRange(startIso, endIso) {
-  const s = parseServerDate(startIso);
+  const s = getVietnamDateParts(startIso);
   if (!s) return 'Sắp diễn ra';
-  const e = parseServerDate(endIso);
-  const datePart = `${pad(s.getDate())}/${pad(s.getMonth() + 1)}/${s.getFullYear()}`;
-  const startClock = `${pad(s.getHours())}:${pad(s.getMinutes())}`;
-  if (!e) return `${datePart} • ${startClock}`;
-  const sameDay =
-    s.getFullYear() === e.getFullYear() &&
-    s.getMonth() === e.getMonth() &&
-    s.getDate() === e.getDate();
-  const endClock = `${pad(e.getHours())}:${pad(e.getMinutes())}`;
+  const e = getVietnamDateParts(endIso);
+  const datePart = `${s.dayStr}/${s.monthStr}/${s.yearStr}`;
+  const startClock = `${s.hourStr}:${s.minuteStr}`;
+  if (!e) return `${datePart} | ${startClock}`;
+  const sameDay = s.year === e.year && s.month === e.month && s.day === e.day;
+  const endClock = `${e.hourStr}:${e.minuteStr}`;
   if (sameDay) {
-    return `${datePart} • ${startClock} - ${endClock}`;
+    return `${datePart} | ${startClock} - ${endClock}`;
   }
-  const endDatePart = `${pad(e.getDate())}/${pad(e.getMonth() + 1)}/${e.getFullYear()}`;
+  const endDatePart = `${e.dayStr}/${e.monthStr}/${e.yearStr}`;
   return `${datePart} ${startClock} - ${endDatePart} ${endClock}`;
 }
 
 export function formatEventDateLabel(startIso) {
-  const d = parseServerDate(startIso);
-  if (!d) return '';
-  const days = ['Chủ Nhật', 'Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy'];
-  return `${days[d.getDay()]}, ${formatShortDate(startIso)}`;
+  const p = getVietnamDateParts(startIso);
+  if (!p) return '';
+  const dayLabel = VN_WEEKDAYS[p.weekday] || '';
+  const dateStr = `${p.dayStr}/${p.monthStr}/${p.yearStr}`;
+  return dayLabel ? `${dayLabel}, ${dateStr}` : dateStr;
 }
 
 export function formatRelativeTimeVN(iso) {
@@ -90,12 +92,10 @@ export function formatRelativeTimeVN(iso) {
 }
 
 export function deriveSemester(iso) {
-  const d = parseServerDate(iso);
-  if (!d) return 'Năm học hiện tại';
-  const m = d.getMonth() + 1;
-  const y = d.getFullYear();
-  if (m >= 8) return `HK1 ${y}-${y + 1}`;
-  return `HK2 ${y - 1}-${y}`;
+  const p = getVietnamDateParts(iso);
+  if (!p) return 'Năm học hiện tại';
+  if (p.month >= 8) return `HK1 ${p.year}-${p.year + 1}`;
+  return `HK2 ${p.year - 1}-${p.year}`;
 }
 
 export function getEventHeaderClass(ev) {
@@ -127,7 +127,7 @@ export function downloadCsv(filename, headers, rows) {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function haversineMeters(lat1, lng1, lat2, lng2) {

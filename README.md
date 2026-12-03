@@ -17,15 +17,15 @@
 - **Hồ sơ cá nhân**: Đồng bộ ảnh xác minh do Admin tải lên làm ảnh đại diện (thumbnail chống răng cưa Lanczos), trạng thái xác minh khuôn mặt (`Đã xác minh` / `Chưa xác minh`), đổi mật khẩu (thu hồi phiên cũ) và đăng xuất tất cả thiết bị.
 
 ### 2. Phân hệ Ban Tổ Chức (`/btc/*`)
-- **Quản lý & Xuất bản sự kiện**: Tạo/chỉnh sửa sự kiện, chọn danh mục (tự đồng bộ khung ĐRL), địa điểm GPS, chế độ điểm danh (`kiosk_qr` / `gps_only`), bật/tắt điểm danh giữa giờ (`midcheck`), đóng/mở đăng ký, và xóa sự kiện an toàn (chặn xóa sự kiện đang diễn ra hoặc đã phát sinh dữ liệu điểm danh/ĐRL).
-- **Màn hình chiếu Kiosk QR toàn màn hình (`/btc/events/:eventId/kiosk`)**: Hiển thị mã QR động 5 giây, đồng hồ đếm ngược, nút mở/đóng nhanh pha điểm danh (`Check-in`, `Giữa giờ`, `Check-out`) và thống kê hội trường thời gian thực.
-- **Giám sát điểm danh & Duyệt bù**: So sánh trực quan 3 ảnh song song (**Ảnh hồ sơ – Ảnh chính diện – Ảnh quay đầu**), duyệt/từ chối ngoại lệ và đơn điểm danh bù, lọc theo pha/trạng thái/tháng/năm, xuất báo cáo CSV/Excel.
+- **Quản lý & Xuất bản sự kiện**: Tạo/chỉnh sửa sự kiện, chọn danh mục (tự đồng bộ khung ĐRL), chọn địa điểm GPS trực quan trên **bản đồ TrackAsia MapLibre** (tìm kiếm địa chỉ & kéo ghim tọa độ), chế độ điểm danh (`kiosk_qr` / `gps_only`), bật/tắt điểm danh giữa giờ (`midcheck`), đóng/mở đăng ký, và xóa sự kiện an toàn (chặn xóa sự kiện đang diễn ra hoặc đã phát sinh dữ liệu điểm danh/ĐRL).
+- **Màn hình chiếu Kiosk QR toàn màn hình (`/btc/events/:eventId/kiosk`)**: Hiển thị mã QR động 5 giây, đồng hồ đếm ngược, nút mở/đóng nhanh pha điểm danh (`Check-in`, `Giữa giờ`, `Check-out` — tự khóa sau khi kết thúc khung điểm danh sự kiện) và thống kê hội trường thời gian thực.
+- **Giám sát điểm danh, Duyệt bù & Nhật ký hoạt động**: So sánh trực quan 3 ảnh song song (**Ảnh hồ sơ – Ảnh chính diện – Ảnh quay đầu**), duyệt/từ chối ngoại lệ và đơn điểm danh bù, theo dõi nhật ký hoạt động sự kiện (Activity Logs), lọc theo pha/trạng thái/tháng/năm, xuất báo cáo CSV/Excel.
 
 ### 3. Phân hệ Quản trị viên (`/admin/*`)
-- **Quản lý tài khoản & Nhập hàng loạt Excel/CSV**: Cấp tài khoản, sửa, đặt lại mật khẩu (bắt buộc đổi khi đăng nhập lần đầu), khóa/mở khóa, xóa; tải file mẫu `.xlsx`/`.csv` và nhập hàng loạt tới 2.000 tài khoản.
+- **Quản lý tài khoản & Nhập hàng loạt Excel/CSV**: Cấp tài khoản, sửa, đặt lại mật khẩu theo chính sách phân vai (**Sinh viên**: mặc định theo MSSV; **Admin & BTC** tạo thủ công/reset: mặc định `123456@`; **nhập hàng loạt Excel/CSV**: sinh mật khẩu tạm ngẫu nhiên — tất cả đều bắt buộc đổi mật khẩu ở lần đăng nhập đầu tiên `must_change_password = True`), khóa/mở khóa, xóa; tải file mẫu `.xlsx`/`.csv` và nhập hàng loạt tới 2.000 tài khoản.
 - **Quản lý ảnh khuôn mặt sinh viên 1:1 & Nhập hàng loạt**: Tải ảnh lẻ hoặc tải hàng loạt nhiều ảnh / thư mục / file `.zip` (tối đa 500MB) đặt tên `<MSSV>.jpg/png/webp` — tự đối chiếu MSSV, kiểm tra khuôn mặt & trích xuất vector ArcFace 512-D, đồng bộ avatar sinh viên và trả báo cáo chi tiết từng tệp.
 - **Giám sát & Hậu kiểm sự kiện toàn trường**: Kiểm tra chi tiết, tạm khóa/mở khóa sự kiện vi phạm (tự chặn BTC chỉnh sửa, cấp QR hay duyệt ĐRL trên sự kiện bị khóa), và xóa sự kiện chưa diễn ra / sự kiện demo chưa có dữ liệu điểm danh.
-- **Danh mục, Địa điểm GPS, Cấu hình AI & Nhật ký hệ thống**: CRUD danh mục ĐRL & tọa độ GPS, cấu hình ngưỡng Face AI (50%–60%) và khung thời gian, theo dõi nhật ký thao tác của cả Admin/BTC/Sinh viên cùng lịch sử phiên đăng nhập toàn hệ thống (lọc vai trò, trạng thái, tháng/năm, tìm kiếm, xuất CSV).
+- **Danh mục, Địa điểm GPS, Cấu hình AI, Home Banner & Nhật ký hoạt động 3 vai trò**: CRUD danh mục ĐRL & tọa độ GPS tích hợp **TrackAsia MapLibre Picker**, cấu hình ngưỡng Face AI (50%–60%) và khung thời gian, quản lý **Banner trang chủ Sinh viên** (tải ảnh bìa tùy chỉnh, chuyển đổi chế độ hiển thị `overlay` / `image_only`, khôi phục mặc định), theo dõi **Nhật ký hoạt động (Activity Logs) cho cả 3 vai trò (Sinh viên / BTC / Admin)** cùng lịch sử phiên đăng nhập toàn hệ thống (lọc vai trò, nhóm hành động, trạng thái, tháng/năm, tìm kiếm, xuất CSV).
 
 ---
 
@@ -33,10 +33,10 @@
 
 | Tầng | Công nghệ chính |
 | :--- | :--- |
-| **Frontend** | React 19, React Router 7 (`React.lazy` code-splitting), Vite 6, `html5-qrcode`, `qrcode`, CSS chuẩn hóa nhận diện KMA |
-| **Backend** | Python 3.12, FastAPI, Uvicorn, SQLAlchemy 2, PyMySQL, Pydantic v2, PyJWT, Passlib (`bcrypt`) |
+| **Frontend** | React 19, React Router 7 (`React.lazy` code-splitting), Vite 6, `maplibre-gl` (TrackAsia Map Picker), `html5-qrcode`, `qrcode`, CSS chuẩn hóa nhận diện KMA |
+| **Backend** | Python 3.12, FastAPI, Uvicorn, SQLAlchemy 2, PyMySQL, Pydantic v2, PyJWT, `bcrypt` trực tiếp |
 | **AI & Xử lý tệp** | `onnxruntime` (CPU), `opencv-python-headless`, `numpy`, Pillow (thumbnail Lanczos), `openpyxl` + `defusedxml` |
-| **Cơ sở dữ liệu** | MySQL 8.0 (`utf8mb4`), 13 bảng ORM chuẩn hóa + composite indexes tối ưu truy vấn |
+| **Cơ sở dữ liệu** | MySQL 8.0 (`utf8mb4`), 16 bảng ORM chuẩn hóa 3NF + composite & media authorization indexes tối ưu truy vấn |
 
 ---
 
@@ -45,10 +45,13 @@
 ```text
 KMA Hub/
 ├── README.md
+├── .gitignore                          # Tự loại trừ .env, ảnh nhạy cảm (faces/evidences/attendance) và seed nội bộ
+├── .gitignore.production.example       # Mẫu .gitignore nghiêm ngặt khi công khai/triển khai Production
 ├── package.json                        # Script chạy đồng bộ dev/build từ thư mục gốc
 ├── start_all.bat                       # Khởi chạy nhanh cả Backend & Frontend trên Windows
 ├── start_backend.bat                   # Khởi chạy nhanh Backend (ưu tiên backend/.venv Python 3.12)
 ├── start_frontend.bat                  # Khởi chạy nhanh Frontend (Vite)
+├── start_mobile_https.bat              # Khởi chạy chế độ HTTPS LAN để test Camera & GPS trực tiếp trên điện thoại
 ├── scripts/
 │   └── dev.mjs                         # Bộ điều phối chạy song song Backend + Frontend
 │
@@ -62,11 +65,11 @@ KMA Hub/
 │       ├── context/                    # AuthContext, NotificationContext, FeedbackContext
 │       ├── routes/AppRouter.jsx        # Phân tuyến 3 vai trò + React.lazy code-splitting
 │       ├── layouts/                    # StudentLayout, BtcLayout, AdminLayout
-│       ├── components/                 # Modal, Pagination, ProtectedImage, NotificationPopover, MonthYearFilter...
+│       ├── components/                 # Modal, Pagination, ProtectedImage, TrackAsiaMapPicker, NotificationPopover, MonthYearFilter...
 │       ├── styles/                     # base.css, components.css, layouts.css, pages.css
 │       └── pages/
 │           ├── auth/                   # LoginPage
-│           ├── common/                 # AccountInfoPage, ForbiddenPage, NotFoundPage
+│           ├── common/                 # AccountInfoPage, ActivityLogsPage, ForbiddenPage, NotFoundPage
 │           ├── student/                # Home, MyEvents, EventDetail, Attendance, History, Makeup
 │           ├── btc/                    # Dashboard, Events, EventCreate, Registrants, Attendance, KioskQr, Reports
 │           └── admin/                  # Dashboard, Users, Events, Categories, Locations, AuditLogs, System
@@ -79,19 +82,20 @@ KMA Hub/
 │   ├── scripts/
 │   │   ├── download_models.py          # Tải tự động 3 mô hình ONNX chính thức
 │   │   ├── migrate_kiosk_liveness.py   # Migration không mất dữ liệu cho Kiosk QR, Liveness & attempt_count
-│   │   ├── migrate_audit_login_history.py # Migration bảng login_history & mở rộng audit_logs
-│   │   └── migrate_indexes_perf.py     # Migration bổ sung composite indexes MySQL
+│   │   ├── migrate_audit_login_history.py # Migration bảng login_history & cột audit_logs.event_id (FK + index)
+│   │   └── migrate_indexes_perf.py     # Migration bổ sung composite & media authorization indexes MySQL
 │   └── app/
-│       ├── main.py                     # Khởi tạo FastAPI, CORS, ASGI streaming body-size guard & security headers
+│       ├── main.py                     # Khởi tạo FastAPI, CORS, ASGI streaming body-size guard (DB pre-auth) & security headers
 │       ├── core/                       # config.py, database.py, security.py, dependencies.py, time_utils.py
-│       ├── models/models.py            # Khai báo 13 bảng SQLAlchemy ORM
+│       ├── models/models.py            # Khai báo 16 bảng SQLAlchemy ORM
 │       ├── schemas/schemas.py          # Pydantic request/response schemas
 │       ├── routers/                    # auth, events, attendance, makeup, btc, admin, notifications, media
 │       └── services/                   # face_ai, kiosk_qr, gps_geofence, time_engine, uploads, event_helpers, login_history_service, system_config_service
 │
 ├── database/
-│   ├── schema.sql                      # Script khởi tạo cấu trúc bảng MySQL
-│   └── seed_data.sql                   # Dữ liệu mẫu ban đầu
+│   ├── schema.sql                      # Script khởi tạo cấu trúc 16 bảng MySQL
+│   ├── seed_data_public_clean.sql      # Dữ liệu mẫu sạch công khai (KHÔNG chứa PII/sinh trắc học thật, bắt buộc đổi MK)
+│   └── seed_data.sql                   # (Tùy chọn cục bộ, đã gitignore) Dữ liệu demo nội bộ
 │
 └── docs/                               # Tài liệu thiết kế, ERD & API contract
 ```
@@ -100,11 +104,11 @@ KMA Hub/
 
 ## Cơ chế Bảo mật & Tối ưu đã tích hợp
 
-- **Xác thực & Phiên làm việc**: JWT kèm `token_version` (thu hồi phiên tức thì khi đổi mật khẩu hoặc bấm đăng xuất tất cả thiết bị); chặn cứng phía Backend (`HTTP 403`) với tài khoản chưa đổi mật khẩu mặc định (`must_change_password = True`).
+- **Xác thực & Phiên làm việc**: JWT kèm `token_version` (thu hồi phiên tức thì khi đổi/reset mật khẩu, khóa, hạ quyền hoặc đăng xuất tất cả thiết bị); chặn cứng phía Backend (`HTTP 403`) với tài khoản chưa đổi mật khẩu mặc định (`must_change_password = True`), kể cả quyền truy cập `/api/media/*` (chỉ cho phép xem ảnh khuôn mặt của chính mình).
 - **Chống brute-force & giả mạo IP**: Giới hạn thử sai theo IP, `(IP, tài khoản)` và độc lập theo từng tài khoản; chỉ đọc `X-Forwarded-For` khi peer IP nằm trong danh sách `TRUSTED_PROXY_IPS`.
-- **Chống DoS & Tấn công tệp tin**: Middleware ASGI đếm byte theo luồng (chặn cả `Transfer-Encoding: chunked` vượt ngưỡng); kiểm tra magic bytes & chặn ảnh decompression bomb (`<= 16MP`, `<= 4096×4096px`); giải nén `.zip` qua file tạm trên đĩa, lọc MSSV trước khi giải nén và cộng dồn dung lượng giải nén thực tế; cài `defusedxml` bảo vệ `openpyxl`; đẩy băm `bcrypt` hàng loạt & ONNX sang `run_in_threadpool`.
-- **Chống gian lận điểm danh**: Nonce 1 lần dùng bắt buộc cho cả `kiosk_qr` và `gps_only`; tăng `attempt_count` và chốt `consumed_at` nguyên tử kèm khóa hàng `EventRegistration` chống race condition; kiểm tra hướng quay đầu có dấu `TRÁI`/`PHẢI`; phục vụ ảnh nhạy cảm qua `/api/media/{category}/{filename}` có kiểm tra RBAC trước kiểm tra tồn tại tệp.
-- **Hiệu năng**: Batch serialization khử truy vấn N+1 (`serialize_events_batch`), SQL `GROUP BY` + smart polling cho Kiosk QR, `deferred()` cho cột vector JSON trên bảng `users`, bộ nhớ đệm LRU cho vector khuôn mặt, và `React.lazy()` code-splitting (chunk JS khởi tạo chỉ ~299 KB / ~95 KB gzip).
+- **Chống DoS & Tấn công tệp tin**: Middleware ASGI đếm byte theo luồng (chặn cả `Transfer-Encoding: chunked` vượt ngưỡng) và xác thực trạng thái tài khoản/JWT `token_version` trực tiếp từ MySQL trước khi mở hạn mức tải lên >64KB; kiểm tra magic bytes & chặn ảnh decompression bomb (`<= 16MP`, `<= 4096×4096px`); giải nén `.zip` qua file tạm trên đĩa, lọc MSSV trước khi giải nén và cộng dồn dung lượng giải nén thực tế; cài `defusedxml` bảo vệ `openpyxl`; đẩy băm `bcrypt` hàng loạt & ONNX sang `run_in_threadpool`.
+- **Chống gian lận điểm danh**: Nonce 1 lần dùng bắt buộc cho cả `kiosk_qr` và `gps_only`; kiểm tra hợp lệ ảnh tải lên trước khi trừ lượt thử (`attempt_count`), đồng bộ `remaining_attempts` chính xác khi làm mới phiên; chốt `consumed_at` nguyên tử kèm khóa hàng `EventRegistration` chống race condition; khóa quyền BTC mở lại phiên/cấp QR sau khi sự kiện kết thúc khung điểm danh; kiểm tra hướng quay đầu có dấu `TRÁI`/`PHẢI`; phục vụ ảnh nhạy cảm qua `/api/media/{category}/{filename}` có kiểm tra RBAC trước kiểm tra tồn tại tệp.
+- **Hiệu năng**: Batch serialization khử truy vấn N+1 (`serialize_events_batch`), SQL `GROUP BY` + smart polling cho Kiosk QR, 4 index chuyên dụng cho đường dẫn ảnh bảo mật (`student_face_profiles.image_url`, `attendances.captured_image_url`, `attendances.frame2_image_url`, `makeup_evidences.image_url`), `deferred()` cho cột vector JSON trên bảng `users`, bộ nhớ đệm LRU cho vector khuôn mặt, và `React.lazy()` code-splitting.
 
 ---
 
@@ -116,11 +120,12 @@ KMA Hub/
 - **Node.js 18+** & `npm`
 
 ### Bước 1 — Khởi tạo Cơ sở dữ liệu MySQL
-Mở MySQL client và chạy lần lượt 2 file khởi tạo:
+Mở MySQL client và chạy lần lượt file cấu trúc bảng và file dữ liệu mẫu công khai sạch:
 ```sql
 SOURCE database/schema.sql;
-SOURCE database/seed_data.sql;
+SOURCE database/seed_data_public_clean.sql;
 ```
+*(Nếu chạy bản demo nội bộ cục bộ có sẵn file `database/seed_data.sql`, có thể nạp thay thế cho `seed_data_public_clean.sql`.)*
 
 ### Bước 2 — Cài đặt Backend, cấu hình `.env` & tải mô hình AI ONNX
 ```bash
@@ -166,7 +171,7 @@ npm install
   ```bash
   npm run dev
   ```
-  *(Hoặc nhấp đúp `start_all.bat` trên Windows.)*
+  *(Hoặc nhấp đúp `start_all.bat` trên Windows. Để thử Camera & GPS trên điện thoại qua LAN, dùng `start_mobile_https.bat`.)*
 - **Cách 2 (Chạy riêng từng dịch vụ):**
   - Backend: `cd backend && .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload`
   - Frontend: `cd frontend && npm run dev`
@@ -189,11 +194,11 @@ Tải trực tiếp file mẫu chuẩn ngay tại giao diện **Quản lý tài 
 
 | Cột | Nội dung | Ghi chú |
 | :---: | :--- | :--- |
-| **A** | `MSSV / Tên đăng nhập` | Bắt buộc. Tự tạo email `<mssv>@actvn.edu.vn` và mật khẩu mặc định trùng MSSV (ép đổi ở lần đăng nhập đầu). |
+| **A** | `MSSV / Tên đăng nhập` | Bắt buộc. Tự tạo email `<mssv>@actvn.edu.vn` và sinh mật khẩu tạm ngẫu nhiên (trả danh sách `created_credentials` cho Admin, bắt buộc đổi ở lần đăng nhập đầu). |
 | **B** | `Họ và tên` | Bắt buộc. |
 | **C** | `Lớp niên chế` | Ví dụ: `CT9A`, `AT20B`. |
 | **D** | `Khoa / Đơn vị` | Ví dụ: `An toàn thông tin`, `Công nghệ thông tin`, `Điện tử viễn thông`. |
-| **E** | `Vai trò` | Tùy chọn (`student`, `btc`, `admin`; bỏ trống mặc định là `student`). |
+| **E** | `Vai trò` | Tùy chọn (`student` hoặc `btc`; bỏ trống mặc định là `student`; không cho tạo `admin` qua nhập hàng loạt). |
 
 ### 2. Tải ảnh khuôn mặt sinh viên hàng loạt
 - Đặt tên từng file ảnh trùng với **Mã sinh viên** (không phân biệt hoa/thường), ví dụ: `CT090236.jpg`, `AT180123.png`, `DT070011.webp`.
@@ -201,17 +206,21 @@ Tải trực tiếp file mẫu chuẩn ngay tại giao diện **Quản lý tài 
 
 ---
 
-## Tài khoản mẫu & Lưu ý Triển khai Production
+## Chính sách Mật khẩu Mặc định & Lưu ý Triển khai Production
 
-### Tài khoản mẫu mặc định (dữ liệu seed)
-| Vai trò | Tên đăng nhập | Mật khẩu |
-| :--- | :--- | :---: |
-| **Quản trị viên (Admin)** | `admin` *(hoặc `admin@actvn.edu.vn`)* | `123456` |
-| **Ban Tổ Chức (BTC)** | `btc_doantruong` *(hoặc `btc_doantruong@actvn.edu.vn`)* | `123456` |
-| **Sinh viên** | Mã sinh viên (ví dụ `CT090236`) | Theo dữ liệu seed / MSSV |
+### Chính sách cấp/đặt lại mật khẩu thủ công (Admin)
+| Vai trò | Khi tạo thủ công (bỏ trống MK) hoặc Reset MK | Yêu cầu đăng nhập đầu tiên |
+| :--- | :--- | :--- |
+| **Sinh viên (`student`)** | Trùng **Mã sinh viên** (ví dụ `AT180123`) | Bắt buộc đổi mật khẩu (`must_change_password = True`) |
+| **Ban Tổ Chức (`btc`)** | Mặc định `123456@` | Bắt buộc đổi mật khẩu (`must_change_password = True`) |
+| **Quản trị viên (`admin`)** | Mặc định `123456@` | Bắt buộc đổi mật khẩu (`must_change_password = True`) |
+
+### Tài khoản mẫu trong `database/seed_data_public_clean.sql`
+Tất cả 5 tài khoản mẫu sạch (`admin`, `btc_doantruong`, `clb_ai_kma`, `sv_demo_01`, `sv_demo_02`) đều có `must_change_password = 1` và mật khẩu khởi tạo ghi rõ ở phần đầu file `database/seed_data_public_clean.sql`.
 
 ### Checklist trước khi triển khai Production
 1. Đặt `APP_ENV=production` trong `backend/.env` (tự động tắt `/api/docs`, `/api/redoc`, `/api/openapi.json`).
 2. Dùng `JWT_SECRET` ngẫu nhiên tối thiểu 32 ký tự và đổi toàn bộ mật khẩu tài khoản mẫu.
 3. Cấu hình chính xác `CORS_ORIGINS` theo domain thật (tuyệt đối không dùng `*`) và khai báo `TRUSTED_PROXY_IPS` nếu chạy sau Nginx/Caddy (kèm HTTPS/TLS bắt buộc để trình duyệt cấp quyền Camera & GPS trên điện thoại).
 4. Giữ `ALLOW_DEMO_FACE_AUTO_PASS=false`; cân nhắc bật `BLOCK_DESKTOP_ATTENDANCE=true` nếu muốn chỉ cho phép điểm danh từ thiết bị di động.
+5. Kiểm tra `.gitignore` / `.gitignore.production.example` để đảm bảo không đẩy `database/seed_data.sql` hay ảnh nhạy cảm (`faces/`, `evidences/`, `attendance/`) lên kho mã nguồn công khai.

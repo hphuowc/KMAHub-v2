@@ -2,19 +2,61 @@ import { useState, useEffect } from 'react';
 import { KmaApi, isProtectedMediaUrl } from '../core/api.js';
 
 const MAX_BLOB_CACHE = 120;
+let _cacheEpoch = 0;
 const _blobUrlCache = new Map(); // cacheKey -> objectUrl
+const _activeRefs = new Map(); // cacheKey -> active mounted ref count
 const _inFlightFetches = new Map(); // cacheKey -> Promise<string>
+const _inFlightControllers = new Map(); // cacheKey -> AbortController
+
+function safeRevoke(url) {
+  if (!url) return;
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+    // ignore revoke errors
+  }
+}
 
 export function clearProtectedImageCache() {
-  for (const url of _blobUrlCache.values()) {
+  _cacheEpoch += 1;
+  for (const controller of _inFlightControllers.values()) {
     try {
-      URL.revokeObjectURL(url);
+      controller.abort();
     } catch {
-      // ignore revoke errors
+      // ignore abort errors
     }
   }
-  _blobUrlCache.clear();
+  _inFlightControllers.clear();
   _inFlightFetches.clear();
+  for (const url of _blobUrlCache.values()) {
+    safeRevoke(url);
+  }
+  _blobUrlCache.clear();
+  _activeRefs.clear();
+}
+
+function retainKey(cacheKey) {
+  _activeRefs.set(cacheKey, (_activeRefs.get(cacheKey) || 0) + 1);
+}
+
+function releaseKey(cacheKey) {
+  const next = (_activeRefs.get(cacheKey) || 0) - 1;
+  if (next <= 0) {
+    _activeRefs.delete(cacheKey);
+  } else {
+    _activeRefs.set(cacheKey, next);
+  }
+}
+
+function evictUnmountedLru() {
+  if (_blobUrlCache.size < MAX_BLOB_CACHE) return;
+  for (const [key, url] of _blobUrlCache.entries()) {
+    if ((_activeRefs.get(key) || 0) === 0) {
+      _blobUrlCache.delete(key);
+      safeRevoke(url);
+      if (_blobUrlCache.size < MAX_BLOB_CACHE) break;
+    }
+  }
 }
 
 function getCachedProtectedUrl(src, thumbSize) {
@@ -30,28 +72,28 @@ function getCachedProtectedUrl(src, thumbSize) {
     return _inFlightFetches.get(cacheKey);
   }
 
-  const promise = KmaApi.fetchProtectedBlob(src, undefined, thumbSize)
+  const fetchEpoch = _cacheEpoch;
+  const controller = new AbortController();
+  _inFlightControllers.set(cacheKey, controller);
+
+  const promise = KmaApi.fetchProtectedBlob(src, controller.signal, thumbSize)
     .then((blob) => {
       const objectUrl = URL.createObjectURL(blob);
-      if (_blobUrlCache.size >= MAX_BLOB_CACHE) {
-        const oldestKey = _blobUrlCache.keys().next().value;
-        if (oldestKey !== undefined) {
-          const oldUrl = _blobUrlCache.get(oldestKey);
-          _blobUrlCache.delete(oldestKey);
-          if (oldUrl) {
-            try {
-              URL.revokeObjectURL(oldUrl);
-            } catch {
-              // ignore
-            }
-          }
-        }
+      if (fetchEpoch !== _cacheEpoch) {
+        safeRevoke(objectUrl);
+        throw new Error('Stale protected image fetch discarded');
       }
+      evictUnmountedLru();
       _blobUrlCache.set(cacheKey, objectUrl);
       return objectUrl;
     })
     .finally(() => {
-      _inFlightFetches.delete(cacheKey);
+      if (_inFlightControllers.get(cacheKey) === controller) {
+        _inFlightControllers.delete(cacheKey);
+      }
+      if (_inFlightFetches.get(cacheKey) === promise) {
+        _inFlightFetches.delete(cacheKey);
+      }
     });
 
   _inFlightFetches.set(cacheKey, promise);
@@ -61,7 +103,7 @@ function getCachedProtectedUrl(src, thumbSize) {
 /**
  * Renders images that may live behind `/api/media/...` (SEC-03) by fetching
  * with the current Bearer JWT and caching scoped Blob URLs (never leaking tokens in URLs,
- * and avoiding StrictMode double-mount abort noise).
+ * guarded by cacheEpoch against stale cross-account leaks, and ref-counted against premature eviction).
  */
 export default function ProtectedImage({
   src,
@@ -91,10 +133,14 @@ export default function ProtectedImage({
     }
 
     const cacheKey = `${src}|${thumbSize ?? ''}`;
+    retainKey(cacheKey);
+
     const existing = _blobUrlCache.get(cacheKey);
     if (existing) {
       setResolvedUrl(existing);
-      return undefined;
+      return () => {
+        releaseKey(cacheKey);
+      };
     }
 
     let cancelled = false;
@@ -108,6 +154,7 @@ export default function ProtectedImage({
 
     return () => {
       cancelled = true;
+      releaseKey(cacheKey);
     };
   }, [src, thumbSize]);
 

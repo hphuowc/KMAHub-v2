@@ -10,7 +10,7 @@ function getBaseUrl() {
 
 function getAuthHeaders(extraHeaders = {}) {
   const tokenKey = KMA_CONFIG.STORAGE_KEYS.TOKEN || 'kma_access_token';
-  const token = localStorage.getItem(tokenKey) || sessionStorage.getItem(tokenKey);
+  const token = sessionStorage.getItem(tokenKey) || localStorage.getItem(tokenKey);
   const headers = { ...extraHeaders };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
@@ -18,7 +18,7 @@ function getAuthHeaders(extraHeaders = {}) {
   return headers;
 }
 
-export function normalizeProtectedMediaUrl(rawUrl) {
+function normalizeProtectedMediaUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
   const trimmed = rawUrl.trim();
   if (trimmed.startsWith('/api/media/')) {
@@ -34,6 +34,58 @@ export function normalizeProtectedMediaUrl(rawUrl) {
 export function isProtectedMediaUrl(rawUrl) {
   const norm = normalizeProtectedMediaUrl(rawUrl);
   return norm.startsWith('/api/media/');
+}
+
+function isSafeExternalOrRelativeUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  return /^\/(?!\/)/.test(trimmed) || /^https?:\/\//i.test(trimmed);
+}
+
+function extractErrorMessage(data, fallback) {
+  if (!data) return fallback;
+  const raw = data.detail !== undefined ? data.detail : data.message;
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  if (Array.isArray(raw)) {
+    const parts = raw
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (item && typeof item === 'object') {
+          const msg = item.msg || item.message || '';
+          const loc = Array.isArray(item.loc)
+            ? item.loc.filter((seg) => seg !== 'body' && seg !== 'query').join('.')
+            : '';
+          if (loc && msg) return `${loc}: ${msg}`;
+          return msg;
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join('; ');
+  }
+  if (raw && typeof raw === 'object') {
+    if (typeof raw.message === 'string' && raw.message.trim()) return raw.message.trim();
+    if (typeof raw.detail === 'string' && raw.detail.trim()) return raw.detail.trim();
+  }
+  return fallback;
+}
+
+function dispatchAuthStatusEvents(status, endpoint, msg) {
+  if (typeof window === 'undefined') return;
+  if (status === 401 && !String(endpoint || '').startsWith('/auth/login')) {
+    window.dispatchEvent(new CustomEvent('kma:unauthorized'));
+    return;
+  }
+  if (status === 403) {
+    const lower = String(msg || '').toLowerCase();
+    if (
+      lower.includes('must_change_password') ||
+      lower.includes('đổi mật khẩu') ||
+      lower.includes('mật khẩu mặc định')
+    ) {
+      window.dispatchEvent(new CustomEvent('kma:must-change-pw'));
+    }
+  }
 }
 
 function resolveMediaFetchUrl(normUrl) {
@@ -53,9 +105,12 @@ async function request(endpoint, options = {}) {
 
   const data = await response.json().catch(() => null);
   if (!response.ok) {
-    const msg =
-      (data && (data.detail || data.message)) || `Lỗi kết nối máy chủ (${response.status})`;
-    throw new Error(msg);
+    const msg = extractErrorMessage(data, `Lỗi kết nối máy chủ (${response.status})`);
+    dispatchAuthStatusEvents(response.status, endpoint, msg);
+    const err = new Error(msg);
+    err.status = response.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }
@@ -86,7 +141,11 @@ export const KmaApi = {
     });
     if (!response.ok) {
       const data = await response.json().catch(() => null);
-      throw new Error((data && (data.detail || data.message)) || `Không thể tải tệp (${response.status}).`);
+      const msg = extractErrorMessage(data, `Không thể tải tệp (${response.status}).`);
+      dispatchAuthStatusEvents(response.status, endpoint, msg);
+      const err = new Error(msg);
+      err.status = response.status;
+      throw err;
     }
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
@@ -110,20 +169,55 @@ export const KmaApi = {
       signal,
     });
     if (!response.ok) {
-      throw new Error(`Không thể tải ảnh bảo mật (${response.status}).`);
+      if (response.status === 401) {
+        dispatchAuthStatusEvents(response.status, norm, '');
+      }
+      const err = new Error(`Không thể tải ảnh bảo mật (${response.status}).`);
+      err.status = response.status;
+      throw err;
     }
     return response.blob();
   },
   async openProtectedMedia(rawUrl) {
-    if (!rawUrl) return;
-    if (!isProtectedMediaUrl(rawUrl)) {
-      window.open(rawUrl, '_blank', 'noopener,noreferrer');
+    if (!rawUrl || typeof rawUrl !== 'string') return;
+    const trimmed = rawUrl.trim();
+    if (!isProtectedMediaUrl(trimmed)) {
+      if (!isSafeExternalOrRelativeUrl(trimmed)) {
+        throw new Error('Đường dẫn tài nguyên không hợp lệ hoặc không an toàn.');
+      }
+      window.open(trimmed, '_blank', 'noopener,noreferrer');
       return;
     }
-    const blob = await KmaApi.fetchProtectedBlob(rawUrl);
-    const objectUrl = URL.createObjectURL(blob);
-    window.open(objectUrl, '_blank', 'noopener,noreferrer');
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+    // Open blank tab synchronously without 'noopener' feature string (which forces null return per HTML spec)
+    const popup = window.open('', '_blank');
+    if (popup) {
+      try {
+        popup.opener = null;
+      } catch {
+        // ignore cross-context restriction
+      }
+    }
+    try {
+      const blob = await KmaApi.fetchProtectedBlob(trimmed);
+      const objectUrl = URL.createObjectURL(blob);
+      if (popup && !popup.closed) {
+        popup.location.replace(objectUrl);
+      } else {
+        const a = document.createElement('a');
+        a.href = objectUrl;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      }
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
+    } catch (err) {
+      if (popup && !popup.closed) {
+        popup.close();
+      }
+      throw err;
+    }
   },
 };
 
