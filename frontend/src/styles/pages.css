@@ -232,7 +232,7 @@
   background: linear-gradient(130deg, #6E1115 0%, #9B1B1E 100%);
   border-radius: var(--radius-lg);
   padding: 56px 48px;
-  margin: 20px 0 32px 0;
+  margin: 0 0 28px 0;
   position: relative;
   overflow: hidden;
   border: 1px solid #6E1115;
@@ -340,7 +340,7 @@
   position: relative;
   border-radius: var(--radius-lg);
   padding: 56px 48px;
-  margin: 20px 0 32px 0;
+  margin: 0 0 28px 0;
   overflow: hidden;
   border: 1px solid var(--color-border);
   background-color: var(--color-sidebar);
@@ -386,7 +386,7 @@
 .student-hero-image-only {
   position: relative;
   border-radius: var(--radius-lg);
-  margin: 20px 0 36px 0;
+  margin: 0 0 28px 0;
   overflow: hidden;
   border: 1px solid var(--color-border);
   background-color: var(--color-bg-muted);
@@ -426,6 +426,43 @@
 
 .filter-scroll::-webkit-scrollbar {
   display: none;
+}
+
+.student-events-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 20px;
+}
+
+.student-home-aside {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  position: sticky;
+  top: 76px;
+}
+
+.student-aside-event-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.student-aside-event-item:first-child {
+  padding-top: 0;
+}
+
+.student-aside-event-item:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+@media (max-width: 1023px) {
+  .student-home-aside {
+    position: static;
+  }
 }
 
 .custom-card-header {
