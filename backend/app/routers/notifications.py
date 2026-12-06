@@ -19,10 +19,13 @@ router = APIRouter(prefix="/notifications", tags=["Notifications"])
 
 
 def _user_notif_scope(current_user: User):
+    broadcast_base = Notification.user_id.is_(None)
+    if current_user.created_at is not None:
+        broadcast_base = and_(broadcast_base, Notification.created_at >= current_user.created_at)
     return or_(
         Notification.user_id == current_user.id,
-        and_(Notification.user_id.is_(None), Notification.target_role == current_user.role),
-        and_(Notification.user_id.is_(None), Notification.target_role == "all"),
+        and_(broadcast_base, Notification.target_role == current_user.role),
+        and_(broadcast_base, Notification.target_role == "all"),
     )
 
 

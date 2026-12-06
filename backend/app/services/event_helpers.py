@@ -147,6 +147,10 @@ def perform_event_deletion(
                 Notification.link.like(f"%?event={escaped_id}&%", escape="\\"),
                 Notification.link.like(f"%&event={escaped_id}", escape="\\"),
                 Notification.link.like(f"%&event={escaped_id}&%", escape="\\"),
+                Notification.link.like(f"%?eventId={escaped_id}", escape="\\"),
+                Notification.link.like(f"%?eventId={escaped_id}&%", escape="\\"),
+                Notification.link.like(f"%&eventId={escaped_id}", escape="\\"),
+                Notification.link.like(f"%&eventId={escaped_id}&%", escape="\\"),
             )
         )
         .all()

@@ -317,7 +317,7 @@ async def submit_makeup_request(
                 title="Yêu cầu điểm danh bù mới",
                 content=f"Sinh viên {current_user.student_code or current_user.full_name} gửi đơn xin bù cho \"{event.title}\".",
                 type="warning",
-                link=f"/btc/attendance?event={event.id}",
+                link=f"/btc/attendance?eventId={event.id}",
                 created_at=now,
             )
         )

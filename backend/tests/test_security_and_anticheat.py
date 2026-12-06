@@ -630,5 +630,41 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
             )
 
 
+    # ------------------------------------------------------------------
+    # Notifications: newly created BTC accounts never inherit older broadcasts
+    # ------------------------------------------------------------------
+    def test_new_btc_account_does_not_receive_older_broadcast_notifications(self):
+        old_broadcast = Notification(
+            user_id=None,
+            target_role="btc",
+            title="Thông báo cũ trước khi tạo tài khoản",
+            content="Không được hiển thị cho BTC mới tạo sau thời điểm này.",
+            type="warning",
+            link="/btc/attendance",
+            created_at=vn_now() - timedelta(days=2),
+        )
+        self.db.add(old_broadcast)
+        self.db.commit()
+        self.db.refresh(old_broadcast)
+        try:
+            new_btc = self._create_temp_user(
+                "btc",
+                f"btc_new_{self.tag}",
+                get_password_hash(self.pw_plain),
+            )
+            new_btc.created_at = vn_now()
+            self.db.commit()
+
+            r = self.client.get("/api/notifications", headers=_auth_header(new_btc))
+            self.assertEqual(r.status_code, 200)
+            ids = [item["id"] for item in r.json()]
+            self.assertNotIn(old_broadcast.id, ids)
+        finally:
+            self.db.query(Notification).filter(Notification.id == old_broadcast.id).delete(
+                synchronize_session=False
+            )
+            self.db.commit()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
