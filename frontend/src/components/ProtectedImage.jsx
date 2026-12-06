@@ -1,5 +1,18 @@
 import { useState, useEffect } from 'react';
 import { KmaApi, isProtectedMediaUrl } from '../core/api.js';
+import { KMA_CONFIG } from '../core/config.js';
+
+function resolveNonProtectedSrc(rawSrc) {
+  if (!rawSrc || typeof rawSrc !== 'string') return '';
+  const trimmed = rawSrc.trim();
+  if (trimmed.startsWith('/uploads/')) {
+    const apiBase = (KMA_CONFIG.API_BASE_URL || '/api').trim();
+    if (apiBase && apiBase !== '/api' && /^https?:\/\//i.test(apiBase)) {
+      return `${apiBase.replace(/\/api\/?$/, '')}${trimmed}`;
+    }
+  }
+  return trimmed;
+}
 
 const MAX_BLOB_CACHE = 120;
 let _cacheEpoch = 0;
@@ -116,7 +129,7 @@ export default function ProtectedImage({
 }) {
   const [resolvedUrl, setResolvedUrl] = useState(() => {
     if (!src) return '';
-    if (!isProtectedMediaUrl(src)) return src;
+    if (!isProtectedMediaUrl(src)) return resolveNonProtectedSrc(src);
     return _blobUrlCache.get(`${src}|${thumbSize ?? ''}`) || '';
   });
   const [failed, setFailed] = useState(false);
@@ -128,7 +141,7 @@ export default function ProtectedImage({
       return undefined;
     }
     if (!isProtectedMediaUrl(src)) {
-      setResolvedUrl(src);
+      setResolvedUrl(resolveNonProtectedSrc(src));
       return undefined;
     }
 

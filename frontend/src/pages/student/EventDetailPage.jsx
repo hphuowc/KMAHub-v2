@@ -6,7 +6,7 @@ import {
   formatEventDateLabel,
   formatTimeOnly,
   isSameCalendarDay,
-  getSafeBannerUrl,
+  resolvePublicBannerSrc,
 } from '../../core/dataStore.js';
 import {
   isManualPhaseActive,
@@ -113,7 +113,7 @@ export default function EventDetailPage() {
   const secondaryDateLine = sameDay
     ? formatEventDateLabel(ev.start_time)
     : `${formatEventDateLabel(ev.start_time)} → ${formatEventDateLabel(ev.end_time)}`;
-  const safeBanner = getSafeBannerUrl(ev.banner_url);
+  const safeBanner = resolvePublicBannerSrc(ev.banner_url);
 
   const handleCheckin = () => {
     if (isRegistered) {

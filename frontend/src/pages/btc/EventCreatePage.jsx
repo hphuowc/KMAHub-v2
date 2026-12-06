@@ -2,7 +2,7 @@ import { lazy, Suspense, useState, useEffect, useCallback } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import { normalizeVietnamIso } from '../../core/config.js';
-import { getSafeBannerUrl } from '../../core/dataStore.js';
+import { getSafeBannerUrl, resolvePublicBannerSrc } from '../../core/dataStore.js';
 import { broadcastEventsChanged } from '../../core/listUtils.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import BtcEventContextBar from '../../components/BtcEventContextBar.jsx';
@@ -563,10 +563,10 @@ export default function EventCreatePage() {
                     onChange={handleBannerUpload}
                   />
                 </label>
-                {getSafeBannerUrl(bannerUrl) && (
+                {resolvePublicBannerSrc(bannerUrl) && (
                   <>
                     <img
-                      src={getSafeBannerUrl(bannerUrl)}
+                      src={resolvePublicBannerSrc(bannerUrl)}
                       alt="Xem trước ảnh bìa sự kiện"
                       style={{
                         width: 120,

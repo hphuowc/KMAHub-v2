@@ -4,7 +4,7 @@
  * (All data storage lives exclusively in MySQL via FastAPI — zero mock fallbacks.)
  */
 
-import { normalizeVietnamIso, getVietnamDateParts } from './config.js';
+import { KMA_CONFIG, normalizeVietnamIso, getVietnamDateParts } from './config.js';
 
 const SAFE_BANNER_RE = /^(\/uploads\/banners\/[0-9a-f]{32}\.(jpg|png|webp)|\/images\/[a-zA-Z0-9._-]+)$/;
 const VN_WEEKDAYS = {
@@ -21,6 +21,18 @@ export function getSafeBannerUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
   const trimmed = rawUrl.trim();
   return SAFE_BANNER_RE.test(trimmed) ? trimmed : '';
+}
+
+export function resolvePublicBannerSrc(rawUrl) {
+  const safe = getSafeBannerUrl(rawUrl);
+  if (!safe) return '';
+  if (safe.startsWith('/uploads/')) {
+    const apiBase = (KMA_CONFIG.API_BASE_URL || '/api').trim();
+    if (apiBase && apiBase !== '/api' && /^https?:\/\//i.test(apiBase)) {
+      return `${apiBase.replace(/\/api\/?$/, '')}${safe}`;
+    }
+  }
+  return safe;
 }
 
 function parseServerDate(iso) {

@@ -4,6 +4,7 @@
   "scripts": {
     "start": "node scripts/dev.mjs",
     "dev": "node scripts/dev.mjs",
+    "tunnel": "node scripts/start_tunnel_backend.mjs",
     "dev:frontend": "npm --prefix frontend run dev",
     "dev:backend": "cmd /c start_backend.bat",
     "build": "npm --prefix frontend run build",

@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
-import { formatEventTimeRange, getEventHeaderClass, getSafeBannerUrl } from '../../core/dataStore.js';
+import { formatEventTimeRange, getEventHeaderClass, resolvePublicBannerSrc } from '../../core/dataStore.js';
 import {
   subscribeEventsChanged,
   isManualPhaseActive,
@@ -199,7 +199,7 @@ export default function HomePage() {
     );
   };
 
-  const safeHomeBanner = getSafeBannerUrl(homeBannerUrl);
+  const safeHomeBanner = resolvePublicBannerSrc(homeBannerUrl);
   const heroContent = (
     <div className="student-hero-content">
       <h1 className="student-hero-title">
@@ -336,7 +336,7 @@ export default function HomePage() {
           {visibleEvents.map((ev) => {
             const isRegistered = Boolean(ev.is_registered);
             const busy = busyEventIds.has(ev.id);
-            const safeBanner = getSafeBannerUrl(ev.banner_url);
+            const safeBanner = resolvePublicBannerSrc(ev.banner_url);
 
             return (
               <div key={ev.id} className="event-card card-hover" data-category={ev.category_slug}>
