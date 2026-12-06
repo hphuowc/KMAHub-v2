@@ -571,20 +571,35 @@ class MakeupReviewAction(BaseModel):
 # ----------------------------------------------------------------------------
 # System Config, Notifications & Audit Logs
 # ----------------------------------------------------------------------------
-class SystemConfigSchema(BaseModel):
+class SystemConfigUpdate(BaseModel):
+    # Legacy placebo fields kept optional & ignored on write for backwards compatibility
+    ai_model: Optional[str] = Field(default=None, exclude=True)
+    min_face_res: Optional[str] = Field(default=None, exclude=True)
+
+    face_threshold_percent: float = Field(default=55.0, ge=50.0, le=60.0)
+    default_radius: int = Field(default=50, ge=20, le=500)
+    max_gps_acc: float = Field(default=100.0, ge=10.0, le=500.0)
+    checkin_window_before: int = Field(default=30, ge=5, le=180)
+    checkin_window_after: int = Field(default=30, ge=5, le=180)
+    checkout_window_before: int = Field(default=30, ge=5, le=180)
+    checkout_window_after: int = Field(default=30, ge=5, le=180)
+    makeup_hours_after_end: int = Field(default=24, ge=1, le=168)
+
+
+SystemConfigSchema = SystemConfigUpdate
+
+
+class SystemConfigResponse(BaseModel):
     ai_model: Optional[str] = "InsightFace ArcFace"
     face_threshold_percent: float = Field(default=55.0, ge=50.0, le=60.0)
     min_face_res: Optional[str] = "150 x 150 px"
-    default_radius: float = Field(default=50.0, ge=15.0, le=300.0)
-    max_gps_acc: float = Field(default=100.0, ge=10.0, le=250.0)
-    checkin_window_before: int = Field(default=30, ge=5, le=120)
-    checkin_window_after: int = Field(default=30, ge=5, le=120)
-    checkout_window_before: int = Field(default=30, ge=5, le=120)
-    checkout_window_after: int = Field(default=30, ge=5, le=120)
-    makeup_hours_after_end: int = Field(default=24, ge=6, le=72)
-
-
-class SystemConfigResponse(SystemConfigSchema):
+    default_radius: int = Field(default=50, ge=20, le=500)
+    max_gps_acc: float = Field(default=100.0, ge=10.0, le=500.0)
+    checkin_window_before: int = Field(default=30, ge=5, le=180)
+    checkin_window_after: int = Field(default=30, ge=5, le=180)
+    checkout_window_before: int = Field(default=30, ge=5, le=180)
+    checkout_window_after: int = Field(default=30, ge=5, le=180)
+    makeup_hours_after_end: int = Field(default=24, ge=1, le=168)
     home_banner_url: Optional[str] = None
     home_banner_mode: str = "overlay"
 
@@ -723,6 +738,12 @@ class BtcAttendanceBulkReviewRequest(BaseModel):
     action: str = Field(..., pattern="^(approve|reject)$")
     attendance_ids: List[int] = Field(..., min_length=1, max_length=500)
     reason: Optional[str] = Field(default=None, max_length=255)
+
+
+class BtcMakeupBulkReviewRequest(BaseModel):
+    action: str = Field(..., pattern="^(approve|reject)$")
+    makeup_ids: List[int] = Field(..., min_length=1, max_length=200)
+    reason: Optional[str] = Field(default=None, max_length=300)
 
 
 class AdminFacesBulkDeleteRequest(BaseModel):

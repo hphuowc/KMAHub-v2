@@ -4,7 +4,7 @@ File: backend/app/services/event_helpers.py
 """
 
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from fastapi import HTTPException
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
@@ -242,6 +242,45 @@ def count_active_registrations(db: Session, event_id: str) -> int:
         .scalar()
         or 0
     )
+
+
+def evaluate_student_event_drl(
+    valid_phases: Iterable[str],
+    midcheck_enabled: bool,
+    drl_points: int,
+    event_blocked: bool = False,
+) -> Dict[str, Any]:
+    """
+    Canonical single source of truth for student DRL completion on an event.
+    - 2-phase mode: requires CHECKIN + CHECKOUT.
+    - 3-phase mode (`midcheck_enabled=True`): requires CHECKIN + MIDCHECK + CHECKOUT.
+    - Blocked events (`moderation_status == "locked"` or `status == "cancelled"`):
+      always yield `is_completed=False` and `drl_earned=0`.
+    """
+    phase_set: Set[str] = set(valid_phases or ())
+    required_phases = (
+        ["CHECKIN", "MIDCHECK", "CHECKOUT"]
+        if bool(midcheck_enabled)
+        else ["CHECKIN", "CHECKOUT"]
+    )
+    completed_phases = [ph for ph in required_phases if ph in phase_set]
+    completed_count = len(completed_phases)
+    required_count = len(required_phases)
+    all_required_done = completed_count == required_count
+    if event_blocked:
+        is_completed = False
+        drl_earned = 0
+    else:
+        is_completed = all_required_done
+        drl_earned = int(drl_points or 0) if all_required_done else 0
+    return {
+        "required_phases": required_phases,
+        "completed_phases": completed_phases,
+        "completed_count": completed_count,
+        "required_count": required_count,
+        "is_completed": is_completed,
+        "drl_earned": drl_earned,
+    }
 
 
 def count_valid_attendees(db: Session, event_id: str, midcheck_enabled: bool = False) -> int:

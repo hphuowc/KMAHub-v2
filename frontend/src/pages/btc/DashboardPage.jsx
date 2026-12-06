@@ -205,7 +205,7 @@ export default function DashboardPage() {
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <Link
-                  to={`/btc/attendance?event=${encodeURIComponent(activeEvent.id)}`}
+                  to={`/btc/attendance?eventId=${encodeURIComponent(activeEvent.id)}`}
                   className="btn btn-primary btn-block btn-sm"
                 >
                   Quản lý phiên điểm danh

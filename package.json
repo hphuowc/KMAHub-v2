@@ -6,7 +6,8 @@
     "dev": "node scripts/dev.mjs",
     "tunnel": "node scripts/start_tunnel_backend.mjs",
     "dev:frontend": "npm --prefix frontend run dev",
-    "dev:backend": "cmd /c start_backend.bat",
+    "dev:backend": "backend\\.venv\\Scripts\\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload",
+    "test:backend": "backend\\.venv\\Scripts\\python.exe -m unittest discover -s backend/tests -v",
     "build": "npm --prefix frontend run build",
     "preview": "npm --prefix frontend run preview",
     "install:frontend": "npm --prefix frontend install"

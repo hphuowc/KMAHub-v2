@@ -32,7 +32,7 @@ export default function HistoryPage() {
           data.map((item) => {
             const phaseEntries = [
               { label: 'Check-in', log: item.checkin },
-              ...(item.midcheckEnabled ? [{ label: 'Giữa giờ', log: item.midcheck }] : []),
+              ...(item.midcheck_enabled ? [{ label: 'Giữa giờ', log: item.midcheck }] : []),
               { label: 'Check-out', log: item.checkout },
             ].filter((p) => p.log);
             const latestLog = phaseEntries.length ? phaseEntries[phaseEntries.length - 1].log : null;
@@ -69,7 +69,7 @@ export default function HistoryPage() {
               startTimeRaw: item.start_time,
               date: formatShortDate(item.start_time),
               semester: deriveSemester(item.start_time),
-              midcheckEnabled: Boolean(item.midcheck_enabled),
+              hasMidcheck: Boolean(item.midcheck_enabled),
               checkinAt: item.checkin ? formatTimeOnly(item.checkin.checked_at) : '—',
               midcheckAt: item.midcheck ? formatTimeOnly(item.midcheck.checked_at) : '—',
               checkoutAt: item.checkout ? formatTimeOnly(item.checkout.checked_at) : '—',
@@ -279,7 +279,7 @@ export default function HistoryPage() {
                     <td>
                       <div style={{ fontWeight: 700 }}>{r.title}</div>
                       <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>{r.location}</div>
-                      {r.midcheckEnabled && (
+                      {r.hasMidcheck && (
                         <div style={{ marginTop: 4 }}>
                           <span
                             className={`badge ${

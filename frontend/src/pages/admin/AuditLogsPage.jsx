@@ -2,10 +2,10 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import { KmaApi } from '../../core/api.js';
 import { downloadCsv, formatDateTimeVN } from '../../core/dataStore.js';
 import {
-  DEFAULT_PAGE_SIZE,
   formatMetaSeparator,
   classifyActionGroup,
 } from '../../core/listUtils.js';
+import { useTableSelection } from '../../hooks/useTableSelection.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import MonthYearFilter, {
@@ -52,8 +52,6 @@ export default function AuditLogsPage() {
   const [monthFilter, setMonthFilter] = useState('');
   const [yearFilter, setYearFilter] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
 
   const loadTab = useCallback(
     async (tab, force = false) => {
@@ -129,15 +127,13 @@ export default function AuditLogsPage() {
   }, [loginRows, roleFilter, loginStatusFilter, monthFilter, yearFilter, searchTerm]);
 
   const activeList = viewMode === 'audit' ? filteredAudit : filteredLogins;
-  const totalPages = Math.max(1, Math.ceil(activeList.length / pageSize));
-  useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
-  }, [page, totalPages]);
-
-  const paged = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return activeList.slice(start, start + pageSize);
-  }, [activeList, page, pageSize]);
+  const {
+    page,
+    setPage,
+    pageSize,
+    setPageSize,
+    pagedItems: paged,
+  } = useTableSelection(activeList, { getId: (item) => item.id });
 
   const handleExport = () => {
     if (viewMode === 'audit') {

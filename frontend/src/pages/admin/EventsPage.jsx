@@ -3,11 +3,11 @@ import { Link } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import { downloadCsv, formatEventTimeRange } from '../../core/dataStore.js';
 import {
-  DEFAULT_PAGE_SIZE,
   broadcastEventsChanged,
   subscribeEventsChanged,
   formatMetaSeparator,
 } from '../../core/listUtils.js';
+import { useTableSelection } from '../../hooks/useTableSelection.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
 import Pagination from '../../components/Pagination.jsx';
@@ -24,10 +24,7 @@ export default function EventsPage() {
   const [statusFilter, setStatusFilter] = useState('all'); // all | upcoming | ongoing | ended
   const [modFilter, setModFilter] = useState('all'); // all | approved | locked
   const [searchTerm, setSearchTerm] = useState('');
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [detailEvent, setDetailEvent] = useState(null);
-  const [selectedIds, setSelectedIds] = useState(() => new Set());
 
   const [reasonModal, setReasonModal] = useState(null);
   const [reasonText, setReasonText] = useState('');
@@ -76,59 +73,26 @@ export default function EventsPage() {
     });
   }, [events, statusFilter, modFilter, searchTerm]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  useEffect(() => {
-    if (page > totalPages) {
-      setPage(totalPages);
-    }
-  }, [page, totalPages]);
-
-  const paged = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filtered.slice(start, start + pageSize);
-  }, [filtered, page, pageSize]);
-
-  const filteredIds = useMemo(() => filtered.map((ev) => ev.id), [filtered]);
-  const pageIds = useMemo(() => paged.map((ev) => ev.id), [paged]);
-
-  useEffect(() => {
-    const allowed = new Set(filteredIds);
-    setSelectedIds((prev) => {
-      let changed = false;
-      const next = new Set();
-      prev.forEach((id) => {
-        if (allowed.has(id)) next.add(id);
-        else changed = true;
-      });
-      return changed ? next : prev;
-    });
-  }, [filteredIds]);
-
-  const allPageSelected = pageIds.length > 0 && pageIds.every((id) => selectedIds.has(id));
-  const somePageSelected = pageIds.some((id) => selectedIds.has(id));
-  const allFilteredSelected =
-    filteredIds.length > 0 && filteredIds.every((id) => selectedIds.has(id));
-
-  const toggleSelectRow = (id) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const toggleSelectPage = () => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (allPageSelected) {
-        pageIds.forEach((id) => next.delete(id));
-      } else {
-        pageIds.forEach((id) => next.add(id));
-      }
-      return next;
-    });
-  };
+  const {
+    page,
+    setPage,
+    pageSize,
+    setPageSize,
+    pagedItems: paged,
+    selectedIds,
+    setSelectedIds,
+    selectableIds: filteredIds,
+    selectablePageIds: pageIds,
+    allPageSelected,
+    somePageSelected,
+    allFilteredSelected,
+    toggleSelectPage,
+    toggleSelectRow,
+    selectAllFiltered,
+    clearSelection,
+  } = useTableSelection(filtered, {
+    getId: (ev) => ev.id,
+  });
 
   const openReasonModal = (config) => {
     setReasonText('');
@@ -486,8 +450,8 @@ export default function EventsPage() {
           totalFilteredSelectableCount={filteredIds.length}
           allPageSelected={allPageSelected}
           allFilteredSelected={allFilteredSelected}
-          onSelectAllFiltered={() => setSelectedIds(new Set(filteredIds))}
-          onClearSelection={() => setSelectedIds(new Set())}
+          onSelectAllFiltered={selectAllFiltered}
+          onClearSelection={clearSelection}
           itemLabel="sự kiện"
         >
           <button

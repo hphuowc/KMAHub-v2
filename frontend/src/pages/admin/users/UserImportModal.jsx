@@ -1,0 +1,287 @@
+import { useState, useEffect } from 'react';
+import { KmaApi } from '../../../core/api.js';
+import { downloadCsv } from '../../../core/dataStore.js';
+import { useFeedback } from '../../../context/FeedbackContext.jsx';
+import Modal from '../../../components/Modal.jsx';
+
+export default function UserImportModal({ open, onClose, onImported }) {
+  const { toast, confirm } = useFeedback();
+
+  const [importFile, setImportFile] = useState(null);
+  const [importReport, setImportReport] = useState(null);
+  const [importCredsSaved, setImportCredsSaved] = useState(false);
+  const [importing, setImporting] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setImportFile(null);
+      setImportReport(null);
+      setImportCredsSaved(false);
+    }
+  }, [open]);
+
+  const handleDownloadExcelTemplate = async () => {
+    try {
+      await KmaApi.downloadFile('/admin/users/import-template', 'mau_nhap_tai_khoan_kma.xlsx');
+      toast.info('Đã tải xuống file mẫu Excel (.xlsx) nhập tài khoản hàng loạt.');
+    } catch (err) {
+      toast.error(err.message || 'Không thể tải file mẫu Excel.');
+    }
+  };
+
+  const handleDownloadCsvTemplate = () => {
+    downloadCsv(
+      'mau_nhap_tai_khoan_kma.csv',
+      ['MSSV / Tên đăng nhập', 'Họ và tên', 'Lớp niên chế', 'Khoa / Đơn vị', 'Vai trò (tùy chọn)'],
+      [
+        ['AT200101', 'Trần Minh Quân', 'AT20A', 'An toàn thông tin', 'student'],
+        ['CT070215', 'Lê Thị Thu Hà', 'CT7B', 'Công nghệ thông tin', 'student'],
+      ]
+    );
+    toast.info('Đã tải xuống file mẫu CSV nhập tài khoản.');
+  };
+
+  const handlePickImportFile = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const lower = (file.name || '').toLowerCase();
+    if (!lower.endsWith('.xlsx') && !lower.endsWith('.csv')) {
+      toast.error('Chỉ hỗ trợ tệp Excel (.xlsx) hoặc CSV (.csv).');
+      e.target.value = '';
+      return;
+    }
+    setImportFile(file);
+    setImportReport(null);
+    setImportCredsSaved(false);
+    e.target.value = '';
+  };
+
+  const handleCloseImportModal = async () => {
+    if (importing) return;
+    const hasUnsavedCreds =
+      Array.isArray(importReport?.created_credentials) &&
+      importReport.created_credentials.length > 0 &&
+      !importCredsSaved;
+    if (hasUnsavedCreds) {
+      const ok = await confirm({
+        title: 'Chưa lưu danh sách mật khẩu tạm thời',
+        message: `Có ${importReport.created_credentials.length} tài khoản mới được sinh mật khẩu tạm chỉ hiển thị 1 lần và bạn chưa tải xuống CSV. Bạn có chắc muốn đóng hộp thoại này?`,
+        confirmText: 'Vẫn đóng',
+        cancelText: 'Quay lại tải CSV',
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    onClose();
+  };
+
+  const handleConfirmImport = async () => {
+    if (!importFile) {
+      toast.warning('Vui lòng chọn file Excel (.xlsx) hoặc CSV (.csv) trước.');
+      return;
+    }
+    setImporting(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', importFile, importFile.name);
+      const report = await KmaApi.uploadForm('/admin/users/import', fd);
+      setImportReport(report);
+      setImportFile(null);
+      setImportCredsSaved(false);
+      if (onImported) {
+        await onImported();
+      }
+      if (report.created_count > 0) {
+        toast.success(
+          `Đã tạo ${report.created_count}/${report.total_rows} tài khoản vào hệ thống${
+            report.skipped_count ? ` (bỏ qua ${report.skipped_count} trùng)` : ''
+          }${report.error_count ? ` (${report.error_count} lỗi)` : ''}.`
+        );
+      } else {
+        toast.warning('Không có tài khoản mới nào được tạo (tất cả bị trùng hoặc lỗi dữ liệu).');
+      }
+    } catch (err) {
+      toast.error(err.message || 'Không thể nhập file Excel/CSV vào hệ thống.');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={handleCloseImportModal}
+      title="Nhập danh sách tài khoản từ Excel (.xlsx) / CSV"
+      maxWidth={680}
+      footer={
+        <>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            disabled={importing}
+            onClick={handleCloseImportModal}
+          >
+            Đóng
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={!importFile || importing}
+            onClick={handleConfirmImport}
+          >
+            {importing ? 'Đang xử lý & lưu vào hệ thống...' : 'Nhập danh sách tài khoản'}
+          </button>
+        </>
+      }
+    >
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div
+          style={{
+            background: 'var(--color-bg-muted)',
+            borderRadius: 10,
+            padding: '10px 14px',
+            fontSize: 12.5,
+            color: 'var(--color-text-secondary)',
+          }}
+        >
+          <div style={{ fontWeight: 700, marginBottom: 6, color: 'var(--color-primary)' }}>
+            Cấu trúc cột chuẩn trong file Excel (.xlsx) / CSV (dòng 1 là tiêu đề):
+          </div>
+          <div>
+            <strong>Cột A:</strong> MSSV / Tên đăng nhập (bắt buộc) | <strong>Cột B:</strong> Họ và tên (bắt buộc) |{' '}
+            <strong>Cột C:</strong> Lớp niên chế | <strong>Cột D:</strong> Khoa / Đơn vị |{' '}
+            <strong>Cột E (tùy chọn):</strong> Vai trò (<code>student</code>, <code>btc</code>; để
+            trống mặc định là <code>student</code>, không cho phép tạo <code>admin</code> hàng loạt).
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button type="button" className="btn btn-outline btn-sm" onClick={handleDownloadExcelTemplate}>
+            Tải file mẫu Excel (.xlsx)
+          </button>
+          <button type="button" className="btn btn-outline btn-sm" onClick={handleDownloadCsvTemplate}>
+            Tải file mẫu CSV
+          </button>
+          <label className="btn btn-primary btn-sm" style={{ cursor: 'pointer' }}>
+            Chọn file .xlsx / .csv từ máy
+            <input
+              type="file"
+              accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+              style={{ display: 'none' }}
+              disabled={importing}
+              onChange={handlePickImportFile}
+            />
+          </label>
+        </div>
+
+        {importFile && !importReport && (
+          <div style={{ fontSize: 13.5, fontWeight: 700, color: 'var(--color-primary)' }}>
+            Tệp đã chọn: {importFile.name}{' '}
+            <span style={{ fontWeight: 500, color: 'var(--color-text-muted)' }}>
+              ({Math.max(1, Math.round(importFile.size / 1024))} KB)
+            </span>
+          </div>
+        )}
+
+        {importReport && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <span className="badge badge-success">Tạo mới: {importReport.created_count}</span>
+              <span className="badge badge-warning">Trùng bỏ qua: {importReport.skipped_count}</span>
+              <span className="badge badge-error">Lỗi dữ liệu: {importReport.error_count}</span>
+              <span className="badge badge-neutral">Tổng dòng: {importReport.total_rows}</span>
+            </div>
+
+            {Array.isArray(importReport.created_credentials) && importReport.created_credentials.length > 0 && (
+              <div
+                className="notice"
+                style={{
+                  margin: 0,
+                  borderLeftColor: 'var(--color-warning)',
+                  background: 'var(--color-warning-bg)',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ flex: 1, minWidth: 220 }}>
+                  <div className="notice-title" style={{ color: 'var(--color-warning)' }}>
+                    Mật khẩu tạm thời cho {importReport.created_credentials.length} tài khoản mới
+                  </div>
+                  <p style={{ margin: 0, fontSize: 12.5 }}>
+                    Hệ thống đã sinh mật khẩu ngẫu nhiên an toàn và <strong>chỉ hiển thị 1 lần duy nhất</strong>. Hãy tải file CSV ngay để bàn giao cho người dùng.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => {
+                    downloadCsv(
+                      'mat_khau_tam_tai_khoan_kma.csv',
+                      ['Tên đăng nhập', 'Họ và tên', 'Vai trò', 'Mật khẩu tạm thời'],
+                      importReport.created_credentials.map((c) => [
+                        c.username,
+                        c.full_name,
+                        c.role,
+                        c.temp_password,
+                      ])
+                    );
+                    setImportCredsSaved(true);
+                    toast.success(
+                      `Đã tải CSV mật khẩu tạm cho ${importReport.created_credentials.length} tài khoản.`
+                    );
+                  }}
+                >
+                  Tải CSV mật khẩu tạm (chỉ hiển thị 1 lần)
+                </button>
+              </div>
+            )}
+
+            <div className="table-wrapper" style={{ maxHeight: 240, overflowY: 'auto' }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Dòng</th>
+                    <th>MSSV / TK</th>
+                    <th>Họ tên</th>
+                    <th>Kết quả</th>
+                    <th>Chi tiết</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {importReport.items.map((it) => (
+                    <tr key={`${it.row_number}-${it.student_code}`}>
+                      <td>{it.row_number}</td>
+                      <td style={{ fontWeight: 700 }}>{it.student_code}</td>
+                      <td>{it.full_name}</td>
+                      <td>
+                        <span
+                          className={`badge ${
+                            it.status === 'created'
+                              ? 'badge-success'
+                              : it.status === 'skipped_duplicate'
+                              ? 'badge-warning'
+                              : 'badge-error'
+                          }`}
+                        >
+                          {it.status === 'created'
+                            ? 'Tạo mới'
+                            : it.status === 'skipped_duplicate'
+                            ? 'Trùng'
+                            : 'Lỗi'}
+                        </span>
+                      </td>
+                      <td style={{ fontSize: 12.5, color: 'var(--color-text-secondary)' }}>{it.message}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}

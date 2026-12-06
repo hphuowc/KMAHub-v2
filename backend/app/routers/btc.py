@@ -3,12 +3,14 @@ KMA Hub — Ban Tổ Chức (BTC) Management API Router
 File: backend/app/routers/btc.py
 """
 
-from datetime import timedelta
+from datetime import datetime, timedelta
+import re
 import time
 import uuid
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
-from sqlalchemy import func
+from fastapi.responses import StreamingResponse
+from sqlalchemy import extract, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -44,14 +46,21 @@ from ..schemas.schemas import (
     BulkActionSkippedItem,
     BtcEventsBulkActionRequest,
     BtcAttendanceBulkReviewRequest,
+    BtcMakeupBulkReviewRequest,
 )
 from ..services.event_helpers import (
     serialize_event,
     serialize_events_batch,
     compute_effective_status,
     count_active_registrations,
+    evaluate_student_event_drl,
     perform_event_deletion,
     safe_delete_event_banner,
+)
+from ..services.excel_report_service import (
+    build_drl_summary_workbook,
+    build_events_report_workbook,
+    build_event_registrants_workbook,
 )
 from ..services.kiosk_qr import (
     generate_kiosk_secret,
@@ -396,6 +405,134 @@ def create_event(
     return MessageResponse(
         message=f"Đã xuất bản sự kiện '{event.title}' thành công.",
         data={"event_id": event.id},
+    )
+
+
+@router.post("/events/{event_id}/duplicate", response_model=MessageResponse)
+def duplicate_event(
+    event_id: str,
+    current_user: User = Depends(require_role(["btc", "admin"])),
+    db: Session = Depends(get_db),
+):
+    """Duplicates an existing event (including agendas) into a fresh upcoming time slot."""
+    _EVENT_CREATE_LIMITER.consume(
+        current_user.id,
+        "Bạn tạo sự kiện quá nhanh liên tiếp (tối đa 15 sự kiện / 10 phút). Vui lòng thử lại sau.",
+    )
+    ev = _assert_event_access(db, event_id, current_user)
+
+    now = vn_now()
+    raw_duration = (ev.end_time - ev.start_time) if (ev.end_time and ev.start_time) else timedelta(hours=2)
+    duration = raw_duration if raw_duration >= timedelta(minutes=30) else timedelta(minutes=30)
+    raw_lead = (
+        (ev.start_time - ev.registration_deadline)
+        if (ev.start_time and ev.registration_deadline)
+        else timedelta(hours=1)
+    )
+    deadline_lead = raw_lead if raw_lead >= timedelta(0) else timedelta(0)
+
+    if ev.start_time > now + timedelta(hours=2):
+        new_start = ev.start_time + timedelta(days=7)
+        new_end = new_start + duration
+        new_deadline = new_start - deadline_lead
+        if new_deadline < now:
+            new_deadline = min(new_start, max(now + timedelta(hours=1), new_start - timedelta(hours=1)))
+    else:
+        tomorrow = now.date() + timedelta(days=1)
+        new_start = datetime(
+            tomorrow.year,
+            tomorrow.month,
+            tomorrow.day,
+            ev.start_time.hour,
+            ev.start_time.minute,
+        )
+        new_end = new_start + duration
+        new_deadline = new_start - deadline_lead
+        if new_deadline < now:
+            new_deadline = min(new_start, max(now + timedelta(hours=1), new_start - timedelta(hours=1)))
+
+    _validate_event_invariants(
+        db=db,
+        category_id=ev.category_id,
+        location_id=ev.location_id,
+        start_dt=new_start,
+        end_dt=new_end,
+        deadline_dt=new_deadline,
+        drl_points=ev.drl_points,
+    )
+
+    new_event_id = f"kma_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    while db.query(Event.id).filter(Event.id == new_event_id).first() is not None:
+        new_event_id = f"kma_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+
+    new_title = f"[Bản sao] {ev.title}"[:250]
+    new_ev = Event(
+        id=new_event_id,
+        title=new_title,
+        category_id=ev.category_id,
+        organizer_id=ev.organizer_id or current_user.id,
+        organizer_name=ev.organizer_name or current_user.full_name,
+        target_audience=ev.target_audience,
+        location_id=ev.location_id,
+        location_name=ev.location_name,
+        latitude=ev.latitude,
+        longitude=ev.longitude,
+        radius_meters=ev.radius_meters,
+        start_time=new_start,
+        end_time=new_end,
+        registration_deadline=new_deadline,
+        drl_points=ev.drl_points,
+        max_seats=ev.max_seats,
+        current_seats=0,
+        description=ev.description,
+        banner_url=ev.banner_url,
+        status="upcoming",
+        moderation_status="approved",
+        registration_open=True,
+        attendance_mode=ev.attendance_mode or "kiosk_qr",
+        kiosk_secret=generate_kiosk_secret(),
+        midcheck_enabled=bool(ev.midcheck_enabled),
+    )
+    db.add(new_ev)
+    db.flush()
+
+    source_agendas = (
+        db.query(EventAgenda)
+        .filter(EventAgenda.event_id == ev.id)
+        .order_by(EventAgenda.order_index.asc(), EventAgenda.id.asc())
+        .all()
+    )
+    for ag in source_agendas:
+        db.add(
+            EventAgenda(
+                event_id=new_ev.id,
+                time_slot=ag.time_slot,
+                title=ag.title,
+                description=ag.description,
+                order_index=ag.order_index,
+            )
+        )
+
+    record_audit_log(
+        db,
+        current_user,
+        action="Nhân bản sự kiện",
+        target=new_ev.title,
+        detail=f"Nhân bản từ sự kiện {ev.id} sang {new_ev.id} | Lịch mới: {new_start.strftime('%d/%m/%Y %H:%M')}",
+        event_id=new_ev.id,
+    )
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Không thể nhân bản sự kiện do xung đột dữ liệu.",
+        )
+
+    return MessageResponse(
+        message=f"Đã nhân bản sự kiện '{new_ev.title}' thành công.",
+        data={"event_id": new_ev.id},
     )
 
 
@@ -1010,34 +1147,32 @@ def get_event_registrants(
         makeup_by_user.setdefault(m.user_id, []).append(m)
 
     eff_status = compute_effective_status(ev, vn_now())
-    total_required = 3 if bool(ev.midcheck_enabled) else 2
+    event_blocked = (ev.moderation_status == "locked") or (eff_status == "cancelled")
     results = []
     for r in regs:
         u = r.user
         u_atts = att_by_user.get(u.id, [])
         u_makeups = makeup_by_user.get(u.id, [])
-        # LOGIC-02 / R2-DEC-04: Strictly require BOTH valid CHECKIN and valid CHECKOUT (plus MIDCHECK if enabled)
-        has_valid_ci = any(a.is_valid and a.check_type == "CHECKIN" for a in u_atts)
-        has_valid_mc_raw = any(a.is_valid and a.check_type == "MIDCHECK" for a in u_atts)
-        has_valid_mc = (not bool(ev.midcheck_enabled)) or has_valid_mc_raw
-        has_valid_co = any(a.is_valid and a.check_type == "CHECKOUT" for a in u_atts)
-        has_full_valid = has_valid_ci and has_valid_mc and has_valid_co
-        completed_count = (
-            (1 if has_valid_ci else 0)
-            + (1 if (bool(ev.midcheck_enabled) and has_valid_mc_raw) else 0)
-            + (1 if has_valid_co else 0)
+        valid_phases = {a.check_type for a in u_atts if a.is_valid}
+        drl_eval = evaluate_student_event_drl(
+            valid_phases=valid_phases,
+            midcheck_enabled=bool(ev.midcheck_enabled),
+            drl_points=ev.drl_points,
+            event_blocked=event_blocked,
         )
+        completed_count = drl_eval["completed_count"]
+        total_required = drl_eval["required_count"]
         has_partial_valid = completed_count > 0
         has_pending = any(a.validation_status == "PENDING_REVIEW" for a in u_atts) or any(
             m.status == "PENDING_REVIEW" for m in u_makeups
         )
 
-        if ev.moderation_status == "locked" or eff_status == "cancelled":
+        if event_blocked:
             att_status = "ABSENT"
             drl_label = "0 ĐRL (Sự kiện đã khóa/hủy)"
-        elif has_full_valid:
+        elif drl_eval["is_completed"]:
             att_status = "ATTENDED"
-            drl_label = f"+{ev.drl_points} ĐRL"
+            drl_label = f"+{drl_eval['drl_earned']} ĐRL"
         elif has_pending:
             att_status = "PENDING"
             drl_label = "Chờ duyệt"
@@ -1067,6 +1202,118 @@ def get_event_registrants(
             }
         )
     return results
+
+
+def _format_registrant_phase_cell(
+    u_atts: List[Attendance],
+    phase: str,
+    enabled: bool = True,
+) -> str:
+    if not enabled:
+        return "Không áp dụng"
+    phase_rows = [a for a in u_atts if a.check_type == phase]
+    if not phase_rows:
+        return "Chưa điểm danh"
+    valid_row = next((a for a in phase_rows if a.is_valid), None)
+    if valid_row:
+        ts = valid_row.checked_at.strftime("%H:%M %d/%m/%Y") if valid_row.checked_at else ""
+        return f"Hợp lệ ({ts})" if ts else "Hợp lệ"
+    pending_row = next((a for a in phase_rows if a.validation_status == "PENDING_REVIEW"), None)
+    if pending_row:
+        return "Chờ duyệt"
+    return "Không hợp lệ"
+
+
+@router.get("/events/{event_id}/registrants/export")
+def export_event_registrants_excel(
+    event_id: str,
+    search: Optional[str] = Query(None),
+    current_user: User = Depends(require_role(["btc", "admin"])),
+    db: Session = Depends(get_db),
+):
+    """Exports an event's registrants and phase attendance summary as an .xlsx workbook."""
+    ev = _assert_event_access(db, event_id, current_user)
+    query = (
+        db.query(EventRegistration)
+        .options(joinedload(EventRegistration.user))
+        .filter(
+            EventRegistration.event_id == ev.id,
+            EventRegistration.status == "registered",
+        )
+        .join(User, EventRegistration.user_id == User.id)
+    )
+    if search and search.strip():
+        s = f"%{escape_like(search.strip())}%"
+        query = query.filter(
+            (User.student_code.ilike(s, escape="\\"))
+            | (User.full_name.ilike(s, escape="\\"))
+            | (User.class_name.ilike(s, escape="\\"))
+        )
+
+    regs = query.order_by(EventRegistration.registered_at.desc()).all()
+    att_rows = db.query(Attendance).filter(Attendance.event_id == ev.id).all()
+    makeup_rows = db.query(MakeupRequest).filter(MakeupRequest.event_id == ev.id).all()
+
+    att_by_user: Dict[str, List[Attendance]] = {}
+    for a in att_rows:
+        att_by_user.setdefault(a.user_id, []).append(a)
+    makeup_by_user: Dict[str, List[MakeupRequest]] = {}
+    for m in makeup_rows:
+        makeup_by_user.setdefault(m.user_id, []).append(m)
+
+    eff_status = compute_effective_status(ev, vn_now())
+    event_blocked = (ev.moderation_status == "locked") or (eff_status == "cancelled")
+    midcheck_enabled = bool(ev.midcheck_enabled)
+
+    export_rows: List[Dict[str, Any]] = []
+    for r in regs:
+        u = r.user
+        u_atts = att_by_user.get(u.id, [])
+        u_makeups = makeup_by_user.get(u.id, [])
+        valid_phases = {a.check_type for a in u_atts if a.is_valid}
+        drl_eval = evaluate_student_event_drl(
+            valid_phases=valid_phases,
+            midcheck_enabled=midcheck_enabled,
+            drl_points=ev.drl_points,
+            event_blocked=event_blocked,
+        )
+        has_pending = any(a.validation_status == "PENDING_REVIEW" for a in u_atts) or any(
+            m.status == "PENDING_REVIEW" for m in u_makeups
+        )
+
+        if event_blocked:
+            att_status = "ABSENT"
+        elif drl_eval["is_completed"]:
+            att_status = "ATTENDED"
+        elif has_pending:
+            att_status = "PENDING"
+        elif eff_status == "ended":
+            att_status = "ABSENT"
+        else:
+            att_status = "REGISTERED"
+
+        export_rows.append(
+            {
+                "student_id": u.student_code or u.username,
+                "full_name": u.full_name,
+                "class_name": u.class_name or "",
+                "cohort": u.cohort or "",
+                "faculty": u.faculty or "",
+                "status": att_status,
+                "checkin_text": _format_registrant_phase_cell(u_atts, "CHECKIN", enabled=True),
+                "midcheck_text": _format_registrant_phase_cell(u_atts, "MIDCHECK", enabled=midcheck_enabled),
+                "checkout_text": _format_registrant_phase_cell(u_atts, "CHECKOUT", enabled=True),
+                "drl_earned": drl_eval["drl_earned"],
+            }
+        )
+
+    buf = build_event_registrants_workbook(ev, export_rows)
+    safe_eid = re.sub(r"[^A-Za-z0-9_-]", "_", ev.id)[:60] or "event"
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="danh_sach_tham_gia_{safe_eid}.xlsx"'},
+    )
 
 
 @router.get("/attendance", response_model=List[AttendanceLogResponse])
@@ -1586,6 +1833,251 @@ def get_btc_makeup_requests(
     ]
 
 
+@router.post("/makeup/bulk-review", response_model=BulkActionResponse)
+def bulk_review_makeup_requests(
+    payload: BtcMakeupBulkReviewRequest,
+    current_user: User = Depends(require_role(["btc", "admin"])),
+    db: Session = Depends(get_db),
+):
+    """Bulk approves or rejects pending makeup attendance requests (sorted FOR UPDATE, max 200 IDs)."""
+    unique_ids = sorted(set(payload.makeup_ids))
+    succeeded_ids: List[int] = []
+    succeeded_event_ids: set[str] = set()
+    skipped: List[BulkActionSkippedItem] = []
+    now = vn_now()
+    is_approve = payload.action == "approve"
+    target_status = "APPROVED" if is_approve else "REJECTED"
+    verdict = "PHÊ DUYỆT" if is_approve else "TỪ CHỐI"
+    clean_reason = (payload.reason or "").strip() or None
+
+    # 1. Pre-check ownership without locking, then sort deterministically by (event_id, user_id, mid)
+    meta_rows = (
+        db.query(MakeupRequest.id, MakeupRequest.event_id, MakeupRequest.user_id, Event.organizer_id)
+        .outerjoin(Event, Event.id == MakeupRequest.event_id)
+        .filter(MakeupRequest.id.in_(unique_ids))
+        .all()
+    )
+    meta_by_id = {row.id: row for row in meta_rows}
+    authorized_targets = []
+    for mid in unique_ids:
+        meta = meta_by_id.get(mid)
+        if not meta or meta.organizer_id is None or (current_user.role == "btc" and meta.organizer_id != current_user.id):
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=mid,
+                    label=f"#{mid}",
+                    reason="Không tìm thấy đơn điểm danh bù hoặc không thuộc sự kiện bạn quản lý.",
+                )
+            )
+            continue
+        authorized_targets.append(meta)
+
+    authorized_targets.sort(key=lambda m: (str(m.event_id), str(m.user_id), int(m.id)))
+
+    for meta in authorized_targets:
+        mid = meta.id
+        # Consistent lock ordering: EventRegistration -> MakeupRequest
+        (
+            db.query(EventRegistration.id)
+            .filter(
+                EventRegistration.event_id == meta.event_id,
+                EventRegistration.user_id == meta.user_id,
+            )
+            .with_for_update()
+            .first()
+        )
+        makeup = (
+            db.query(MakeupRequest)
+            .options(joinedload(MakeupRequest.user), joinedload(MakeupRequest.event))
+            .filter(MakeupRequest.id == mid)
+            .with_for_update()
+            .first()
+        )
+        if not makeup:
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=mid,
+                    label=f"#{mid}",
+                    reason="Không tìm thấy đơn điểm danh bù hoặc không thuộc sự kiện bạn quản lý.",
+                )
+            )
+            continue
+
+        ev = makeup.event or db.query(Event).filter(Event.id == makeup.event_id).first()
+        if not ev or (current_user.role == "btc" and ev.organizer_id != current_user.id):
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=mid,
+                    label=f"#{mid}",
+                    reason="Không tìm thấy đơn điểm danh bù hoặc không thuộc sự kiện bạn quản lý.",
+                )
+            )
+            continue
+
+        stu_code = makeup.user.student_code if makeup.user else None
+        stu_name = makeup.user.full_name if makeup.user else makeup.user_id
+        label = f"{stu_code or stu_name} | {makeup.check_type}"
+
+        if current_user.role == "btc" and ev.moderation_status == "locked":
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=mid,
+                    label=label,
+                    reason="Sự kiện đang bị Quản trị viên tạm khóa kiểm duyệt.",
+                )
+            )
+            continue
+
+        if ev.status == "cancelled":
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=mid,
+                    label=label,
+                    reason="Sự kiện đã bị hủy, không thể duyệt bổ sung.",
+                )
+            )
+            continue
+
+        if makeup.status != "PENDING_REVIEW":
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=mid,
+                    label=label,
+                    reason="Đơn xin điểm danh bù này đã được xử lý trước đó.",
+                )
+            )
+            continue
+
+        if is_approve:
+            if makeup.check_type == "BOTH":
+                phases = ["CHECKIN", "MIDCHECK", "CHECKOUT"] if bool(ev.midcheck_enabled) else ["CHECKIN", "CHECKOUT"]
+            else:
+                phases = [makeup.check_type]
+
+            phase_actions = []
+            conflict_reason: Optional[str] = None
+            for ph in phases:
+                if ph not in ("CHECKIN", "MIDCHECK", "CHECKOUT"):
+                    continue
+                already_valid = (
+                    db.query(Attendance.id)
+                    .filter(
+                        Attendance.event_id == makeup.event_id,
+                        Attendance.user_id == makeup.user_id,
+                        Attendance.check_type == ph,
+                        Attendance.validation_status.in_(["VALID", "MANUAL_APPROVED"]),
+                    )
+                    .with_for_update()
+                    .first()
+                )
+                if already_valid:
+                    continue
+
+                existing_att = (
+                    db.query(Attendance)
+                    .filter(
+                        Attendance.event_id == makeup.event_id,
+                        Attendance.user_id == makeup.user_id,
+                        Attendance.check_type == ph,
+                    )
+                    .order_by(Attendance.id.desc())
+                    .with_for_update()
+                    .first()
+                )
+                if existing_att and existing_att.validation_status in ("REJECTED", "INVALID"):
+                    conflict_reason = (
+                        f"Lượt {ph} đã có bản ghi bị từ chối hoặc không hợp lệ, không thể ghi đè qua đơn điểm danh bù."
+                    )
+                    break
+                phase_actions.append((ph, existing_att))
+
+            if conflict_reason:
+                skipped.append(
+                    BulkActionSkippedItem(
+                        id=mid,
+                        label=label,
+                        reason=conflict_reason,
+                    )
+                )
+                continue
+
+            for ph, existing_att in phase_actions:
+                if existing_att:
+                    existing_att.is_valid = True
+                    existing_att.validation_status = "MANUAL_APPROVED"
+                    existing_att.note = "Duyệt bù qua đơn giải trình"
+                    existing_att.reviewer_id = current_user.id
+                    existing_att.reviewed_at = now
+                else:
+                    db.add(
+                        Attendance(
+                            event_id=makeup.event_id,
+                            user_id=makeup.user_id,
+                            check_type=ph,
+                            checked_at=now,
+                            user_latitude=None,
+                            user_longitude=None,
+                            distance_meters=None,
+                            gps_valid=False,
+                            face_match_percent=None,
+                            face_distance=None,
+                            face_valid=False,
+                            liveness_passed=False,
+                            is_valid=True,
+                            validation_status="MANUAL_APPROVED",
+                            note="Duyệt bù qua đơn giải trình",
+                            reviewer_id=current_user.id,
+                            reviewed_at=now,
+                        )
+                    )
+
+        makeup.status = target_status
+        makeup.reviewer_id = current_user.id
+        makeup.reviewed_at = now
+        makeup.review_note = clean_reason
+
+        db.add(
+            Notification(
+                user_id=makeup.user_id,
+                target_role="student",
+                title="Đơn điểm danh bù đã bị từ chối" if not is_approve else "Đơn điểm danh bù đã được duyệt",
+                content=(
+                    f"Đơn bổ sung {makeup.check_type} cho \"{ev.title}\": "
+                    f"{(clean_reason or verdict).strip().rstrip('.')}."
+                ),
+                type="success" if is_approve else "danger",
+                link="/student/makeup",
+                created_at=now,
+            )
+        )
+        succeeded_ids.append(makeup.id)
+        succeeded_event_ids.add(ev.id)
+
+    if succeeded_ids:
+        detail = f"Thành công: {len(succeeded_ids)} | Bỏ qua: {len(skipped)}"
+        if clean_reason:
+            detail += f" | Ghi chú: {clean_reason}"
+        record_audit_log(
+            db,
+            current_user,
+            action="Phê duyệt đơn điểm danh bù hàng loạt" if is_approve else "Từ chối đơn điểm danh bù hàng loạt",
+            target=f"{len(succeeded_ids)} đơn điểm danh bù",
+            detail=detail,
+            event_id=(next(iter(succeeded_event_ids)) if len(succeeded_event_ids) == 1 else None),
+        )
+    db.commit()
+
+    verb = "phê duyệt" if is_approve else "từ chối"
+    return BulkActionResponse(
+        message=f"Đã {verb} {len(succeeded_ids)} đơn điểm danh bù"
+        + (f" (bỏ qua {len(skipped)} đơn)." if skipped else "."),
+        succeeded_count=len(succeeded_ids),
+        skipped_count=len(skipped),
+        succeeded_ids=succeeded_ids,
+        skipped=skipped,
+    )
+
+
 @router.post("/makeup/{makeup_id}/review", response_model=MessageResponse)
 def review_makeup_request(
     makeup_id: int,
@@ -1726,3 +2218,235 @@ def review_makeup_request(
     )
     db.commit()
     return MessageResponse(message=f"Đã {verdict} yêu cầu điểm danh bù thành công.")
+
+
+# ----------------------------------------------------------------------------
+# Student DRL Summary Report & Excel (.xlsx) Exports
+# ----------------------------------------------------------------------------
+def _compute_drl_summary(
+    db: Session,
+    current_user: User,
+    search: Optional[str] = None,
+    cohort: Optional[str] = None,
+    class_name: Optional[str] = None,
+    month: Optional[int] = None,
+    year: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Aggregates per-student DRL points across owned valid events using canonical `evaluate_student_event_drl`."""
+    ev_query = _owned_events_query(db, current_user).filter(
+        Event.status != "cancelled",
+        Event.moderation_status != "locked",
+    )
+    if year:
+        ev_query = ev_query.filter(extract("year", Event.start_time) == year)
+    if month:
+        ev_query = ev_query.filter(extract("month", Event.start_time) == month)
+
+    events = ev_query.order_by(Event.start_time.desc()).all()
+    if not events:
+        return {
+            "total_students": 0,
+            "total_drl_awarded": 0,
+            "total_completed_participations": 0,
+            "cohorts": [],
+            "classes": [],
+            "items": [],
+        }
+
+    event_by_id = {ev.id: ev for ev in events}
+    event_ids = list(event_by_id.keys())
+
+    regs = (
+        db.query(EventRegistration)
+        .options(joinedload(EventRegistration.user))
+        .filter(
+            EventRegistration.event_id.in_(event_ids),
+            EventRegistration.status == "registered",
+        )
+        .all()
+    )
+
+    valid_phases_by_pair: Dict[tuple, set[str]] = {}
+    for eid, uid, ctype in (
+        db.query(Attendance.event_id, Attendance.user_id, Attendance.check_type)
+        .filter(
+            Attendance.event_id.in_(event_ids),
+            Attendance.is_valid == True,  # noqa: E712
+        )
+        .group_by(Attendance.event_id, Attendance.user_id, Attendance.check_type)
+        .all()
+    ):
+        valid_phases_by_pair.setdefault((eid, uid), set()).add(ctype)
+
+    cohorts_set: set[str] = set()
+    classes_set: set[str] = set()
+    student_agg: Dict[str, Dict[str, Any]] = {}
+
+    clean_cohort = (cohort or "").strip()
+    clean_class = (class_name or "").strip()
+    clean_search = (search or "").strip().lower()
+
+    for reg in regs:
+        u = reg.user
+        ev = event_by_id.get(reg.event_id)
+        if not u or not ev:
+            continue
+
+        if u.cohort:
+            cohorts_set.add(u.cohort)
+        if u.class_name:
+            classes_set.add(u.class_name)
+
+        if clean_cohort and clean_cohort.lower() != "all" and (u.cohort or "") != clean_cohort:
+            continue
+        if clean_class and clean_class.lower() != "all" and (u.class_name or "") != clean_class:
+            continue
+        if clean_search:
+            haystack = " ".join(
+                [
+                    u.student_code or "",
+                    u.username or "",
+                    u.full_name or "",
+                    u.class_name or "",
+                    u.cohort or "",
+                    u.faculty or "",
+                ]
+            ).lower()
+            if clean_search not in haystack:
+                continue
+
+        entry = student_agg.get(u.id)
+        if entry is None:
+            entry = {
+                "user_id": u.id,
+                "student_code": u.student_code or u.username,
+                "full_name": u.full_name,
+                "class_name": u.class_name or "",
+                "cohort": u.cohort or "",
+                "department": u.faculty or "",
+                "completed_events": 0,
+                "registered_events": 0,
+                "total_drl": 0,
+                "event_titles": [],
+            }
+            student_agg[u.id] = entry
+
+        entry["registered_events"] += 1
+        phases = valid_phases_by_pair.get((ev.id, u.id), set())
+        drl_eval = evaluate_student_event_drl(
+            valid_phases=phases,
+            midcheck_enabled=bool(ev.midcheck_enabled),
+            drl_points=ev.drl_points,
+            event_blocked=(ev.moderation_status == "locked" or ev.status == "cancelled"),
+        )
+        if drl_eval["is_completed"]:
+            entry["completed_events"] += 1
+            entry["total_drl"] += drl_eval["drl_earned"]
+            entry["event_titles"].append(ev.title)
+
+    items = sorted(
+        student_agg.values(),
+        key=lambda x: (-x["total_drl"], -x["completed_events"], x["student_code"] or x["full_name"]),
+    )
+    return {
+        "total_students": len(items),
+        "total_drl_awarded": sum(i["total_drl"] for i in items),
+        "total_completed_participations": sum(i["completed_events"] for i in items),
+        "cohorts": sorted(cohorts_set),
+        "classes": sorted(classes_set),
+        "items": items,
+    }
+
+
+@router.get("/reports/drl-summary")
+def get_btc_drl_summary_report(
+    search: Optional[str] = Query(None),
+    cohort: Optional[str] = Query(None),
+    class_name: Optional[str] = Query(None),
+    month: Optional[int] = Query(None, ge=1, le=12),
+    year: Optional[int] = Query(None, ge=2020, le=2100),
+    current_user: User = Depends(require_role(["btc", "admin"])),
+    db: Session = Depends(get_db),
+):
+    """Returns per-student DRL summary across BTC-owned (or all Admin) valid events."""
+    return _compute_drl_summary(
+        db=db,
+        current_user=current_user,
+        search=search,
+        cohort=cohort,
+        class_name=class_name,
+        month=month,
+        year=year,
+    )
+
+
+@router.get("/reports/drl-summary/export")
+def export_btc_drl_summary_excel(
+    search: Optional[str] = Query(None),
+    cohort: Optional[str] = Query(None),
+    class_name: Optional[str] = Query(None),
+    month: Optional[int] = Query(None, ge=1, le=12),
+    year: Optional[int] = Query(None, ge=2020, le=2100),
+    current_user: User = Depends(require_role(["btc", "admin"])),
+    db: Session = Depends(get_db),
+):
+    """Exports the Student DRL Summary report as a styled .xlsx workbook."""
+    summary = _compute_drl_summary(
+        db=db,
+        current_user=current_user,
+        search=search,
+        cohort=cohort,
+        class_name=class_name,
+        month=month,
+        year=year,
+    )
+    meta = {
+        "Người xuất báo cáo": f"{current_user.full_name} ({current_user.role.upper()})",
+        "Thời điểm xuất": vn_now().strftime("%d/%m/%Y %H:%M"),
+        "Bộ lọc Khóa": cohort or "Tất cả",
+        "Bộ lọc Lớp": class_name or "Tất cả",
+        "Tháng / Năm": f"{month or 'Tất cả'} / {year or 'Tất cả'}",
+        "Tổng sinh viên": summary["total_students"],
+        "Tổng lượt hoàn thành": summary["total_completed_participations"],
+        "Tổng điểm rèn luyện": summary["total_drl_awarded"],
+    }
+    buf = build_drl_summary_workbook(summary["items"], meta=meta)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="tong_hop_drl_kma.xlsx"'},
+    )
+
+
+@router.get("/reports/events/export")
+def export_btc_events_report_excel(
+    search: Optional[str] = Query(None),
+    month: Optional[int] = Query(None, ge=1, le=12),
+    year: Optional[int] = Query(None, ge=2020, le=2100),
+    current_user: User = Depends(require_role(["btc", "admin"])),
+    db: Session = Depends(get_db),
+):
+    """Exports BTC-owned (or all Admin) events report as a styled .xlsx workbook."""
+    query = _owned_events_query(db, current_user)
+    if year:
+        query = query.filter(extract("year", Event.start_time) == year)
+    if month:
+        query = query.filter(extract("month", Event.start_time) == month)
+    if search and search.strip():
+        s = f"%{escape_like(search.strip())}%"
+        query = query.filter(
+            or_(
+                Event.id.ilike(s, escape="\\"),
+                Event.title.ilike(s, escape="\\"),
+                Event.location_name.ilike(s, escape="\\"),
+                Event.organizer_name.ilike(s, escape="\\"),
+            )
+        )
+    events = query.order_by(Event.start_time.desc()).all()
+    serialized = serialize_events_batch(db, events, include_agendas=False)
+    buf = build_events_report_workbook(serialized)
+    return StreamingResponse(
+        buf,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="bao_cao_su_kien_kma.xlsx"'},
+    )

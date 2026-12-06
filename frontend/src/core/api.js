@@ -147,11 +147,24 @@ export const KmaApi = {
       err.status = response.status;
       throw err;
     }
+    let filename = fallbackFilename;
+    const disposition = response.headers.get('Content-Disposition') || '';
+    const utf8Match = disposition.match(/filename\*\s*=\s*UTF-8''([^;\n]+)/i);
+    const asciiMatch = disposition.match(/filename\s*=\s*"?([^";\n]+)"?/i);
+    if (utf8Match?.[1]) {
+      try {
+        filename = decodeURIComponent(utf8Match[1].trim());
+      } catch {
+        filename = utf8Match[1].trim();
+      }
+    } else if (asciiMatch?.[1]) {
+      filename = asciiMatch[1].trim();
+    }
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = fallbackFilename;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);

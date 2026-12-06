@@ -26,7 +26,6 @@ export default function AccountInfoPage({ roleOverride }) {
 
   const role = roleOverride || user.role || 'student';
   const isStudentMode = role === 'student';
-  const showLoginHistory = !isStudentMode;
 
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const [oldPassword, setOldPassword] = useState('');
@@ -61,13 +60,8 @@ export default function AccountInfoPage({ roleOverride }) {
     else if (role === 'admin') document.title = 'Hồ sơ Quản trị viên — KMA Hub';
     else document.title = 'Thông tin sinh viên — KMA Hub';
     refreshProfile();
-    if (showLoginHistory) {
-      loadLoginHistory();
-    } else {
-      setLoginHistory([]);
-      setLoadingLogins(false);
-    }
-  }, [role, showLoginHistory, refreshProfile, loadLoginHistory]);
+    loadLoginHistory();
+  }, [role, refreshProfile, loadLoginHistory]);
 
   const loginYears = useMemo(
     () => extractAvailableYears(loginHistory, (r) => r.logged_in_at),
@@ -441,9 +435,8 @@ export default function AccountInfoPage({ roleOverride }) {
           </div>
         )}
 
-        {/* Lịch sử phiên đăng nhập (Chỉ hiển thị cho Admin & BTC; đã ẩn cho Sinh viên) */}
-        {showLoginHistory && (
-          <div className="card" style={{ marginTop: 24 }}>
+        {/* Lịch sử phiên đăng nhập cá nhân (Sinh viên, BTC & Admin) */}
+        <div className="card" style={{ marginTop: 24 }}>
           <div className="card-header" style={{ flexWrap: 'wrap', gap: 10 }}>
             <h3 style={{ fontSize: 16, margin: 0 }}>Lịch sử phiên đăng nhập</h3>
             <span className="badge badge-neutral">{filteredLogins.length} phiên</span>
@@ -525,8 +518,7 @@ export default function AccountInfoPage({ roleOverride }) {
             onPageSizeChange={setLoginPageSize}
             itemLabel="phiên đăng nhập"
           />
-          </div>
-        )}
+        </div>
       </div>
 
       {/* Modal Đổi mật khẩu */}

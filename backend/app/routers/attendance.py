@@ -34,6 +34,7 @@ from ..schemas.schemas import (
     AttendanceSessionResponse,
     AttendanceVerifyResponse,
 )
+from ..services.event_helpers import evaluate_student_event_drl
 from ..services.gps_geofence import is_within_geofence
 from ..services.face_ai import (
     compute_image_hashes,
@@ -972,9 +973,22 @@ def get_my_attendance_summary(
         ci = item["checkin"]
         mc = item["midcheck"]
         co = item["checkout"]
-        ci_valid = bool(ci and ci["is_valid"])
-        mc_valid = (not item["midcheck_enabled"]) or bool(mc and mc["is_valid"])
-        co_valid = bool(co and co["is_valid"])
+        valid_phases = set()
+        if ci and ci["is_valid"]:
+            valid_phases.add("CHECKIN")
+        if mc and mc["is_valid"]:
+            valid_phases.add("MIDCHECK")
+        if co and co["is_valid"]:
+            valid_phases.add("CHECKOUT")
+
+        drl_eval = evaluate_student_event_drl(
+            valid_phases=valid_phases,
+            midcheck_enabled=bool(item["midcheck_enabled"]),
+            drl_points=item["drl_points"],
+            event_blocked=ev_disqualified,
+        )
+        all_required_done = drl_eval["completed_count"] == drl_eval["required_count"]
+
         has_pending_makeup = item["makeup_status"] == "PENDING_REVIEW"
         has_pending_att = (
             bool(ci and ci["validation_status"] == "PENDING_REVIEW")
@@ -982,10 +996,10 @@ def get_my_attendance_summary(
             or bool(co and co["validation_status"] == "PENDING_REVIEW")
         )
 
-        if ci_valid and mc_valid and co_valid:
+        if drl_eval["is_completed"] or (ev_disqualified and all_required_done):
             status_code = "valid"
             status_label = "Hợp lệ (SK tạm khóa/hủy)" if ev_disqualified else "Hợp lệ"
-            earned_drl = 0 if ev_disqualified else item["drl_points"]
+            earned_drl = drl_eval["drl_earned"]
         elif has_pending_makeup:
             status_code = "pending"
             status_label = "Chờ duyệt bù"
@@ -996,7 +1010,7 @@ def get_my_attendance_summary(
             earned_drl = 0
         else:
             status_code = "incomplete"
-            status_label = "Thiếu lượt" if (ci_valid or co_valid or (mc and mc["is_valid"])) else "Chưa đạt"
+            status_label = "Thiếu lượt" if (drl_eval["completed_count"] > 0 or bool(mc and mc["is_valid"])) else "Chưa đạt"
             earned_drl = 0
 
         item["status"] = status_code

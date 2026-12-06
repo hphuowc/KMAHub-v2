@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from openpyxl import load_workbook
 from PIL import Image
 
 # Ensure `backend/` is on sys.path regardless of CWD
@@ -29,9 +30,11 @@ from app.models.models import (  # noqa: E402
     AuditLog,
     Category,
     Event,
+    EventAgenda,
     EventRegistration,
     Location,
     LoginHistory,
+    MakeupRequest,
     Notification,
     User,
 )
@@ -115,7 +118,13 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
                 delete_uploaded_file(url)
 
             if self.created_event_ids:
+                self.db.query(MakeupRequest).filter(MakeupRequest.event_id.in_(self.created_event_ids)).delete(
+                    synchronize_session=False
+                )
                 self.db.query(Attendance).filter(Attendance.event_id.in_(self.created_event_ids)).delete(
+                    synchronize_session=False
+                )
+                self.db.query(EventAgenda).filter(EventAgenda.event_id.in_(self.created_event_ids)).delete(
                     synchronize_session=False
                 )
                 self.db.query(EventRegistration).filter(
@@ -485,6 +494,140 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         tampered = payload[:-1] + ("0" if payload[-1] != "0" else "1")
         ok_tampered, _ = verify_kiosk_qr_payload(tampered, "kma_ev_1", secret, step_seconds=5, grace_slots=1)
         self.assertFalse(ok_tampered)
+
+    # ------------------------------------------------------------------
+    # P1: BTC Duplicate Event, Bulk Makeup Review & Real .xlsx DRL Exports
+    # ------------------------------------------------------------------
+    def test_p1_btc_duplicate_event_bulk_makeup_and_drl_xlsx_exports(self):
+        btc_headers = _auth_header(self.btc_user)
+        stu_headers = _auth_header(self.student_user)
+
+        ev = self._create_temp_event(status_val="upcoming", start_offset_hours=3)
+        self.db.add(EventAgenda(event_id=ev.id, time_slot="08:00 - 09:00", title="Khai mạc", order_index=1))
+        self.db.add(EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"))
+        mk = MakeupRequest(
+            event_id=ev.id,
+            user_id=self.student_user.id,
+            check_type="BOTH",
+            reason="Minh chứng kiểm thử tự động điểm danh bù",
+            status="PENDING_REVIEW",
+        )
+        self.db.add(mk)
+        self.db.commit()
+        self.db.refresh(mk)
+
+        # Student must be blocked from duplicating events
+        self.assertEqual(
+            self.client.post(f"/api/btc/events/{ev.id}/duplicate", headers=stu_headers).status_code,
+            403,
+        )
+
+        # BTC duplicates own event cleanly
+        r_dup = self.client.post(f"/api/btc/events/{ev.id}/duplicate", headers=btc_headers)
+        self.assertEqual(r_dup.status_code, 200)
+        dup_id = r_dup.json()["data"]["event_id"]
+        self.created_event_ids.append(dup_id)
+        self.assertNotEqual(dup_id, ev.id)
+
+        # BTC bulk-approves makeup request -> creates BOTH (CHECKIN + CHECKOUT) valid attendances
+        r_bulk_mk = self.client.post(
+            "/api/btc/makeup/bulk-review",
+            headers=btc_headers,
+            json={"makeup_ids": [mk.id], "action": "approve"},
+        )
+        self.assertEqual(r_bulk_mk.status_code, 200)
+        self.assertEqual(r_bulk_mk.json()["succeeded_count"], 1)
+
+        # Second bulk call on already-reviewed request must skip
+        r_bulk_mk2 = self.client.post(
+            "/api/btc/makeup/bulk-review",
+            headers=btc_headers,
+            json={"makeup_ids": [mk.id], "action": "approve"},
+        )
+        self.assertEqual(r_bulk_mk2.status_code, 200)
+        self.assertEqual(r_bulk_mk2.json()["succeeded_count"], 0)
+        self.assertEqual(r_bulk_mk2.json()["skipped_count"], 1)
+
+        # Student DRL summary report reflects earned 5 DRL
+        r_drl = self.client.get("/api/btc/reports/drl-summary", headers=btc_headers)
+        self.assertEqual(r_drl.status_code, 200)
+        drl_body = r_drl.json()
+        self.assertEqual(drl_body["total_students"], 1)
+        self.assertEqual(drl_body["total_drl_awarded"], 5)
+
+        # All 3 real .xlsx export endpoints return valid OpenPyXL workbooks
+        for export_url in (
+            "/api/btc/reports/drl-summary/export",
+            "/api/btc/reports/events/export",
+            f"/api/btc/events/{ev.id}/registrants/export",
+        ):
+            r_xlsx = self.client.get(export_url, headers=btc_headers)
+            self.assertEqual(r_xlsx.status_code, 200, f"Export failed for {export_url}")
+            self.assertTrue(r_xlsx.content.startswith(b"PK\x03\x04"), f"Invalid XLSX magic for {export_url}")
+            wb = load_workbook(io.BytesIO(r_xlsx.content))
+            self.assertGreaterEqual(len(wb.sheetnames), 1)
+
+    # ------------------------------------------------------------------
+    # P1: System Config validates 8 real runtime params & drops placebo keys
+    # ------------------------------------------------------------------
+    def test_p1_system_config_runtime_params_validation(self):
+        admin_headers = _auth_header(self.admin_user)
+        r_orig = self.client.get("/api/admin/system-config", headers=admin_headers)
+        self.assertEqual(r_orig.status_code, 200)
+        orig = r_orig.json()
+
+        # Out-of-range default_radius (5m < 20m) must be rejected with 422
+        r_bad = self.client.put(
+            "/api/admin/system-config",
+            headers=admin_headers,
+            json={
+                "face_threshold_percent": 55.0,
+                "default_radius": 5,
+                "max_gps_acc": 100.0,
+                "checkin_window_before": 30,
+                "checkin_window_after": 30,
+                "checkout_window_before": 30,
+                "checkout_window_after": 30,
+                "makeup_hours_after_end": 24,
+            },
+        )
+        self.assertEqual(r_bad.status_code, 422)
+
+        try:
+            r_ok = self.client.put(
+                "/api/admin/system-config",
+                headers=admin_headers,
+                json={
+                    "face_threshold_percent": 56.0,
+                    "default_radius": 75,
+                    "max_gps_acc": 120.0,
+                    "checkin_window_before": 25,
+                    "checkin_window_after": 35,
+                    "checkout_window_before": 20,
+                    "checkout_window_after": 40,
+                    "makeup_hours_after_end": 48,
+                },
+            )
+            self.assertEqual(r_ok.status_code, 200)
+            r_after = self.client.get("/api/admin/system-config", headers=admin_headers).json()
+            self.assertEqual(r_after["default_radius"], 75)
+            self.assertEqual(r_after["makeup_hours_after_end"], 48)
+        finally:
+            # Always restore exact original runtime config
+            self.client.put(
+                "/api/admin/system-config",
+                headers=admin_headers,
+                json={
+                    "face_threshold_percent": orig["face_threshold_percent"],
+                    "default_radius": int(orig["default_radius"]),
+                    "max_gps_acc": float(orig["max_gps_acc"]),
+                    "checkin_window_before": int(orig["checkin_window_before"]),
+                    "checkin_window_after": int(orig["checkin_window_after"]),
+                    "checkout_window_before": int(orig["checkout_window_before"]),
+                    "checkout_window_after": int(orig["checkout_window_after"]),
+                    "makeup_hours_after_end": int(orig["makeup_hours_after_end"]),
+                },
+            )
 
 
 if __name__ == "__main__":

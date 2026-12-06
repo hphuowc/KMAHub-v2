@@ -35,6 +35,14 @@ def get_runtime_config(db: Session) -> Dict[str, Any]:
             return default
 
     face_threshold = max(50.0, min(60.0, as_float("face_threshold_percent", settings.FACE_MATCH_MIN_PERCENT)))
+    default_radius = max(20, min(500, as_int("default_radius", settings.DEFAULT_GPS_RADIUS_METERS)))
+    max_gps_acc = max(10.0, min(500.0, as_float("max_gps_acc", 100.0)))
+    checkin_window_before = max(5, min(180, as_int("checkin_window_before", settings.CHECKIN_BEFORE_START_MIN)))
+    checkin_window_after = max(5, min(180, as_int("checkin_window_after", settings.CHECKIN_AFTER_START_MIN)))
+    checkout_window_before = max(5, min(180, as_int("checkout_window_before", settings.CHECKOUT_BEFORE_END_MIN)))
+    checkout_window_after = max(5, min(180, as_int("checkout_window_after", settings.CHECKOUT_AFTER_END_MIN)))
+    makeup_hours_after_end = max(1, min(168, as_int("makeup_hours_after_end", settings.MAKEUP_AFTER_END_HOURS)))
+
     raw_banner_url = (raw.get("home_banner_url") or "").strip()
     raw_banner_mode = (raw.get("home_banner_mode") or "overlay").strip().lower()
     if raw_banner_mode not in ("overlay", "image_only"):
@@ -44,13 +52,13 @@ def get_runtime_config(db: Session) -> Dict[str, Any]:
         "ai_model": raw.get("ai_model", "InsightFace ArcFace"),
         "face_threshold_percent": face_threshold,
         "min_face_res": raw.get("min_face_res", "150 x 150 px"),
-        "default_radius": as_float("default_radius", settings.DEFAULT_GPS_RADIUS_METERS),
-        "max_gps_acc": as_float("max_gps_acc", 100.0),
-        "checkin_window_before": as_int("checkin_window_before", settings.CHECKIN_BEFORE_START_MIN),
-        "checkin_window_after": as_int("checkin_window_after", settings.CHECKIN_AFTER_START_MIN),
-        "checkout_window_before": as_int("checkout_window_before", settings.CHECKOUT_BEFORE_END_MIN),
-        "checkout_window_after": as_int("checkout_window_after", settings.CHECKOUT_AFTER_END_MIN),
-        "makeup_hours_after_end": as_int("makeup_hours_after_end", settings.MAKEUP_AFTER_END_HOURS),
+        "default_radius": default_radius,
+        "max_gps_acc": max_gps_acc,
+        "checkin_window_before": checkin_window_before,
+        "checkin_window_after": checkin_window_after,
+        "checkout_window_before": checkout_window_before,
+        "checkout_window_after": checkout_window_after,
+        "makeup_hours_after_end": makeup_hours_after_end,
         "home_banner_url": raw_banner_url,
         "home_banner_mode": raw_banner_mode,
     }

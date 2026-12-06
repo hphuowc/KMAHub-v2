@@ -277,15 +277,6 @@
   flex-wrap: wrap;
 }
 
-.hero-wave-graphic {
-  position: absolute;
-  right: -20px;
-  bottom: -10px;
-  width: 480px;
-  height: 260px;
-  pointer-events: none;
-}
-
 .student-hero-with-image {
   position: relative;
   border-radius: var(--radius-2xl);
@@ -412,9 +403,6 @@
   }
   .student-hero-headline {
     font-size: 20px;
-  }
-  .hero-wave-graphic {
-    display: none;
   }
 }
 
@@ -631,8 +619,7 @@
   .grid-cols-3 {
     grid-template-columns: 1fr !important;
   }
-  div[style*='grid-column: span 2'],
-  .span-2-responsive {
+  div[style*='grid-column: span 2'] {
     grid-column: span 1 !important;
   }
   .attendance-hero-card {

@@ -51,6 +51,7 @@ export default function EventCreatePage() {
   const [loadingInit, setLoadingInit] = useState(true);
   const [editError, setEditError] = useState('');
   const [isLockedEvent, setIsLockedEvent] = useState(false);
+  const [hasAttendanceActivity, setHasAttendanceActivity] = useState(false);
   const [formError, setFormError] = useState('');
 
   const [title, setTitle] = useState('');
@@ -66,7 +67,7 @@ export default function EventCreatePage() {
   const [lng, setLng] = useState('105.795833');
   const [radius, setRadius] = useState('50');
   const [attendanceMode, setAttendanceMode] = useState('kiosk_qr');
-  const [midcheckEnabled, setMidcheckEnabled] = useState(false);
+  const [hasMidcheck, setHasMidcheck] = useState(false);
   const [customLocationName, setCustomLocationName] = useState('');
   const [description, setDescription] = useState('');
   const [bannerUrl, setBannerUrl] = useState('');
@@ -78,6 +79,7 @@ export default function EventCreatePage() {
     setLoadingInit(true);
     setEditError('');
     setIsLockedEvent(false);
+    setHasAttendanceActivity(false);
     try {
       const catalog = await KmaApi.get('/events/meta/catalog');
       const catList = Array.isArray(catalog?.categories) ? catalog.categories : [];
@@ -88,9 +90,18 @@ export default function EventCreatePage() {
       if (isEditMode) {
         const ev = await KmaApi.get(`/events/${encodeURIComponent(editId)}`);
         setIsLockedEvent(ev.moderation_status === 'locked');
+        setHasAttendanceActivity(
+          Boolean(ev.has_attendance_activity || (ev.attended_count ?? 0) > 0)
+        );
         setTitle(ev.title || '');
-        setCategoryId(String(ev.category_id || catList[0]?.id || '1'));
-        setDrlPoints(String(ev.drl_points ?? 10));
+        const resolvedCatId = String(ev.category_id || catList[0]?.id || '');
+        const resolvedCat = catList.find((c) => String(c.id) === resolvedCatId);
+        setCategoryId(resolvedCatId);
+        const rawDrl = Number(ev.drl_points ?? resolvedCat?.min_drl ?? 5);
+        const clampedDrl = resolvedCat
+          ? Math.min(resolvedCat.max_drl, Math.max(resolvedCat.min_drl, Number.isFinite(rawDrl) ? rawDrl : resolvedCat.min_drl))
+          : rawDrl;
+        setDrlPoints(String(clampedDrl));
         setMaxSeats(String(ev.max_seats ?? 120));
         setTargetAudience(ev.target_audience || 'Toàn thể sinh viên Học viện KMA');
         setStartTimeInput(toDatetimeLocal(ev.start_time));
@@ -122,7 +133,7 @@ export default function EventCreatePage() {
         setLng(String(ev.longitude ?? 105.795833));
         setRadius(String(ev.radius_meters ?? 50));
         setAttendanceMode(ev.attendance_mode || 'kiosk_qr');
-        setMidcheckEnabled(Boolean(ev.midcheck_enabled));
+        setHasMidcheck(Boolean(ev.midcheck_enabled));
       } else {
         if (catList[0]) {
           setCategoryId(String(catList[0].id));
@@ -301,7 +312,7 @@ export default function EventCreatePage() {
       description: description.trim(),
       banner_url: safeBanner || null,
       attendance_mode: attendanceMode,
-      midcheck_enabled: Boolean(midcheckEnabled),
+      midcheck_enabled: Boolean(hasMidcheck),
       agendas: cleanAgendas,
     };
 
@@ -423,8 +434,15 @@ export default function EventCreatePage() {
             <div className="grid grid-cols-2 gap-4">
               {(() => {
                 const selectedCat = categories.find((c) => String(c.id) === String(categoryId));
-                const minDrl = selectedCat?.min_drl ?? 1;
-                const maxDrl = selectedCat?.max_drl ?? 25;
+                const minDrl = selectedCat ? Number(selectedCat.min_drl) : null;
+                const maxDrl = selectedCat ? Number(selectedCat.max_drl) : null;
+                const drlOptions = [];
+                if (selectedCat && Number.isFinite(minDrl) && Number.isFinite(maxDrl) && maxDrl >= minDrl) {
+                  for (let pts = minDrl; pts <= maxDrl; pts += 1) {
+                    drlOptions.push(pts);
+                  }
+                }
+                const drlDisabled = !selectedCat || isLockedEvent || (isEditMode && hasAttendanceActivity);
                 return (
                   <>
                     <div className="form-group">
@@ -435,6 +453,7 @@ export default function EventCreatePage() {
                         id="evCat"
                         className="form-select"
                         value={categoryId}
+                        disabled={isLockedEvent || (isEditMode && hasAttendanceActivity)}
                         onChange={(e) => {
                           const nextId = e.target.value;
                           setCategoryId(nextId);
@@ -448,6 +467,7 @@ export default function EventCreatePage() {
                           }
                         }}
                       >
+                        {categories.length === 0 && <option value="">Chọn danh mục</option>}
                         {categories.map((c) => (
                           <option key={c.id} value={String(c.id)}>
                             {c.name}{' '}
@@ -462,16 +482,36 @@ export default function EventCreatePage() {
                       <label className="form-label" htmlFor="evDrl">
                         Điểm rèn luyện <span className="required">*</span>
                       </label>
-                      <input
+                      <select
                         id="evDrl"
-                        type="number"
-                        min={minDrl}
-                        max={maxDrl}
-                        className="form-input"
-                        value={drlPoints}
+                        className="form-select"
+                        value={selectedCat ? drlPoints : ''}
+                        disabled={drlDisabled}
+                        title={
+                          !selectedCat
+                            ? 'Vui lòng chọn danh mục sự kiện trước'
+                            : isEditMode && hasAttendanceActivity
+                            ? 'Không thể thay đổi điểm rèn luyện khi sự kiện đã phát sinh lượt điểm danh'
+                            : undefined
+                        }
                         onChange={(e) => setDrlPoints(e.target.value)}
                         required
-                      />
+                      >
+                        {!selectedCat ? (
+                          <option value="">Chọn danh mục trước</option>
+                        ) : (
+                          drlOptions.map((pts) => (
+                            <option key={pts} value={String(pts)}>
+                              +{pts} điểm rèn luyện
+                            </option>
+                          ))
+                        )}
+                      </select>
+                      {isEditMode && hasAttendanceActivity && (
+                        <div className="form-hint">
+                          Khóa chỉnh sửa ĐRL vì sự kiện đã phát sinh dữ liệu điểm danh.
+                        </div>
+                      )}
                     </div>
                   </>
                 );
@@ -715,8 +755,8 @@ export default function EventCreatePage() {
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13.5, cursor: 'pointer' }}>
                   <input
                     type="checkbox"
-                    checked={midcheckEnabled}
-                    onChange={(e) => setMidcheckEnabled(e.target.checked)}
+                    checked={hasMidcheck}
+                    onChange={(e) => setHasMidcheck(e.target.checked)}
                     style={{ width: 16, height: 16, accentColor: 'var(--color-primary)' }}
                   />
                   <span>Bật mốc điểm danh giữa giờ (BTC bấm mở nhanh 3 phút)</span>

@@ -96,6 +96,14 @@ export function FeedbackProvider({ children }) {
     []
   );
 
+  const isDialogOpen = Boolean(dialog);
+
+  useEffect(() => {
+    if (!isDialogOpen) return undefined;
+    acquireBodyScrollLock();
+    return () => releaseBodyScrollLock();
+  }, [isDialogOpen]);
+
   useEffect(() => {
     if (!dialog) return undefined;
     const onKeyDown = (e) => {

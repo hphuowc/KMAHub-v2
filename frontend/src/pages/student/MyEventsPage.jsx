@@ -2,7 +2,8 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import { KmaApi } from '../../core/api.js';
-import { formatEventTimeRange } from '../../core/dataStore.js';
+import { normalizeVietnamIso } from '../../core/config.js';
+import { formatDateTimeVN, formatEventTimeRange } from '../../core/dataStore.js';
 import {
   DEFAULT_PAGE_SIZE,
   subscribeEventsChanged,
@@ -193,7 +194,19 @@ export default function MyEventsPage() {
                 </tr>
               </thead>
               <tbody>
-                {paged.map((ev) => (
+                {paged.map((ev) => {
+                  const canCancel = canCancelRegistration(ev);
+                  const deadlineMs = ev.registration_deadline
+                    ? new Date(normalizeVietnamIso(ev.registration_deadline)).getTime()
+                    : Number.NaN;
+                  const isPastDeadline =
+                    ev.registration_deadline &&
+                    !Number.isNaN(deadlineMs) &&
+                    Date.now() > deadlineMs;
+                  const deadlineText = ev.registration_deadline
+                    ? formatDateTimeVN(ev.registration_deadline)
+                    : '';
+                  return (
                   <tr key={ev.id}>
                     <td>
                       <Link
@@ -208,14 +221,31 @@ export default function MyEventsPage() {
                       </div>
                     </td>
                     <td style={{ whiteSpace: 'nowrap' }}>
-                      {formatEventTimeRange(ev.start_time, ev.end_time)}
+                      <div>{formatEventTimeRange(ev.start_time, ev.end_time)}</div>
+                      {deadlineText && (
+                        <div
+                          style={{
+                            fontSize: 12,
+                            marginTop: 3,
+                            color:
+                              isPastDeadline && ev.status === 'upcoming'
+                                ? 'var(--color-warning)'
+                                : 'var(--color-text-muted)',
+                            fontWeight: isPastDeadline && ev.status === 'upcoming' ? 600 : 400,
+                          }}
+                        >
+                          {isPastDeadline
+                            ? `Đã quá hạn hủy (${deadlineText})`
+                            : `Hạn hủy ĐK: ${deadlineText}`}
+                        </div>
+                      )}
                     </td>
                     <td>
                       <span className="badge badge-warning">+{ev.drl_points} ĐRL</span>
                     </td>
                     <td>{renderStatusBadge(ev.status)}</td>
                     <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                      <div style={{ display: 'inline-flex', gap: 8 }}>
+                      <div style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
                         <Link
                           to={`/student/events/${encodeURIComponent(ev.id)}`}
                           state={{ from: 'my-events' }}
@@ -234,7 +264,7 @@ export default function MyEventsPage() {
                             Điểm danh
                           </button>
                         )}
-                        {canCancelRegistration(ev) && (
+                        {canCancel && (
                           <button
                             type="button"
                             className="btn btn-danger btn-sm"
@@ -247,7 +277,8 @@ export default function MyEventsPage() {
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

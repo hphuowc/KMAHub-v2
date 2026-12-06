@@ -17,9 +17,9 @@
 - **Hồ sơ cá nhân**: Đồng bộ ảnh xác minh do Admin tải lên làm ảnh đại diện (thumbnail chống răng cưa Lanczos), trạng thái xác minh khuôn mặt (`Đã xác minh` / `Chưa xác minh`), đổi mật khẩu (thu hồi phiên cũ) và đăng xuất tất cả thiết bị.
 
 ### 2. Phân hệ Ban Tổ Chức (`/btc/*`)
-- **Quản lý & Xuất bản sự kiện**: Tạo/chỉnh sửa sự kiện, chọn danh mục (tự đồng bộ khung ĐRL), chọn địa điểm GPS trực quan trên **bản đồ TrackAsia MapLibre** (tìm kiếm địa chỉ & kéo ghim tọa độ), chế độ điểm danh (`kiosk_qr` / `gps_only`), bật/tắt điểm danh giữa giờ (`midcheck`), đóng/mở đăng ký, và xóa sự kiện an toàn (chặn xóa sự kiện đang diễn ra hoặc đã phát sinh dữ liệu điểm danh/ĐRL).
+- **Quản lý & Xuất bản sự kiện**: Tạo/chỉnh sửa/nhân bản sự kiện (`POST /api/btc/events/{id}/duplicate`), chọn danh mục (khóa danh sách ĐRL đúng khung `[min_drl, max_drl]`), chọn địa điểm GPS trực quan trên **bản đồ TrackAsia MapLibre** (tìm kiếm địa chỉ & kéo ghim tọa độ), chế độ điểm danh (`kiosk_qr` / `gps_only`), bật/tắt điểm danh giữa giờ (`midcheck`), đóng/mở đăng ký, và xóa sự kiện an toàn (chặn xóa sự kiện đang diễn ra hoặc đã phát sinh dữ liệu điểm danh/ĐRL).
 - **Màn hình chiếu Kiosk QR toàn màn hình (`/btc/events/:eventId/kiosk`)**: Hiển thị mã QR động 5 giây, đồng hồ đếm ngược, nút mở/đóng nhanh pha điểm danh (`Check-in`, `Giữa giờ`, `Check-out` — tự khóa sau khi kết thúc khung điểm danh sự kiện) và thống kê hội trường thời gian thực.
-- **Giám sát điểm danh, Duyệt bù & Nhật ký hoạt động**: So sánh trực quan 3 ảnh song song (**Ảnh hồ sơ – Ảnh chính diện – Ảnh quay đầu**), duyệt/từ chối ngoại lệ và đơn điểm danh bù, theo dõi nhật ký hoạt động sự kiện (Activity Logs), lọc theo pha/trạng thái/tháng/năm, xuất báo cáo CSV/Excel.
+- **Giám sát điểm danh, Duyệt bù hàng loạt & Báo cáo ĐRL `.xlsx`**: So sánh trực quan 3 ảnh song song (**Ảnh hồ sơ – Ảnh chính diện – Ảnh quay đầu**), duyệt/từ chối ngoại lệ và duyệt hàng loạt đơn điểm danh bù (`POST /api/btc/makeup/bulk-review`), tổng hợp ĐRL sinh viên theo khóa/lớp/thời gian và xuất file **Excel `.xlsx` thật** (dùng `openpyxl`, chống Excel formula injection).
 
 ### 3. Phân hệ Quản trị viên (`/admin/*`)
 - **Quản lý tài khoản & Nhập hàng loạt Excel/CSV**: Cấp tài khoản, sửa, đặt lại mật khẩu theo chính sách phân vai (**Sinh viên**: mặc định theo mã sinh viên để thuận tiện bàn giao; **Admin & BTC** tạo thủ công/đặt lại: sinh mật khẩu tạm ngẫu nhiên mật mã học `secrets.token_urlsafe(9)`; **nhập hàng loạt Excel/CSV**: sinh mật khẩu tạm ngẫu nhiên — tất cả đều bắt buộc đổi mật khẩu ở lần đăng nhập đầu tiên `must_change_password = True`), khóa/mở khóa, xóa; tải file mẫu `.xlsx`/`.csv` và nhập hàng loạt tới 2.000 tài khoản.
@@ -45,42 +45,53 @@
 ```text
 KMA Hub/
 ├── README.md
+├── .gitattributes                      # Chuẩn hóa xuống dòng LF toàn repo
+├── .editorconfig                       # Quy chuẩn thụt lề & mã hóa UTF-8
 ├── .gitignore                          # Tự loại trừ .env, ảnh nhạy cảm (faces/evidences/attendance) và seed nội bộ
 ├── .gitignore.production.example       # Mẫu .gitignore nghiêm ngặt khi công khai/triển khai Production
-├── package.json                        # Script chạy đồng bộ dev/build từ thư mục gốc
-├── start_all.bat                       # Khởi chạy nhanh cả Backend & Frontend trên Windows
-├── start_backend.bat                   # Khởi chạy nhanh Backend (ưu tiên backend/.venv Python 3.12)
-├── start_frontend.bat                  # Khởi chạy nhanh Frontend (Vite)
-├── start_mobile_https.bat              # Khởi chạy chế độ HTTPS LAN để test Camera & GPS trực tiếp trên điện thoại
+├── docker-compose.yml                  # Triển khai Production 3 dịch vụ (MySQL 8.0 + FastAPI + Nginx)
+├── package.json                        # Script đồng bộ dev / tunnel / build / test từ thư mục gốc
+├── deploy/
+│   └── nginx.conf                      # Cấu hình Nginx Production (CSP, security headers, proxy /api/, SPA fallback)
 ├── scripts/
-│   └── dev.mjs                         # Bộ điều phối chạy song song Backend + Frontend
+│   ├── dev.mjs                         # Bộ điều phối chạy song song Backend + Frontend cục bộ
+│   └── start_tunnel_backend.mjs        # Khởi chạy Backend + Cloudflare HTTPS Tunnel (Named / Quick)
 │
 ├── frontend/                           # Ứng dụng React + Vite (SPA)
 │   ├── .env.example
+│   ├── eslint.config.js                # Cấu hình ESLint kiểm tra cú pháp & no-undef
+│   ├── vercel.json                     # SPA rewrite & HTTP security headers cho Vercel
+│   ├── Dockerfile                      # Multi-stage build Node -> Nginx
 │   ├── package.json
-│   ├── vite.config.js                  # Proxy /api & /uploads -> 127.0.0.1:8000 (timeout 10 phút cho ZIP lớn)
+│   ├── vite.config.js                  # Proxy /api & /uploads -> 127.0.0.1:8000 (tiêm dev CSP chỉ khi vite dev)
 │   ├── public/images/                  # Logo & ảnh tĩnh
 │   └── src/
-│       ├── core/                       # api.js, config.js, dataStore.js
+│       ├── core/                       # api.js, config.js, dataStore.js, listUtils.js
+│       ├── hooks/                      # useLiveClock.js, useTableSelection.js
 │       ├── context/                    # AuthContext, NotificationContext, FeedbackContext
 │       ├── routes/AppRouter.jsx        # Phân tuyến 3 vai trò + React.lazy code-splitting
-│       ├── layouts/                    # StudentLayout, BtcLayout, AdminLayout
-│       ├── components/                 # Modal, Pagination, ProtectedImage, TrackAsiaMapPicker, NotificationPopover, MonthYearFilter...
+│       ├── layouts/                    # DashboardSidebarLayout, StudentLayout, BtcLayout, AdminLayout
+│       ├── components/                 # Modal, Pagination, BulkSelectionBar, BtcEventContextBar, ProtectedImage, TrackAsiaMapPicker...
 │       ├── styles/                     # base.css, components.css, layouts.css, pages.css
 │       └── pages/
 │           ├── auth/                   # LoginPage
 │           ├── common/                 # AccountInfoPage, ActivityLogsPage, ForbiddenPage, NotFoundPage
 │           ├── student/                # Home, MyEvents, EventDetail, Attendance, History, Makeup
 │           ├── btc/                    # Dashboard, Events, EventCreate, Registrants, Attendance, KioskQr, Reports
-│           └── admin/                  # Dashboard, Users, Events, Categories, Locations, AuditLogs, System
+│           └── admin/                  # Dashboard, Users (+users/ modals), Events, Categories, Locations, AuditLogs, System (+system/ panels)
 │
 ├── backend/                            # API Server (Python FastAPI)
 │   ├── .env.example
+│   ├── Dockerfile
+│   ├── ruff.toml                       # Quy chuẩn lint & format Python (Ruff)
 │   ├── requirements.txt
 │   ├── models/                         # Chứa 3 mô hình ONNX: det_500m.onnx, w600k_mbf.onnx, minifasnet_v2.onnx
 │   ├── uploads/                        # Ảnh tải lên (banners công khai; faces/evidences/attendance bảo mật; .thumbs/)
+│   ├── tests/                          # Bộ kiểm thử bảo mật, chống gian lận & nghiệp vụ (unittest / pytest)
 │   ├── scripts/
 │   │   ├── download_models.py          # Tải tự động 3 mô hình ONNX chính thức
+│   │   ├── cleanup_stale_data.py       # Dọn dẹp nonce hết hạn, thông báo cũ & ảnh banner mồ côi (--dry-run / --execute)
+│   │   ├── dump_seed_data.py           # Xuất dữ liệu seed phục vụ sao lưu/kiểm thử
 │   │   ├── migrate_kiosk_liveness.py   # Migration không mất dữ liệu cho Kiosk QR, Liveness & attempt_count
 │   │   ├── migrate_audit_login_history.py # Migration bảng login_history & cột audit_logs.event_id (FK + index)
 │   │   └── migrate_indexes_perf.py     # Migration bổ sung composite & media authorization indexes MySQL
@@ -89,8 +100,8 @@ KMA Hub/
 │       ├── core/                       # config.py, database.py, security.py, dependencies.py, time_utils.py
 │       ├── models/models.py            # Khai báo 16 bảng SQLAlchemy ORM
 │       ├── schemas/schemas.py          # Pydantic request/response schemas
-│       ├── routers/                    # auth, events, attendance, makeup, btc, admin, notifications, media
-│       └── services/                   # face_ai, kiosk_qr, gps_geofence, time_engine, uploads, event_helpers, login_history_service, system_config_service
+│       ├── routers/                    # auth, events, attendance, makeup, btc, admin (+admin_modules/), notifications, media
+│       └── services/                   # face_ai, kiosk_qr, gps_geofence, time_engine, uploads, event_helpers, excel_report_service, rate_limiter, login_history_service, system_config_service
 │
 ├── database/
 │   ├── schema.sql                      # Script khởi tạo cấu trúc 16 bảng MySQL
@@ -167,14 +178,17 @@ npm install
 ```
 
 ### Bước 4 — Khởi chạy Hệ thống
-- **Cách 1 (Khuyên dùng — chạy cả Backend & Frontend trong 1 lệnh từ thư mục gốc):**
+- **Cách 1 (Khuyên dùng — chạy cả Backend & Frontend cục bộ trong 1 lệnh từ thư mục gốc):**
   ```bash
   npm run dev
   ```
-  *(Hoặc nhấp đúp `start_all.bat` trên Windows. Để thử Camera & GPS trên điện thoại qua LAN, dùng `start_mobile_https.bat`.)*
-- **Cách 2 (Chạy riêng từng dịch vụ):**
-  - Backend: `cd backend && .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload`
-  - Frontend: `cd frontend && npm run dev`
+- **Cách 2 (Mở Backend qua Cloudflare HTTPS Tunnel để kết nối với Frontend triển khai trên Vercel/điện thoại):**
+  ```bash
+  npm run tunnel
+  ```
+- **Cách 3 (Chạy riêng từng dịch vụ):**
+  - Backend: `npm run dev:backend`
+  - Frontend: `npm run dev:frontend`
 - **Build bản Production cho Frontend:**
   ```bash
   npm run build

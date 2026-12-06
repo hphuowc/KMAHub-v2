@@ -1,0 +1,240 @@
+"""
+KMA Hub — Admin Events Supervision Sub-Router (DEC-02a Hậu kiểm)
+File: backend/app/routers/admin_modules/events.py
+"""
+
+from typing import List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from ...core.database import get_db
+from ...core.dependencies import require_role
+from ...core.time_utils import vn_now
+from ...models.models import Event, Notification, User
+from ...schemas.schemas import (
+    AdminEventsBulkActionRequest,
+    BulkActionResponse,
+    BulkActionSkippedItem,
+    EventModerationRequest,
+    EventResponse,
+    MessageResponse,
+)
+from ...services.event_helpers import (
+    compute_effective_status,
+    perform_event_deletion,
+    safe_delete_event_banner,
+    serialize_event,
+    serialize_events_batch,
+)
+from ...services.system_config_service import record_audit_log
+
+router = APIRouter()
+
+
+@router.get("/events", response_model=List[EventResponse])
+def list_all_events_admin(
+    moderation_status: Optional[str] = Query(None),
+    current_user: User = Depends(require_role(["admin"])),
+    db: Session = Depends(get_db),
+):
+    """Lists all school-wide events with live registration, attendance & admin deletion eligibility."""
+    _ = current_user
+    query = db.query(Event)
+    if moderation_status and moderation_status != "all":
+        query = query.filter(Event.moderation_status == moderation_status)
+    events = query.order_by(Event.start_time.desc()).all()
+    return serialize_events_batch(db, events, include_delete_meta=True)
+
+
+@router.post("/events/bulk-action", response_model=BulkActionResponse)
+def bulk_action_events_admin(
+    payload: AdminEventsBulkActionRequest,
+    current_user: User = Depends(require_role(["admin"])),
+    db: Session = Depends(get_db),
+):
+    """Admin Event Supervision bulk action: delete / lock / unlock up to 500 events (sorted FOR UPDATE)."""
+    unique_ids = sorted(set(payload.event_ids))
+    succeeded_ids: List[str] = []
+    skipped: List[BulkActionSkippedItem] = []
+    banners_to_cleanup: List[str] = []
+    now = vn_now()
+    clean_reason = (payload.reason or "").strip()[:255] or None
+
+    for eid in unique_ids:
+        ev = db.query(Event).filter(Event.id == eid).with_for_update().first()
+        if not ev:
+            skipped.append(
+                BulkActionSkippedItem(id=eid, label=str(eid), reason="Không tìm thấy sự kiện.")
+            )
+            continue
+
+        if payload.action == "delete":
+            try:
+                res = perform_event_deletion(db, ev, current_user, reason=clean_reason)
+            except HTTPException as exc:
+                skipped.append(
+                    BulkActionSkippedItem(id=ev.id, label=ev.title, reason=str(exc.detail))
+                )
+                continue
+            if res.get("banner_url"):
+                banners_to_cleanup.append(res["banner_url"])
+            succeeded_ids.append(ev.id)
+        elif payload.action == "lock":
+            if ev.moderation_status == "locked":
+                skipped.append(
+                    BulkActionSkippedItem(
+                        id=ev.id,
+                        label=ev.title,
+                        reason="Sự kiện đã ở trạng thái tạm khóa.",
+                    )
+                )
+                continue
+            ev.moderation_status = "locked"
+            ev.registration_open = False
+            ev.manual_phase = None
+            ev.manual_phase_expires_at = None
+            detail_msg = clean_reason or "Khóa bởi Quản trị viên."
+            if ev.organizer_id:
+                db.add(
+                    Notification(
+                        user_id=ev.organizer_id,
+                        target_role="btc",
+                        title="Tạm khóa sự kiện vi phạm",
+                        content=f"Sự kiện \"{ev.title}\": {detail_msg}",
+                        type="danger",
+                        link="/btc/events",
+                        created_at=now,
+                    )
+                )
+            succeeded_ids.append(ev.id)
+        elif payload.action == "unlock":
+            if ev.moderation_status == "approved":
+                skipped.append(
+                    BulkActionSkippedItem(
+                        id=ev.id,
+                        label=ev.title,
+                        reason="Sự kiện đang ở trạng thái hiển thị bình thường.",
+                    )
+                )
+                continue
+            ev.moderation_status = "approved"
+            eff_status = compute_effective_status(ev, now)
+            past_deadline = bool(ev.registration_deadline and now > ev.registration_deadline)
+            if eff_status not in ("ended", "cancelled") and not past_deadline:
+                ev.registration_open = True
+            detail_msg = clean_reason or "Khôi phục trạng thái hiển thị công khai."
+            if ev.organizer_id:
+                db.add(
+                    Notification(
+                        user_id=ev.organizer_id,
+                        target_role="btc",
+                        title="Mở khóa sự kiện",
+                        content=f"Sự kiện \"{ev.title}\": {detail_msg}",
+                        type="success",
+                        link="/btc/events",
+                        created_at=now,
+                    )
+                )
+            succeeded_ids.append(ev.id)
+
+    action_meta = {
+        "delete": ("Xóa sự kiện hàng loạt (Giám sát Admin)", "xóa"),
+        "lock": ("Tạm khóa sự kiện hàng loạt", "tạm khóa"),
+        "unlock": ("Mở khóa sự kiện hàng loạt", "mở khóa"),
+    }
+    audit_action, verb = action_meta[payload.action]
+    if succeeded_ids:
+        detail_str = f"Thành công: {len(succeeded_ids)} | Bỏ qua: {len(skipped)}"
+        if clean_reason:
+            detail_str += f" | Lý do: {clean_reason}"
+        record_audit_log(
+            db,
+            current_user,
+            action=audit_action,
+            target=f"{len(succeeded_ids)} sự kiện",
+            detail=detail_str,
+            event_id=(succeeded_ids[0] if payload.action != "delete" and len(succeeded_ids) == 1 else None),
+        )
+    db.commit()
+
+    for b_url in banners_to_cleanup:
+        safe_delete_event_banner(db, b_url)
+
+    return BulkActionResponse(
+        message=f"Đã {verb} {len(succeeded_ids)} sự kiện"
+        + (f" (bỏ qua {len(skipped)} sự kiện)." if skipped else "."),
+        succeeded_count=len(succeeded_ids),
+        skipped_count=len(skipped),
+        succeeded_ids=succeeded_ids,
+        skipped=skipped,
+    )
+
+
+@router.patch("/events/{event_id}/moderation", response_model=EventResponse)
+def update_event_moderation(
+    event_id: str,
+    payload: EventModerationRequest,
+    current_user: User = Depends(require_role(["admin"])),
+    db: Session = Depends(get_db),
+):
+    """Hậu kiểm Admin: locks violating events or restores them to approved."""
+    ev = db.query(Event).filter(Event.id == event_id).first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+
+    now = vn_now()
+    ev.moderation_status = payload.moderation_status
+    if payload.moderation_status == "locked":
+        ev.registration_open = False
+        ev.manual_phase = None
+        ev.manual_phase_expires_at = None
+    else:
+        eff_status = compute_effective_status(ev, now)
+        past_deadline = bool(ev.registration_deadline and now > ev.registration_deadline)
+        if eff_status not in ("ended", "cancelled") and not past_deadline:
+            ev.registration_open = True
+
+    action = "Tạm khóa sự kiện vi phạm" if payload.moderation_status == "locked" else "Mở khóa sự kiện"
+    detail = payload.reason or ("Khôi phục trạng thái hiển thị công khai." if payload.moderation_status == "approved" else "Khóa bởi Quản trị viên.")
+    record_audit_log(db, current_user, action=action, target=ev.title, detail=detail, event_id=ev.id)
+
+    db.add(
+        Notification(
+            user_id=ev.organizer_id,
+            target_role="btc",
+            title=action,
+            content=f"Sự kiện \"{ev.title}\": {detail}",
+            type="danger" if payload.moderation_status == "locked" else "success",
+            link="/btc/events",
+            created_at=now,
+        )
+    )
+    db.commit()
+    db.refresh(ev)
+    return serialize_event(db, ev, include_delete_meta=True)
+
+
+@router.delete("/events/{event_id}", response_model=MessageResponse)
+def delete_event_admin(
+    event_id: str,
+    reason: Optional[str] = Query(None, max_length=255),
+    current_user: User = Depends(require_role(["admin"])),
+    db: Session = Depends(get_db),
+):
+    """
+    Admin Event Supervision deletion (100% synchronized with BTC via `perform_event_deletion`):
+    - Strictly blocks ongoing events and any event with attendance logs or makeup requests (preserves DRL history).
+    - Cleans up old event notifications, notifies BTC organizer & registered students, logs audit entry, and cleans up banner.
+    """
+    ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+
+    result = perform_event_deletion(db, ev, current_user, reason=reason)
+    db.commit()
+
+    if result.get("banner_url"):
+        safe_delete_event_banner(db, result["banner_url"])
+
+    return MessageResponse(message=f"Đã xóa sự kiện '{result['title']}' thành công.")

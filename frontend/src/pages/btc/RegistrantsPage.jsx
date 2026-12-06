@@ -4,10 +4,10 @@ import { KmaApi } from '../../core/api.js';
 import { normalizeVietnamIso } from '../../core/config.js';
 import { downloadCsv, formatDateTimeVN } from '../../core/dataStore.js';
 import {
-  DEFAULT_PAGE_SIZE,
   extractCohort,
   compareVietnameseNames,
 } from '../../core/listUtils.js';
+import { useTableSelection } from '../../hooks/useTableSelection.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
@@ -53,10 +53,7 @@ export default function RegistrantsPage() {
   const [statusFilter, setStatusFilter] = useState('all');
   const [sortBy, setSortBy] = useState('default');
   const [searchTerm, setSearchTerm] = useState('');
-
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
-  const [selectedRowIds, setSelectedRowIds] = useState(() => new Set());
+  const [exportingExcel, setExportingExcel] = useState(false);
 
   useEffect(() => {
     document.title = 'Danh sách sinh viên đăng ký — KMA Hub';
@@ -197,38 +194,23 @@ export default function RegistrantsPage() {
     return sorted;
   }, [students, cohortFilter, classFilter, facultyFilter, statusFilter, searchTerm, sortBy]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredAndSorted.length / pageSize));
-  useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
-  }, [page, totalPages]);
-
-  const paged = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filteredAndSorted.slice(start, start + pageSize);
-  }, [filteredAndSorted, page, pageSize]);
-
-  // Prune selection against current filtered list
-  useEffect(() => {
-    const validIds = new Set(filteredAndSorted.map((s) => s.registration_id));
-    setSelectedRowIds((prev) => {
-      if (prev.size === 0) return prev;
-      const next = new Set();
-      prev.forEach((id) => {
-        if (validIds.has(id)) next.add(id);
-      });
-      return next.size === prev.size ? prev : next;
-    });
-  }, [filteredAndSorted]);
-
-  const selectedOnPageCount = useMemo(
-    () => paged.filter((s) => selectedRowIds.has(s.registration_id)).length,
-    [paged, selectedRowIds]
-  );
-
-  const allPageSelected = paged.length > 0 && selectedOnPageCount === paged.length;
-  const somePageSelected = selectedOnPageCount > 0 && !allPageSelected;
-  const allFilteredSelected =
-    filteredAndSorted.length > 0 && selectedRowIds.size === filteredAndSorted.length;
+  const {
+    page,
+    setPage,
+    pageSize,
+    setPageSize,
+    pagedItems: paged,
+    selectedIds: selectedRowIds,
+    allPageSelected,
+    somePageSelected,
+    allFilteredSelected,
+    toggleSelectPage,
+    toggleSelectRow: toggleSelectOne,
+    selectAllFiltered,
+    clearSelection,
+  } = useTableSelection(filteredAndSorted, {
+    getId: (s) => s.registration_id,
+  });
 
   useEffect(() => {
     if (selectAllRef.current) {
@@ -236,29 +218,20 @@ export default function RegistrantsPage() {
     }
   }, [somePageSelected]);
 
-  const toggleSelectPage = () => {
-    if (paged.length === 0) return;
-    setSelectedRowIds((prev) => {
-      const next = new Set(prev);
-      if (allPageSelected) {
-        paged.forEach((s) => next.delete(s.registration_id));
-      } else {
-        paged.forEach((s) => next.add(s.registration_id));
-      }
-      return next;
-    });
-  };
-
-  const toggleSelectOne = (regId) => {
-    setSelectedRowIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(regId)) {
-        next.delete(regId);
-      } else {
-        next.add(regId);
-      }
-      return next;
-    });
+  const handleExportExcel = async () => {
+    if (!selectedId || exportingExcel) return;
+    setExportingExcel(true);
+    try {
+      await KmaApi.downloadFile(
+        `/btc/events/${encodeURIComponent(selectedId)}/registrants/export`,
+        `danh_sach_${selectedId}.xlsx`
+      );
+      toast.success('Đã xuất file Excel (.xlsx) danh sách sinh viên đăng ký thành công.');
+    } catch (err) {
+      toast.error(err.message || 'Không thể xuất file Excel danh sách đăng ký.');
+    } finally {
+      setExportingExcel(false);
+    }
   };
 
   const exportRowsToCsv = (rows, filenamePrefix) => {
@@ -318,7 +291,7 @@ export default function RegistrantsPage() {
             </p>
           )}
         </div>
-        <div style={{ display: 'flex', gap: 10 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           {selectedId && (
             <Link
               to={`/btc/attendance?eventId=${encodeURIComponent(selectedId)}`}
@@ -329,11 +302,19 @@ export default function RegistrantsPage() {
           )}
           <button
             type="button"
-            className="btn btn-primary btn-sm"
+            className="btn btn-outline btn-sm"
             disabled={filteredAndSorted.length === 0}
             onClick={handleExportCsv}
           >
-            Xuất file CSV / Excel
+            Xuất CSV
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={!selectedId || exportingExcel || students.length === 0}
+            onClick={handleExportExcel}
+          >
+            {exportingExcel ? 'Đang tạo Excel...' : 'Xuất Excel (.xlsx)'}
           </button>
         </div>
       </div>
@@ -399,7 +380,7 @@ export default function RegistrantsPage() {
                 setFacultyFilter('all');
                 setStatusFilter('all');
                 setSearchTerm('');
-                setSelectedRowIds(new Set());
+                clearSelection();
                 setPage(1);
               }}
             >
@@ -527,10 +508,8 @@ export default function RegistrantsPage() {
         totalFilteredSelectableCount={filteredAndSorted.length}
         allPageSelected={allPageSelected}
         allFilteredSelected={allFilteredSelected}
-        onSelectAllFiltered={() =>
-          setSelectedRowIds(new Set(filteredAndSorted.map((s) => s.registration_id)))
-        }
-        onClearSelection={() => setSelectedRowIds(new Set())}
+        onSelectAllFiltered={selectAllFiltered}
+        onClearSelection={clearSelection}
         itemLabel="sinh viên"
       >
         <button

@@ -4,12 +4,12 @@ import { KmaApi } from '../../core/api.js';
 import { normalizeVietnamIso } from '../../core/config.js';
 import { formatDateTimeVN, formatTimeOnly } from '../../core/dataStore.js';
 import {
-  DEFAULT_PAGE_SIZE,
   extractCohort,
   compareVietnameseNames,
   isManualPhaseActive as checkManualPhaseActive,
   extractBulkCounts,
 } from '../../core/listUtils.js';
+import { useTableSelection } from '../../hooks/useTableSelection.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
 import Pagination from '../../components/Pagination.jsx';
@@ -52,6 +52,7 @@ export default function AttendancePage() {
   const initialQueryEventIdRef = useRef(queryEventId);
   const reqSeqRef = useRef(0);
   const selectAllLogsRef = useRef(null);
+  const selectAllMakeupsRef = useRef(null);
   const { toast, confirm, prompt } = useFeedback();
 
   const [events, setEvents] = useState([]);
@@ -69,9 +70,6 @@ export default function AttendancePage() {
   const [logs, setLogs] = useState([]);
   const [makeups, setMakeups] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
-  const [selectedLogIds, setSelectedLogIds] = useState(() => new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
   const [reviewBusy, setReviewBusy] = useState(false);
   const [modalItem, setModalItem] = useState(null);
@@ -274,88 +272,50 @@ export default function AttendancePage() {
   }, [makeups, statusFilter, cohortFilter, classFilter, monthFilter, yearFilter, searchTerm, sortRows]);
 
   const activeList = viewMode === 'logs' ? filteredLogs : filteredMakeups;
-  const totalPages = Math.max(1, Math.ceil(activeList.length / pageSize));
-  useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
-  }, [page, totalPages]);
-
-  const pagedRows = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return activeList.slice(start, start + pageSize);
-  }, [activeList, page, pageSize]);
 
   const isLogSelectable = useCallback(
     (row) => !isEventLocked && !row?.locked && row?.validation_status === 'PENDING_REVIEW',
     [isEventLocked]
   );
 
-  const selectableFilteredLogs = useMemo(
-    () => (viewMode === 'logs' ? filteredLogs.filter(isLogSelectable) : []),
-    [viewMode, filteredLogs, isLogSelectable]
+  const isMakeupSelectable = useCallback(
+    (mk) => !isEventLocked && mk?.status === 'PENDING_REVIEW',
+    [isEventLocked]
   );
 
-  const selectablePageLogs = useMemo(
-    () => (viewMode === 'logs' ? pagedRows.filter(isLogSelectable) : []),
-    [viewMode, pagedRows, isLogSelectable]
-  );
+  const {
+    page,
+    setPage,
+    pageSize,
+    setPageSize,
+    pagedItems: pagedRows,
+    selectedIds,
+    selectableItems: selectableFilteredItems,
+    selectablePageItems: selectablePageItems,
+    allPageSelected,
+    somePageSelected,
+    allFilteredSelected,
+    toggleSelectPage,
+    toggleSelectRow,
+    selectAllFiltered,
+    clearSelection,
+  } = useTableSelection(activeList, {
+    getId: (item) => item.id,
+    isSelectable: viewMode === 'logs' ? isLogSelectable : isMakeupSelectable,
+  });
 
   useEffect(() => {
-    if (viewMode !== 'logs') {
-      setSelectedLogIds((prev) => (prev.size > 0 ? new Set() : prev));
-      return;
-    }
-    const validIds = new Set(selectableFilteredLogs.map((r) => r.id));
-    setSelectedLogIds((prev) => {
-      if (prev.size === 0) return prev;
-      const next = new Set();
-      prev.forEach((id) => {
-        if (validIds.has(id)) next.add(id);
-      });
-      return next.size === prev.size ? prev : next;
-    });
-  }, [viewMode, selectableFilteredLogs]);
-
-  const selectedLogsOnPageCount = useMemo(
-    () => selectablePageLogs.filter((r) => selectedLogIds.has(r.id)).length,
-    [selectablePageLogs, selectedLogIds]
-  );
-
-  const allPageLogsSelected =
-    selectablePageLogs.length > 0 && selectedLogsOnPageCount === selectablePageLogs.length;
-  const somePageLogsSelected = selectedLogsOnPageCount > 0 && !allPageLogsSelected;
-  const allFilteredLogsSelected =
-    selectableFilteredLogs.length > 0 && selectedLogIds.size === selectableFilteredLogs.length;
+    clearSelection();
+  }, [viewMode, clearSelection]);
 
   useEffect(() => {
-    if (selectAllLogsRef.current) {
-      selectAllLogsRef.current.indeterminate = somePageLogsSelected;
+    if (viewMode === 'logs' && selectAllLogsRef.current) {
+      selectAllLogsRef.current.indeterminate = somePageSelected;
     }
-  }, [somePageLogsSelected]);
-
-  const toggleSelectPageLogs = () => {
-    if (selectablePageLogs.length === 0) return;
-    setSelectedLogIds((prev) => {
-      const next = new Set(prev);
-      if (allPageLogsSelected) {
-        selectablePageLogs.forEach((r) => next.delete(r.id));
-      } else {
-        selectablePageLogs.forEach((r) => next.add(r.id));
-      }
-      return next;
-    });
-  };
-
-  const toggleSelectOneLog = (logId) => {
-    setSelectedLogIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(logId)) {
-        next.delete(logId);
-      } else {
-        next.add(logId);
-      }
-      return next;
-    });
-  };
+    if (viewMode === 'makeups' && selectAllMakeupsRef.current) {
+      selectAllMakeupsRef.current.indeterminate = somePageSelected;
+    }
+  }, [viewMode, somePageSelected]);
 
   const handleSelectEvent = (nextId) => {
     setSelectedEventId(nextId);
@@ -367,7 +327,7 @@ export default function AttendancePage() {
     setMonthFilter('');
     setYearFilter('');
     setSearchTerm('');
-    setSelectedLogIds(new Set());
+    clearSelection();
     setPage(1);
   };
 
@@ -435,7 +395,7 @@ export default function AttendancePage() {
 
   const handleBulkReviewLogs = async (action) => {
     if (bulkBusy || isEventLocked) return;
-    const ids = Array.from(selectedLogIds);
+    const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
 
     let reason = null;
@@ -494,7 +454,7 @@ export default function AttendancePage() {
       } else {
         toast.success(combinedText);
       }
-      setSelectedLogIds(new Set());
+      clearSelection();
       await loadRecords();
     } catch (err) {
       toast.error(
@@ -502,6 +462,79 @@ export default function AttendancePage() {
           (action === 'approve'
             ? 'Không thể phê duyệt hàng loạt.'
             : 'Không thể từ chối hàng loạt.')
+      );
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkReviewMakeups = async (action) => {
+    if (bulkBusy || isEventLocked) return;
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+
+    let reason = undefined;
+    if (action === 'reject') {
+      reason = await prompt({
+        title: `Từ chối hàng loạt (${ids.length} đơn điểm danh bù)`,
+        message: 'Nhập lý do từ chối áp dụng cho các đơn điểm danh bù đã chọn:',
+        placeholder: 'Nhập lý do từ chối...',
+        confirmText: `Từ chối ${ids.length} đơn`,
+      });
+      if (!reason) return;
+    } else {
+      const ok = await confirm({
+        title: 'Duyệt hàng loạt đơn điểm danh bù',
+        message: `Xác nhận phê duyệt ${ids.length} đơn điểm danh bù đã chọn? Các đơn đã xử lý trước đó sẽ tự động được bỏ qua.`,
+        confirmText: `Duyệt ${ids.length} đơn`,
+      });
+      if (!ok) return;
+    }
+
+    const verb = action === 'approve' ? 'phê duyệt' : 'từ chối';
+    setBulkBusy(true);
+    try {
+      let totalSucceeded = 0;
+      let totalSkipped = 0;
+      let lastRes = null;
+      const CHUNK = 500;
+      const totalChunks = Math.ceil(ids.length / CHUNK);
+
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const chunkIds = ids.slice(i, i + CHUNK);
+        const res = await KmaApi.post('/btc/makeup/bulk-review', {
+          makeup_ids: chunkIds,
+          action,
+          ...(action === 'reject' ? { reason } : {}),
+        });
+        lastRes = res;
+        const counts = extractBulkCounts(res);
+        totalSucceeded += counts.succeededCount;
+        totalSkipped += counts.skippedCount;
+      }
+
+      const combinedText =
+        totalChunks === 1 && lastRes?.message
+          ? lastRes.message
+          : totalSucceeded === 0 && totalSkipped > 0
+          ? `Không có đơn điểm danh bù nào được ${verb} (bỏ qua ${totalSkipped}).`
+          : `Đã ${verb} ${totalSucceeded} đơn điểm danh bù${totalSkipped > 0 ? `, bỏ qua ${totalSkipped} đơn` : ''}.`;
+
+      if (totalSucceeded === 0 && totalSkipped > 0) {
+        toast.warning(combinedText);
+      } else if (totalSkipped > 0) {
+        toast.info(combinedText);
+      } else {
+        toast.success(combinedText);
+      }
+      clearSelection();
+      await loadRecords();
+    } catch (err) {
+      toast.error(
+        err.message ||
+          (action === 'approve'
+            ? 'Không thể phê duyệt hàng loạt đơn điểm danh bù.'
+            : 'Không thể từ chối hàng loạt đơn điểm danh bù.')
       );
     } finally {
       setBulkBusy(false);
@@ -724,7 +757,7 @@ export default function AttendancePage() {
             setViewMode('makeups');
             setCohortFilter('all');
             setClassFilter('all');
-            setSelectedLogIds(new Set());
+            clearSelection();
             setPage(1);
           }}
         >
@@ -891,37 +924,56 @@ export default function AttendancePage() {
         </div>
       </div>
 
-      {viewMode === 'logs' && (
-        <BulkSelectionBar
-          selectedCount={selectedLogIds.size}
-          pageSelectableCount={selectablePageLogs.length}
-          totalFilteredSelectableCount={selectableFilteredLogs.length}
-          allPageSelected={allPageLogsSelected}
-          allFilteredSelected={allFilteredLogsSelected}
-          onSelectAllFiltered={() =>
-            setSelectedLogIds(new Set(selectableFilteredLogs.map((r) => r.id)))
-          }
-          onClearSelection={() => setSelectedLogIds(new Set())}
-          itemLabel="lượt điểm danh"
-        >
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={bulkBusy}
-            onClick={() => handleBulkReviewLogs('approve')}
-          >
-            Duyệt hàng loạt
-          </button>
-          <button
-            type="button"
-            className="btn btn-danger btn-sm"
-            disabled={bulkBusy}
-            onClick={() => handleBulkReviewLogs('reject')}
-          >
-            Từ chối hàng loạt
-          </button>
-        </BulkSelectionBar>
-      )}
+      <BulkSelectionBar
+        selectedCount={selectedIds.size}
+        pageSelectableCount={selectablePageItems.length}
+        totalFilteredSelectableCount={selectableFilteredItems.length}
+        allPageSelected={allPageSelected}
+        allFilteredSelected={allFilteredSelected}
+        onSelectAllFiltered={selectAllFiltered}
+        onClearSelection={clearSelection}
+        itemLabel={viewMode === 'logs' ? 'lượt điểm danh' : 'đơn điểm danh bù'}
+      >
+        {viewMode === 'logs' ? (
+          <>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={bulkBusy}
+              onClick={() => handleBulkReviewLogs('approve')}
+            >
+              Duyệt hàng loạt
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              disabled={bulkBusy}
+              onClick={() => handleBulkReviewLogs('reject')}
+            >
+              Từ chối hàng loạt
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={bulkBusy}
+              onClick={() => handleBulkReviewMakeups('approve')}
+            >
+              Duyệt đã chọn
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              disabled={bulkBusy}
+              onClick={() => handleBulkReviewMakeups('reject')}
+            >
+              Từ chối đã chọn
+            </button>
+          </>
+        )}
+      </BulkSelectionBar>
 
       <div className="card">
         {loading ? (
@@ -949,9 +1001,9 @@ export default function AttendancePage() {
                         ref={selectAllLogsRef}
                         type="checkbox"
                         aria-label="Chọn tất cả lượt điểm danh trên trang này"
-                        checked={allPageLogsSelected}
-                        disabled={selectablePageLogs.length === 0}
-                        onChange={toggleSelectPageLogs}
+                        checked={allPageSelected}
+                        disabled={selectablePageItems.length === 0}
+                        onChange={toggleSelectPage}
                         style={{ width: 16, height: 16, accentColor: 'var(--color-primary)', cursor: 'pointer' }}
                       />
                     </th>
@@ -970,7 +1022,7 @@ export default function AttendancePage() {
                     const isValid =
                       row.validation_status === 'VALID' || row.validation_status === 'MANUAL_APPROVED';
                     const selectable = isLogSelectable(row);
-                    const checked = selectedLogIds.has(row.id);
+                    const checked = selectedIds.has(row.id);
                     return (
                       <tr key={row.id} className={checked ? 'kma-row-selected' : undefined}>
                         <td style={{ textAlign: 'center' }}>
@@ -986,7 +1038,7 @@ export default function AttendancePage() {
                                   : 'Chỉ có thể chọn hàng loạt các lượt đang Chờ duyệt'
                                 : undefined
                             }
-                            onChange={() => toggleSelectOneLog(row.id)}
+                            onChange={() => toggleSelectRow(row.id)}
                             style={{
                               width: 16,
                               height: 16,
@@ -1115,6 +1167,17 @@ export default function AttendancePage() {
               <table>
                 <thead>
                   <tr>
+                    <th style={{ width: 40, textAlign: 'center' }}>
+                      <input
+                        ref={selectAllMakeupsRef}
+                        type="checkbox"
+                        aria-label="Chọn tất cả đơn điểm danh bù trên trang này"
+                        checked={allPageSelected}
+                        disabled={selectablePageItems.length === 0}
+                        onChange={toggleSelectPage}
+                        style={{ width: 16, height: 16, accentColor: 'var(--color-primary)', cursor: 'pointer' }}
+                      />
+                    </th>
                     <th>Sinh viên</th>
                     <th>Lượt xin bù</th>
                     <th>Thời gian gửi</th>
@@ -1124,8 +1187,33 @@ export default function AttendancePage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {pagedRows.map((mk) => (
-                    <tr key={mk.id}>
+                  {pagedRows.map((mk) => {
+                    const selectable = isMakeupSelectable(mk);
+                    const checked = selectedIds.has(mk.id);
+                    return (
+                    <tr key={mk.id} className={checked ? 'kma-row-selected' : undefined}>
+                      <td style={{ textAlign: 'center' }}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Chọn đơn điểm danh bù của ${mk.student_name}`}
+                          checked={checked}
+                          disabled={!selectable}
+                          title={
+                            !selectable
+                              ? isEventLocked
+                                ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt'
+                                : 'Chỉ có thể chọn hàng loạt các đơn đang Chờ duyệt'
+                              : undefined
+                          }
+                          onChange={() => toggleSelectRow(mk.id)}
+                          style={{
+                            width: 16,
+                            height: 16,
+                            accentColor: 'var(--color-primary)',
+                            cursor: selectable ? 'pointer' : 'not-allowed',
+                          }}
+                        />
+                      </td>
                       <td>
                         <div style={{ fontWeight: 700 }}>{mk.student_name}</div>
                         <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>
@@ -1191,7 +1279,8 @@ export default function AttendancePage() {
                         </div>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             )}

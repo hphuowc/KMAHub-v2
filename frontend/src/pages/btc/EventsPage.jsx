@@ -3,11 +3,11 @@ import { Link } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import { formatEventTimeRange } from '../../core/dataStore.js';
 import {
-  DEFAULT_PAGE_SIZE,
   broadcastEventsChanged,
   subscribeEventsChanged,
   extractBulkCounts,
 } from '../../core/listUtils.js';
+import { useTableSelection } from '../../hooks/useTableSelection.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
@@ -37,9 +37,6 @@ export default function EventsPage() {
   const [loading, setLoading] = useState(true);
   const [filterStatus, setFilterStatus] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
-  const [selectedIds, setSelectedIds] = useState(() => new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
   const [busyEventIds, setBusyEventIds] = useState(() => new Set());
 
@@ -90,51 +87,27 @@ export default function EventsPage() {
     });
   }, [events, filterStatus, searchTerm]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredEvents.length / pageSize));
-  useEffect(() => {
-    if (page > totalPages) {
-      setPage(totalPages);
-    }
-  }, [page, totalPages]);
-
-  const pagedEvents = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filteredEvents.slice(start, start + pageSize);
-  }, [filteredEvents, page, pageSize]);
-
-  const selectableFiltered = useMemo(
-    () => filteredEvents.filter(isEventSelectable),
-    [filteredEvents]
-  );
-
-  const selectablePage = useMemo(
-    () => pagedEvents.filter(isEventSelectable),
-    [pagedEvents]
-  );
-
-  // Prune selection when filtered dataset changes
-  useEffect(() => {
-    const validIds = new Set(selectableFiltered.map((ev) => ev.id));
-    setSelectedIds((prev) => {
-      if (prev.size === 0) return prev;
-      const next = new Set();
-      prev.forEach((id) => {
-        if (validIds.has(id)) next.add(id);
-      });
-      return next.size === prev.size ? prev : next;
-    });
-  }, [selectableFiltered]);
-
-  const selectedOnPageCount = useMemo(
-    () => selectablePage.filter((ev) => selectedIds.has(ev.id)).length,
-    [selectablePage, selectedIds]
-  );
-
-  const allPageSelected =
-    selectablePage.length > 0 && selectedOnPageCount === selectablePage.length;
-  const somePageSelected = selectedOnPageCount > 0 && !allPageSelected;
-  const allFilteredSelected =
-    selectableFiltered.length > 0 && selectedIds.size === selectableFiltered.length;
+  const {
+    page,
+    setPage,
+    pageSize,
+    setPageSize,
+    pagedItems: pagedEvents,
+    selectedIds,
+    setSelectedIds,
+    selectableItems: selectableFiltered,
+    selectablePageItems: selectablePage,
+    allPageSelected,
+    somePageSelected,
+    allFilteredSelected,
+    toggleSelectPage,
+    toggleSelectRow: toggleSelectOne,
+    selectAllFiltered: handleSelectAllFiltered,
+    clearSelection: handleClearSelection,
+  } = useTableSelection(filteredEvents, {
+    getId: (ev) => ev.id,
+    isSelectable: isEventSelectable,
+  });
 
   useEffect(() => {
     if (selectAllRef.current) {
@@ -142,37 +115,23 @@ export default function EventsPage() {
     }
   }, [somePageSelected]);
 
-  const toggleSelectPage = () => {
-    if (selectablePage.length === 0) return;
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (allPageSelected) {
-        selectablePage.forEach((ev) => next.delete(ev.id));
-      } else {
-        selectablePage.forEach((ev) => next.add(ev.id));
-      }
-      return next;
-    });
-  };
-
-  const toggleSelectOne = (eventId) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(eventId)) {
-        next.delete(eventId);
-      } else {
-        next.add(eventId);
-      }
-      return next;
-    });
-  };
-
-  const handleSelectAllFiltered = () => {
-    setSelectedIds(new Set(selectableFiltered.map((ev) => ev.id)));
-  };
-
-  const handleClearSelection = () => {
-    setSelectedIds(new Set());
+  const handleDuplicateEvent = async (ev) => {
+    if (busyEventIds.has(ev.id) || ev.moderation_status === 'locked') return;
+    setBusyEventIds((prev) => new Set(prev).add(ev.id));
+    try {
+      const res = await KmaApi.post(`/btc/events/${encodeURIComponent(ev.id)}/duplicate`);
+      toast.success(res?.message || 'Đã nhân bản sự kiện thành công.');
+      await loadEvents();
+      broadcastEventsChanged();
+    } catch (err) {
+      toast.error(err.message || 'Không thể nhân bản sự kiện.');
+    } finally {
+      setBusyEventIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ev.id);
+        return next;
+      });
+    }
   };
 
   const handleToggleRegistration = async (ev) => {
@@ -553,6 +512,17 @@ export default function EventsPage() {
                             >
                               Màn hình QR
                             </Link>
+                          )}
+                          {ev.moderation_status !== 'locked' && (
+                            <button
+                              type="button"
+                              className="btn btn-outline btn-sm"
+                              style={compactBtnStyle}
+                              disabled={isBusy}
+                              onClick={() => handleDuplicateEvent(ev)}
+                            >
+                              Nhân bản
+                            </button>
                           )}
                           {ev.status !== 'ended' && (
                             <button

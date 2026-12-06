@@ -252,15 +252,6 @@ textarea.form-input {
   gap: 10px 14px;
 }
 
-.card-footer {
-  padding: 16px 20px;
-  border-top: 1px solid var(--color-border);
-  background-color: var(--color-bg-table);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
 /* ---- Status Badges ---- */
 .badge {
   display: inline-flex;
@@ -580,12 +571,6 @@ tbody tr:hover {
   font-size: 22px;
   font-weight: 800;
   color: var(--color-text-primary);
-}
-
-.section-subtitle {
-  font-size: 14px;
-  color: var(--color-text-muted);
-  margin-top: 4px;
 }
 
 /* ---- Action Links ---- */
