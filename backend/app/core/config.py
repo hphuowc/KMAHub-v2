@@ -35,10 +35,6 @@ class Settings(BaseSettings):
     DB_USER: str = "root"
     DB_PASSWORD: str = ""
     DB_NAME: str = "kma_hub"
-    DB_SSL: bool = False
-    DB_SSL_CA: str = ""
-    DB_POOL_SIZE: int = 5
-    DB_MAX_OVERFLOW: int = 10
 
     # Raw database URL (optional fallback)
     DATABASE_URL: str = Field(
