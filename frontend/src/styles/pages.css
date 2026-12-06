@@ -33,6 +33,7 @@
   display: grid;
   grid-template-columns: 0.92fr 1.08fr;
   border: 1px solid var(--color-border);
+  animation: kmaFadeSlideUp 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .auth-banner {
