@@ -64,6 +64,8 @@ def get_events_catalog(
         ],
         "home_banner_url": cfg["home_banner_url"] or None,
         "home_banner_mode": cfg["home_banner_mode"] or "overlay",
+        "hk1_start_month": cfg["hk1_start_month"],
+        "hk1_end_month": cfg["hk1_end_month"],
     }
 
 

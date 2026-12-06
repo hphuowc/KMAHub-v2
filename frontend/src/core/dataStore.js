@@ -103,11 +103,44 @@ export function formatRelativeTimeVN(iso) {
   return formatDateTimeVN(iso);
 }
 
-export function deriveSemester(iso) {
+export function normalizeSemesterBounds(hk1Start = 8, hk1End = 12) {
+  let s = Math.max(1, Math.min(12, Number(hk1Start) || 8));
+  let e = Math.max(1, Math.min(12, Number(hk1End) || 12));
+  if ((e % 12) + 1 === s) {
+    s = 8;
+    e = 12;
+  }
+  return { hk1Start: s, hk1End: e };
+}
+
+export function describeSemesterMonths(hk1Start = 8, hk1End = 12) {
+  const { hk1Start: s, hk1End: e } = normalizeSemesterBounds(hk1Start, hk1End);
+  const hk2Start = (e % 12) + 1;
+  const hk2End = ((s - 2 + 12) % 12) + 1;
+  const hk1Wrap = e < s ? ' năm sau' : '';
+  const hk2Wrap = hk2End < hk2Start ? ' năm sau' : '';
+  return {
+    hk1Start: s,
+    hk1End: e,
+    hk2Start,
+    hk2End,
+    hk1Label: `Tháng ${s} – Tháng ${e}${hk1Wrap}`,
+    hk2Label: `Tháng ${hk2Start} – Tháng ${hk2End}${hk2Wrap}`,
+  };
+}
+
+export function deriveSemester(iso, hk1Start = 8, hk1End = 12) {
   const p = getVietnamDateParts(iso);
   if (!p) return 'Năm học hiện tại';
-  if (p.month >= 8) return `HK1 ${p.year}-${p.year + 1}`;
-  return `HK2 ${p.year - 1}-${p.year}`;
+  const { hk1Start: s, hk1End: e } = normalizeSemesterBounds(hk1Start, hk1End);
+  const acadYear = p.month >= s ? p.year : p.year - 1;
+  const hk1EndYear = e >= s ? acadYear : acadYear + 1;
+  const hk1EndExclYear = e === 12 ? hk1EndYear + 1 : hk1EndYear;
+  const hk1EndExclMonth = e === 12 ? 1 : e + 1;
+  const isBeforeHk1End =
+    p.year < hk1EndExclYear || (p.year === hk1EndExclYear && p.month < hk1EndExclMonth);
+  const term = isBeforeHk1End ? 'HK1' : 'HK2';
+  return `${term} ${acadYear}-${acadYear + 1}`;
 }
 
 export function getEventHeaderClass(ev) {

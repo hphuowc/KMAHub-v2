@@ -154,6 +154,7 @@ export default function AppRouter() {
         <Route path="dashboard" element={<AdminDashboardPage />} />
         <Route path="users" element={<AdminUsersPage />} />
         <Route path="events" element={<AdminEventsPage />} />
+        <Route path="reports" element={<BtcReportsPage />} />
         <Route path="categories" element={<AdminCategoriesPage />} />
         <Route path="locations" element={<AdminLocationsPage />} />
         <Route path="audit-logs" element={<AdminAuditLogsPage />} />

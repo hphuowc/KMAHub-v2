@@ -1,6 +1,9 @@
 import { useState, useEffect } from 'react';
 import { KmaApi } from '../../../core/api.js';
+import { describeSemesterMonths } from '../../../core/dataStore.js';
 import { useFeedback } from '../../../context/FeedbackContext.jsx';
+
+const MONTH_OPTIONS = Array.from({ length: 12 }, (_, idx) => idx + 1);
 
 const CONFIG_RULES = [
   { key: 'face_threshold_percent', label: 'Ngưỡng trùng khớp khuôn mặt', min: 50, max: 60, unit: '%' },
@@ -24,6 +27,8 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
   const [checkoutBefore, setCheckoutBefore] = useState('30');
   const [checkoutAfter, setCheckoutAfter] = useState('30');
   const [makeupHours, setMakeupHours] = useState('24');
+  const [hk1StartMonth, setHk1StartMonth] = useState('8');
+  const [hk1EndMonth, setHk1EndMonth] = useState('12');
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -38,7 +43,19 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
     setCheckoutBefore(String(config.checkout_window_before ?? 30));
     setCheckoutAfter(String(config.checkout_window_after ?? config.checkout_window_before ?? 30));
     setMakeupHours(String(config.makeup_hours_after_end ?? 24));
+    setHk1StartMonth(String(config.hk1_start_month ?? 8));
+    setHk1EndMonth(String(config.hk1_end_month ?? 12));
   }, [config]);
+
+  const parsedHk1Start = parseInt(hk1StartMonth, 10);
+  const parsedHk1End = parseInt(hk1EndMonth, 10);
+  const isHk1FullYear =
+    Number.isFinite(parsedHk1Start) &&
+    Number.isFinite(parsedHk1End) &&
+    (parsedHk1End % 12) + 1 === parsedHk1Start;
+  const semesterPreview = !isHk1FullYear
+    ? describeSemesterMonths(parsedHk1Start, parsedHk1End)
+    : null;
 
   const handleSaveConfig = async (e) => {
     e.preventDefault();
@@ -56,6 +73,8 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
       checkout_window_before: parseInt(checkoutBefore, 10),
       checkout_window_after: parseInt(checkoutAfter, 10),
       makeup_hours_after_end: parseInt(makeupHours, 10),
+      hk1_start_month: parsedHk1Start,
+      hk1_end_month: parsedHk1End,
     };
 
     for (const rule of CONFIG_RULES) {
@@ -64,6 +83,23 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
         toast.error(`${rule.label} phải nằm trong khoảng ${rule.min} đến ${rule.max} ${rule.unit}.`);
         return;
       }
+    }
+
+    if (
+      !Number.isFinite(payload.hk1_start_month) ||
+      payload.hk1_start_month < 1 ||
+      payload.hk1_start_month > 12 ||
+      !Number.isFinite(payload.hk1_end_month) ||
+      payload.hk1_end_month < 1 ||
+      payload.hk1_end_month > 12
+    ) {
+      toast.error('Tháng bắt đầu và kết thúc Học kỳ 1 phải nằm trong khoảng từ 1 đến 12.');
+      return;
+    }
+
+    if ((payload.hk1_end_month % 12) + 1 === payload.hk1_start_month) {
+      toast.error('Học kỳ 1 không được bao phủ cả 12 tháng — vui lòng chừa ít nhất 1 tháng cho Học kỳ 2.');
+      return;
     }
 
     setSaving(true);
@@ -85,7 +121,7 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
       <div className="card">
         <div className="card-header">
           <h3 style={{ fontSize: 16, margin: 0, color: 'var(--color-primary)' }}>
-            1. Cấu hình xác thực khuôn mặt, GPS &amp; Khung giờ điểm danh
+            1. Cấu hình xác thực khuôn mặt, GPS, khung giờ &amp; học kỳ
           </h3>
           <button type="submit" className="btn btn-primary btn-sm" disabled={saving || loading || !loaded}>
             {saving ? 'Đang lưu...' : 'Lưu cấu hình'}
@@ -282,6 +318,78 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
                   <div className="form-hint">
                     Sau khoảng thời gian này kể từ lúc sự kiện kết thúc, cổng gửi đơn điểm danh bù tự động đóng.
                   </div>
+                </div>
+              </div>
+
+              {/* Semester schedule */}
+              <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: 16 }}>
+                <div style={{ fontWeight: 700, fontSize: 14, color: 'var(--color-text-primary)', marginBottom: 12 }}>
+                  Mốc thời gian Học kỳ (Tổng hợp &amp; xuất ĐRL theo kỳ)
+                </div>
+                <div className="grid grid-cols-2 gap-4" style={{ maxWidth: 560 }}>
+                  <div className="form-group" style={{ marginBottom: 0 }}>
+                    <label className="form-label" htmlFor="cfgHk1StartMonth">
+                      Học kỳ 1 bắt đầu từ
+                    </label>
+                    <select
+                      id="cfgHk1StartMonth"
+                      className="form-select"
+                      value={hk1StartMonth}
+                      onChange={(e) => setHk1StartMonth(e.target.value)}
+                    >
+                      {MONTH_OPTIONS.map((m) => (
+                        <option key={m} value={String(m)}>
+                          Tháng {m}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="form-group" style={{ marginBottom: 0 }}>
+                    <label className="form-label" htmlFor="cfgHk1EndMonth">
+                      Học kỳ 1 kết thúc hết
+                    </label>
+                    <select
+                      id="cfgHk1EndMonth"
+                      className="form-select"
+                      value={hk1EndMonth}
+                      onChange={(e) => setHk1EndMonth(e.target.value)}
+                    >
+                      {MONTH_OPTIONS.map((m) => (
+                        <option key={m} value={String(m)}>
+                          Tháng {m}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                {isHk1FullYear ? (
+                  <div
+                    className="form-hint"
+                    style={{ color: 'var(--color-error)', fontWeight: 600, marginTop: 10 }}
+                  >
+                    Học kỳ 1 đang bao phủ cả 12 tháng. Vui lòng chừa ít nhất 1 tháng cho Học kỳ 2.
+                  </div>
+                ) : (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: 8,
+                      marginTop: 12,
+                      fontSize: 13,
+                    }}
+                  >
+                    <span className="badge badge-primary">
+                      HK1: {semesterPreview?.hk1Label}
+                    </span>
+                    <span className="badge badge-neutral">
+                      HK2 (tự động): {semesterPreview?.hk2Label}
+                    </span>
+                  </div>
+                )}
+                <div className="form-hint" style={{ marginTop: 6 }}>
+                  Mặc định HK1 từ Tháng 8 – Tháng 12, HK2 từ Tháng 1 – Tháng 7. Hỗ trợ cả HK1 vắt sang đầu năm sau (ví dụ Tháng 9 – Tháng 1).
                 </div>
               </div>
 

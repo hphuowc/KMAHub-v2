@@ -170,7 +170,10 @@ def build_drl_summary_workbook(
     return _workbook_to_bytes(wb)
 
 
-def build_events_report_workbook(events: Iterable[Any]) -> io.BytesIO:
+def build_events_report_workbook(
+    events: Iterable[Any],
+    meta: Optional[Dict[str, Any]] = None,
+) -> io.BytesIO:
     """Builds the BTC/Admin Events Report workbook (.xlsx)."""
     wb = Workbook()
     ws = wb.active
@@ -223,6 +226,10 @@ def build_events_report_workbook(events: Iterable[Any]) -> io.BytesIO:
         )
 
     _style_and_autosize_sheet(ws, headers, rows, center_cols={1, 2, 8, 9, 10, 11})
+    if meta:
+        ws_meta = wb.create_sheet(title="ThongTinBaoCao")
+        meta_rows = [[str(k), str(v) if v is not None else ""] for k, v in meta.items()]
+        _style_and_autosize_sheet(ws_meta, ["Thông số", "Giá trị"], meta_rows)
     return _workbook_to_bytes(wb)
 
 

@@ -26,7 +26,12 @@ export default function HistoryPage() {
   const loadHistory = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await KmaApi.get('/attendance/my-summary');
+      const [data, catRes] = await Promise.all([
+        KmaApi.get('/attendance/my-summary'),
+        KmaApi.get('/events/meta/catalog').catch(() => null),
+      ]);
+      const hk1Start = Number(catRes?.hk1_start_month) || 8;
+      const hk1End = Number(catRes?.hk1_end_month) || 12;
       if (Array.isArray(data)) {
         setRows(
           data.map((item) => {
@@ -68,7 +73,7 @@ export default function HistoryPage() {
               location: item.location_name || 'Học viện KMA',
               startTimeRaw: item.start_time,
               date: formatShortDate(item.start_time),
-              semester: deriveSemester(item.start_time),
+              semester: deriveSemester(item.start_time, hk1Start, hk1End),
               hasMidcheck: Boolean(item.midcheck_enabled),
               checkinAt: item.checkin ? formatTimeOnly(item.checkin.checked_at) : '—',
               midcheckAt: item.midcheck ? formatTimeOnly(item.midcheck.checked_at) : '—',

@@ -42,6 +42,8 @@ _REAL_RUNTIME_CONFIG_KEYS = (
     "checkout_window_before",
     "checkout_window_after",
     "makeup_hours_after_end",
+    "hk1_start_month",
+    "hk1_end_month",
 )
 
 
@@ -406,11 +408,12 @@ def _persist_system_config(payload: SystemConfigUpdate, current_user: User, db: 
             f"Bán kính GPS: {payload.default_radius}m | Sai số GPS tối đa: {payload.max_gps_acc}m | "
             f"Cửa sổ Check-in: -{payload.checkin_window_before}/+{payload.checkin_window_after}p | "
             f"Cửa sổ Check-out: -{payload.checkout_window_before}/+{payload.checkout_window_after}p | "
-            f"Hạn bù: {payload.makeup_hours_after_end}h."
+            f"Hạn bù: {payload.makeup_hours_after_end}h | "
+            f"Mốc HK1: Tháng {payload.hk1_start_month}–{payload.hk1_end_month}."
         ),
     )
     db.commit()
-    return MessageResponse(message="Đã lưu cấu hình AI & Hệ thống vào CSDL thành công.")
+    return MessageResponse(message="Đã lưu cấu hình hệ thống thành công.")
 
 
 @router.put("/system-config", response_model=MessageResponse)

@@ -9,7 +9,7 @@ import os
 import sys
 import unittest
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -664,6 +664,152 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
                 synchronize_session=False
             )
             self.db.commit()
+
+    # ------------------------------------------------------------------
+    # Configurable Semester Schedule (including cross-year HK1) & Semester DRL .xlsx Exports
+    # ------------------------------------------------------------------
+    def test_semester_config_and_semester_drl_export(self):
+        admin_headers = _auth_header(self.admin_user)
+        btc_headers = _auth_header(self.btc_user)
+
+        orig = self.client.get("/api/admin/system-config", headers=admin_headers).json()
+        base_payload = {
+            "face_threshold_percent": orig["face_threshold_percent"],
+            "default_radius": int(orig["default_radius"]),
+            "max_gps_acc": float(orig["max_gps_acc"]),
+            "checkin_window_before": int(orig["checkin_window_before"]),
+            "checkin_window_after": int(orig["checkin_window_after"]),
+            "checkout_window_before": int(orig["checkout_window_before"]),
+            "checkout_window_after": int(orig["checkout_window_after"]),
+            "makeup_hours_after_end": int(orig["makeup_hours_after_end"]),
+        }
+
+        # Reject 12-month HK1 (e.g. Sep -> Aug leaves 0 months for HK2)
+        r_bad = self.client.put(
+            "/api/admin/system-config",
+            headers=admin_headers,
+            json={**base_payload, "hk1_start_month": 9, "hk1_end_month": 8},
+        )
+        self.assertEqual(r_bad.status_code, 422)
+
+        try:
+            # Configure cross-year HK1: Sep -> Jan (HK2 = Feb -> Aug)
+            r_ok = self.client.put(
+                "/api/admin/system-config",
+                headers=admin_headers,
+                json={**base_payload, "hk1_start_month": 9, "hk1_end_month": 1},
+            )
+            self.assertEqual(r_ok.status_code, 200)
+
+            cat_res = self.client.get("/api/events/meta/catalog", headers=btc_headers)
+            self.assertEqual(cat_res.status_code, 200)
+            cat_body = cat_res.json()
+            self.assertEqual(cat_body["hk1_start_month"], 9)
+            self.assertEqual(cat_body["hk1_end_month"], 1)
+
+            # Create 2 ended events: Jan 2026 (HK1 2025-2026, +4 DRL) & Mar 2026 (HK2 2025-2026, +6 DRL)
+            ev_hk1 = self._create_temp_event(status_val="ended")
+            ev_hk1.drl_points = 4
+            ev_hk1.start_time = datetime(2026, 1, 15, 9, 0)
+            ev_hk1.end_time = datetime(2026, 1, 15, 11, 0)
+
+            ev_hk2 = self._create_temp_event(status_val="ended")
+            ev_hk2.drl_points = 6
+            ev_hk2.start_time = datetime(2026, 3, 20, 9, 0)
+            ev_hk2.end_time = datetime(2026, 3, 20, 11, 0)
+
+            for ev in (ev_hk1, ev_hk2):
+                self.db.add(EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"))
+                self.db.add(
+                    Attendance(
+                        event_id=ev.id,
+                        user_id=self.student_user.id,
+                        check_type="CHECKIN",
+                        is_valid=True,
+                        gps_valid=True,
+                        face_valid=True,
+                        checked_at=ev.start_time,
+                    )
+                )
+                self.db.add(
+                    Attendance(
+                        event_id=ev.id,
+                        user_id=self.student_user.id,
+                        check_type="CHECKOUT",
+                        is_valid=True,
+                        gps_valid=True,
+                        face_valid=True,
+                        checked_at=ev.end_time,
+                    )
+                )
+            self.db.commit()
+
+            # Invalid semester format must return 400
+            r_invalid = self.client.get(
+                "/api/btc/reports/drl-summary",
+                params={"semester": "INVALID"},
+                headers=btc_headers,
+            )
+            self.assertEqual(r_invalid.status_code, 400)
+
+            # HK1 2025-2026 (Jan 2026 belongs to HK1 under Sep->Jan!)
+            r_hk1 = self.client.get(
+                "/api/btc/reports/drl-summary",
+                params={"semester": "HK1 2025-2026"},
+                headers=btc_headers,
+            )
+            self.assertEqual(r_hk1.status_code, 200)
+            hk1_body = r_hk1.json()
+            self.assertEqual(hk1_body["total_drl_awarded"], 4)
+            self.assertIn("HK1 2025-2026", hk1_body["semesters"])
+            self.assertIn("HK2 2025-2026", hk1_body["semesters"])
+            self.assertEqual(hk1_body["semester_config"]["hk1_start_month"], 9)
+            self.assertEqual(hk1_body["semester_config"]["hk1_end_month"], 1)
+
+            # HK2 2025-2026 (Admin can also access school-wide report via same endpoint)
+            r_hk2 = self.client.get(
+                "/api/btc/reports/drl-summary",
+                params={"semester": "HK2 2025-2026"},
+                headers=admin_headers,
+            )
+            self.assertEqual(r_hk2.status_code, 200)
+            self.assertEqual(r_hk2.json()["total_drl_awarded"], 6)
+
+            # Semester-scoped DRL .xlsx export includes semester in filename & ThongTinBaoCao
+            r_drl_xlsx = self.client.get(
+                "/api/btc/reports/drl-summary/export",
+                params={"semester": "HK1 2025-2026"},
+                headers=btc_headers,
+            )
+            self.assertEqual(r_drl_xlsx.status_code, 200)
+            self.assertIn("tong_hop_drl_HK1_2025-2026.xlsx", r_drl_xlsx.headers.get("content-disposition", ""))
+            wb_drl = load_workbook(io.BytesIO(r_drl_xlsx.content))
+            self.assertIn("ThongTinBaoCao", wb_drl.sheetnames)
+            meta_vals = {row[0]: row[1] for row in wb_drl["ThongTinBaoCao"].iter_rows(min_row=2, values_only=True)}
+            self.assertEqual(meta_vals.get("Học kỳ"), "HK1 2025-2026")
+            self.assertEqual(wb_drl["TongHopDRL"].max_row, 2)
+
+            # Semester-scoped Events .xlsx export includes only HK2 event & meta sheet
+            r_ev_xlsx = self.client.get(
+                "/api/btc/reports/events/export",
+                params={"semester": "HK2 2025-2026"},
+                headers=btc_headers,
+            )
+            self.assertEqual(r_ev_xlsx.status_code, 200)
+            self.assertIn("bao_cao_su_kien_HK2_2025-2026.xlsx", r_ev_xlsx.headers.get("content-disposition", ""))
+            wb_ev = load_workbook(io.BytesIO(r_ev_xlsx.content))
+            self.assertIn("ThongTinBaoCao", wb_ev.sheetnames)
+            self.assertEqual(wb_ev["BaoCaoSuKien"].max_row, 2)
+        finally:
+            self.client.put(
+                "/api/admin/system-config",
+                headers=admin_headers,
+                json={
+                    **base_payload,
+                    "hk1_start_month": int(orig.get("hk1_start_month", 8)),
+                    "hk1_end_month": int(orig.get("hk1_end_month", 12)),
+                },
+            )
 
 
 if __name__ == "__main__":

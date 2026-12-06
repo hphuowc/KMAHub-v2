@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { KmaApi } from '../../core/api.js';
-import { downloadCsv, deriveSemester } from '../../core/dataStore.js';
+import { downloadCsv, deriveSemester, describeSemesterMonths } from '../../core/dataStore.js';
 import { useTableSelection } from '../../hooks/useTableSelection.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
@@ -18,6 +18,7 @@ export default function ReportsPage() {
   // Tab 1: Events overview state
   const [events, setEvents] = useState([]);
   const [categories, setCategories] = useState([]);
+  const [semesterBounds, setSemesterBounds] = useState({ hk1Start: 8, hk1End: 12 });
   const [loadingEvents, setLoadingEvents] = useState(true);
   const [eventSearch, setEventSearch] = useState('');
   const [semesterFilter, setSemesterFilter] = useState('all');
@@ -30,6 +31,7 @@ export default function ReportsPage() {
   const [loadingDrl, setLoadingDrl] = useState(false);
   const [drlSearch, setDrlSearch] = useState('');
   const [debouncedDrlSearch, setDebouncedDrlSearch] = useState('');
+  const [drlSemester, setDrlSemester] = useState('');
   const [drlCohort, setDrlCohort] = useState('');
   const [drlClass, setDrlClass] = useState('');
   const [drlMonth, setDrlMonth] = useState('');
@@ -44,6 +46,12 @@ export default function ReportsPage() {
       ]);
       setEvents(Array.isArray(evRes) ? evRes : []);
       setCategories(Array.isArray(catRes?.categories) ? catRes.categories : []);
+      if (catRes?.hk1_start_month && catRes?.hk1_end_month) {
+        setSemesterBounds({
+          hk1Start: Number(catRes.hk1_start_month),
+          hk1End: Number(catRes.hk1_end_month),
+        });
+      }
     } catch (err) {
       toast.error(err.message || 'Không thể tải dữ liệu báo cáo sự kiện.');
     } finally {
@@ -67,12 +75,13 @@ export default function ReportsPage() {
   const buildDrlQueryString = useCallback(() => {
     const params = new URLSearchParams();
     if (debouncedDrlSearch) params.set('search', debouncedDrlSearch);
+    if (drlSemester) params.set('semester', drlSemester);
     if (drlCohort) params.set('cohort', drlCohort);
     if (drlClass) params.set('class_name', drlClass);
     if (drlMonth) params.set('month', drlMonth);
     if (drlYear) params.set('year', drlYear);
     return params.toString();
-  }, [debouncedDrlSearch, drlCohort, drlClass, drlMonth, drlYear]);
+  }, [debouncedDrlSearch, drlSemester, drlCohort, drlClass, drlMonth, drlYear]);
 
   const loadDrlSummary = useCallback(async () => {
     setLoadingDrl(true);
@@ -80,6 +89,12 @@ export default function ReportsPage() {
       const qs = buildDrlQueryString();
       const res = await KmaApi.get(`/btc/reports/drl-summary${qs ? `?${qs}` : ''}`);
       setDrlData(res || null);
+      if (res?.semester_config?.hk1_start_month && res?.semester_config?.hk1_end_month) {
+        setSemesterBounds({
+          hk1Start: Number(res.semester_config.hk1_start_month),
+          hk1End: Number(res.semester_config.hk1_end_month),
+        });
+      }
     } catch (err) {
       toast.error(err.message || 'Không thể tải báo cáo tổng hợp ĐRL sinh viên.');
       setDrlData(null);
@@ -94,10 +109,19 @@ export default function ReportsPage() {
     }
   }, [activeTab, loadDrlSummary]);
 
+  const semesterSchedule = useMemo(
+    () => describeSemesterMonths(semesterBounds.hk1Start, semesterBounds.hk1End),
+    [semesterBounds]
+  );
+
   // Tab 1 derived data
   const enrichedEvents = useMemo(
-    () => events.map((ev) => ({ ...ev, semester: deriveSemester(ev.start_time) })),
-    [events]
+    () =>
+      events.map((ev) => ({
+        ...ev,
+        semester: deriveSemester(ev.start_time, semesterBounds.hk1Start, semesterBounds.hk1End),
+      })),
+    [events, semesterBounds]
   );
 
   const semesters = useMemo(
@@ -143,6 +167,12 @@ export default function ReportsPage() {
     () => (Array.isArray(drlData?.items) ? drlData.items : []),
     [drlData]
   );
+  const drlSemesters = useMemo(() => {
+    if (Array.isArray(drlData?.semesters) && drlData.semesters.length > 0) {
+      return drlData.semesters;
+    }
+    return semesters;
+  }, [drlData, semesters]);
   const drlCohorts = useMemo(
     () => (Array.isArray(drlData?.cohorts) ? drlData.cohorts : []),
     [drlData]
@@ -166,13 +196,18 @@ export default function ReportsPage() {
     try {
       const params = new URLSearchParams();
       if (eventSearch.trim()) params.set('search', eventSearch.trim());
+      if (semesterFilter !== 'all') params.set('semester', semesterFilter);
       if (categoryFilter !== 'all') params.set('category_id', categoryFilter);
       if (eventMonth) params.set('month', eventMonth);
       if (eventYear) params.set('year', eventYear);
       const qs = params.toString();
+      const slug =
+        semesterFilter !== 'all'
+          ? semesterFilter.replace(/\s+/g, '_')
+          : 'kma';
       await KmaApi.downloadFile(
         `/btc/reports/events/export${qs ? `?${qs}` : ''}`,
-        'bao_cao_su_kien_kma.xlsx'
+        `bao_cao_su_kien_${slug}.xlsx`
       );
       toast.success('Đã xuất file Excel (.xlsx) báo cáo sự kiện thành công.');
     } catch (err) {
@@ -209,9 +244,10 @@ export default function ReportsPage() {
     setExportingXlsx(true);
     try {
       const qs = buildDrlQueryString();
+      const slug = drlSemester ? drlSemester.replace(/\s+/g, '_') : 'kma';
       await KmaApi.downloadFile(
         `/btc/reports/drl-summary/export${qs ? `?${qs}` : ''}`,
-        'tong_hop_drl_kma.xlsx'
+        `tong_hop_drl_${slug}.xlsx`
       );
       toast.success('Đã xuất file Excel (.xlsx) tổng hợp điểm rèn luyện sinh viên thành công.');
     } catch (err) {
@@ -486,6 +522,24 @@ export default function ReportsPage() {
                 <div className="kma-filter-controls">
                   <select
                     className="form-select"
+                    style={{ width: 175 }}
+                    aria-label="Lọc theo học kỳ"
+                    value={drlSemester}
+                    onChange={(e) => {
+                      setDrlSemester(e.target.value);
+                      setDrlPage(1);
+                    }}
+                  >
+                    <option value="">Tất cả học kỳ</option>
+                    {drlSemesters.map((sem) => (
+                      <option key={sem} value={sem}>
+                        {sem}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    className="form-select"
                     style={{ width: 145 }}
                     aria-label="Lọc theo khóa"
                     value={drlCohort}
@@ -551,8 +605,13 @@ export default function ReportsPage() {
           </div>
 
           <div className="card">
-            <div className="card-header">
-              <h3 style={{ fontSize: 16, margin: 0 }}>Bảng tổng hợp Điểm rèn luyện sinh viên</h3>
+            <div className="card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <div>
+                <h3 style={{ fontSize: 16, margin: 0 }}>Bảng tổng hợp Điểm rèn luyện sinh viên</h3>
+                <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)', marginTop: 2 }}>
+                  Mốc học kỳ hiện tại: HK1 ({semesterSchedule.hk1Label}) · HK2 ({semesterSchedule.hk2Label})
+                </div>
+              </div>
               <span className="badge badge-neutral">{drlItems.length} sinh viên</span>
             </div>
             {loadingDrl ? (

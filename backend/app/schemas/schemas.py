@@ -584,6 +584,16 @@ class SystemConfigUpdate(BaseModel):
     checkout_window_before: int = Field(default=30, ge=5, le=180)
     checkout_window_after: int = Field(default=30, ge=5, le=180)
     makeup_hours_after_end: int = Field(default=24, ge=1, le=168)
+    hk1_start_month: int = Field(default=8, ge=1, le=12)
+    hk1_end_month: int = Field(default=12, ge=1, le=12)
+
+    @model_validator(mode="after")
+    def validate_semester_months(self):
+        if ((self.hk1_end_month % 12) + 1) == self.hk1_start_month:
+            raise ValueError(
+                "Học kỳ 1 không thể chiếm trọn cả 12 tháng; vui lòng để ít nhất 1 tháng cho Học kỳ 2."
+            )
+        return self
 
 
 SystemConfigSchema = SystemConfigUpdate
@@ -600,6 +610,8 @@ class SystemConfigResponse(BaseModel):
     checkout_window_before: int = Field(default=30, ge=5, le=180)
     checkout_window_after: int = Field(default=30, ge=5, le=180)
     makeup_hours_after_end: int = Field(default=24, ge=1, le=168)
+    hk1_start_month: int = Field(default=8, ge=1, le=12)
+    hk1_end_month: int = Field(default=12, ge=1, le=12)
     home_banner_url: Optional[str] = None
     home_banner_mode: str = "overlay"
 

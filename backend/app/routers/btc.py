@@ -69,7 +69,14 @@ from ..services.kiosk_qr import (
 )
 from ..services.rate_limiter import SlidingWindowLimiter
 from ..services.time_engine import evaluate_attendance_window
-from ..services.system_config_service import escape_like, get_runtime_config, record_audit_log
+from ..services.system_config_service import (
+    derive_semester_label,
+    describe_semester_schedule,
+    escape_like,
+    get_runtime_config,
+    parse_semester_bounds,
+    record_audit_log,
+)
 from ..services.uploads import save_uploaded_image
 
 router = APIRouter(prefix="/btc", tags=["Ban Tổ Chức (BTC)"])
@@ -2223,20 +2230,76 @@ def review_makeup_request(
 # ----------------------------------------------------------------------------
 # Student DRL Summary Report & Excel (.xlsx) Exports
 # ----------------------------------------------------------------------------
+def _semester_sort_key(label: str) -> tuple:
+    parts = (label or "").split()
+    term = 2 if parts and parts[0].upper() == "HK2" else 1
+    year = 0
+    if len(parts) > 1:
+        try:
+            year = int(parts[1].split("-")[0])
+        except (ValueError, IndexError):
+            year = 0
+    return (year, term)
+
+
+def _normalize_semester_display(semester: Optional[str]) -> Optional[str]:
+    cleaned = (semester or "").strip()
+    if not cleaned or cleaned.lower() == "all":
+        return None
+    parts = cleaned.split()
+    if len(parts) == 2:
+        return f"{parts[0].upper()} {parts[1]}"
+    return cleaned
+
+
+def _semester_filename_slug(semester: Optional[str]) -> str:
+    norm = _normalize_semester_display(semester)
+    if not norm:
+        return "kma"
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", norm).strip("_")
+    return slug or "kma"
+
+
 def _compute_drl_summary(
     db: Session,
     current_user: User,
     search: Optional[str] = None,
     cohort: Optional[str] = None,
     class_name: Optional[str] = None,
+    semester: Optional[str] = None,
     month: Optional[int] = None,
     year: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Aggregates per-student DRL points across owned valid events using canonical `evaluate_student_event_drl`."""
-    ev_query = _owned_events_query(db, current_user).filter(
+    cfg = get_runtime_config(db)
+    hk1_start = cfg["hk1_start_month"]
+    hk1_end = cfg["hk1_end_month"]
+    semester_config = describe_semester_schedule(hk1_start, hk1_end)
+
+    base_ev_query = _owned_events_query(db, current_user).filter(
         Event.status != "cancelled",
         Event.moderation_status != "locked",
     )
+
+    sem_set: set[str] = set()
+    current_sem = derive_semester_label(vn_now(), hk1_start, hk1_end)
+    if current_sem:
+        sem_set.add(current_sem)
+    for (ev_start,) in base_ev_query.with_entities(Event.start_time).all():
+        lbl = derive_semester_label(ev_start, hk1_start, hk1_end)
+        if lbl:
+            sem_set.add(lbl)
+    available_semesters = sorted(sem_set, key=_semester_sort_key, reverse=True)
+
+    try:
+        sem_bounds = parse_semester_bounds(semester, hk1_start, hk1_end)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    ev_query = base_ev_query
+    if sem_bounds:
+        sem_start, sem_end = sem_bounds
+        ev_query = ev_query.filter(Event.start_time >= sem_start, Event.start_time < sem_end)
     if year:
         ev_query = ev_query.filter(extract("year", Event.start_time) == year)
     if month:
@@ -2250,6 +2313,8 @@ def _compute_drl_summary(
             "total_completed_participations": 0,
             "cohorts": [],
             "classes": [],
+            "semesters": available_semesters,
+            "semester_config": semester_config,
             "items": [],
         }
 
@@ -2354,6 +2419,8 @@ def _compute_drl_summary(
         "total_completed_participations": sum(i["completed_events"] for i in items),
         "cohorts": sorted(cohorts_set),
         "classes": sorted(classes_set),
+        "semesters": available_semesters,
+        "semester_config": semester_config,
         "items": items,
     }
 
@@ -2363,6 +2430,7 @@ def get_btc_drl_summary_report(
     search: Optional[str] = Query(None),
     cohort: Optional[str] = Query(None),
     class_name: Optional[str] = Query(None),
+    semester: Optional[str] = Query(None),
     month: Optional[int] = Query(None, ge=1, le=12),
     year: Optional[int] = Query(None, ge=2020, le=2100),
     current_user: User = Depends(require_role(["btc", "admin"])),
@@ -2375,6 +2443,7 @@ def get_btc_drl_summary_report(
         search=search,
         cohort=cohort,
         class_name=class_name,
+        semester=semester,
         month=month,
         year=year,
     )
@@ -2385,6 +2454,7 @@ def export_btc_drl_summary_excel(
     search: Optional[str] = Query(None),
     cohort: Optional[str] = Query(None),
     class_name: Optional[str] = Query(None),
+    semester: Optional[str] = Query(None),
     month: Optional[int] = Query(None, ge=1, le=12),
     year: Optional[int] = Query(None, ge=2020, le=2100),
     current_user: User = Depends(require_role(["btc", "admin"])),
@@ -2397,12 +2467,17 @@ def export_btc_drl_summary_excel(
         search=search,
         cohort=cohort,
         class_name=class_name,
+        semester=semester,
         month=month,
         year=year,
     )
+    sem_cfg = summary["semester_config"]
+    sem_display = _normalize_semester_display(semester) or "Tất cả học kỳ"
     meta = {
         "Người xuất báo cáo": f"{current_user.full_name} ({current_user.role.upper()})",
         "Thời điểm xuất": vn_now().strftime("%d/%m/%Y %H:%M"),
+        "Học kỳ": sem_display,
+        "Mốc học kỳ cấu hình": f"HK1: {sem_cfg['hk1_label']} | HK2: {sem_cfg['hk2_label']}",
         "Bộ lọc Khóa": cohort or "Tất cả",
         "Bộ lọc Lớp": class_name or "Tất cả",
         "Tháng / Năm": f"{month or 'Tất cả'} / {year or 'Tất cả'}",
@@ -2411,23 +2486,41 @@ def export_btc_drl_summary_excel(
         "Tổng điểm rèn luyện": summary["total_drl_awarded"],
     }
     buf = build_drl_summary_workbook(summary["items"], meta=meta)
+    slug = _semester_filename_slug(semester)
     return StreamingResponse(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": 'attachment; filename="tong_hop_drl_kma.xlsx"'},
+        headers={"Content-Disposition": f'attachment; filename="tong_hop_drl_{slug}.xlsx"'},
     )
 
 
 @router.get("/reports/events/export")
 def export_btc_events_report_excel(
     search: Optional[str] = Query(None),
+    semester: Optional[str] = Query(None),
+    category_id: Optional[int] = Query(None),
     month: Optional[int] = Query(None, ge=1, le=12),
     year: Optional[int] = Query(None, ge=2020, le=2100),
     current_user: User = Depends(require_role(["btc", "admin"])),
     db: Session = Depends(get_db),
 ):
     """Exports BTC-owned (or all Admin) events report as a styled .xlsx workbook."""
+    cfg = get_runtime_config(db)
+    hk1_start = cfg["hk1_start_month"]
+    hk1_end = cfg["hk1_end_month"]
+    sem_cfg = describe_semester_schedule(hk1_start, hk1_end)
+
+    try:
+        sem_bounds = parse_semester_bounds(semester, hk1_start, hk1_end)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     query = _owned_events_query(db, current_user)
+    if sem_bounds:
+        sem_start, sem_end = sem_bounds
+        query = query.filter(Event.start_time >= sem_start, Event.start_time < sem_end)
+    if category_id:
+        query = query.filter(Event.category_id == category_id)
     if year:
         query = query.filter(extract("year", Event.start_time) == year)
     if month:
@@ -2444,9 +2537,19 @@ def export_btc_events_report_excel(
         )
     events = query.order_by(Event.start_time.desc()).all()
     serialized = serialize_events_batch(db, events, include_agendas=False)
-    buf = build_events_report_workbook(serialized)
+    sem_display = _normalize_semester_display(semester) or "Tất cả học kỳ"
+    meta = {
+        "Người xuất báo cáo": f"{current_user.full_name} ({current_user.role.upper()})",
+        "Thời điểm xuất": vn_now().strftime("%d/%m/%Y %H:%M"),
+        "Học kỳ": sem_display,
+        "Mốc học kỳ cấu hình": f"HK1: {sem_cfg['hk1_label']} | HK2: {sem_cfg['hk2_label']}",
+        "Tháng / Năm": f"{month or 'Tất cả'} / {year or 'Tất cả'}",
+        "Tổng số sự kiện": len(serialized),
+    }
+    buf = build_events_report_workbook(serialized, meta=meta)
+    slug = _semester_filename_slug(semester)
     return StreamingResponse(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": 'attachment; filename="bao_cao_su_kien_kma.xlsx"'},
+        headers={"Content-Disposition": f'attachment; filename="bao_cao_su_kien_{slug}.xlsx"'},
     )
