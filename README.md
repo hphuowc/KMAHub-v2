@@ -22,9 +22,9 @@
 - **Giám sát điểm danh, Duyệt bù & Nhật ký hoạt động**: So sánh trực quan 3 ảnh song song (**Ảnh hồ sơ – Ảnh chính diện – Ảnh quay đầu**), duyệt/từ chối ngoại lệ và đơn điểm danh bù, theo dõi nhật ký hoạt động sự kiện (Activity Logs), lọc theo pha/trạng thái/tháng/năm, xuất báo cáo CSV/Excel.
 
 ### 3. Phân hệ Quản trị viên (`/admin/*`)
-- **Quản lý tài khoản & Nhập hàng loạt Excel/CSV**: Cấp tài khoản, sửa, đặt lại mật khẩu theo chính sách phân vai (**Sinh viên**: mặc định theo MSSV; **Admin & BTC** tạo thủ công/reset: mặc định `123456@`; **nhập hàng loạt Excel/CSV**: sinh mật khẩu tạm ngẫu nhiên — tất cả đều bắt buộc đổi mật khẩu ở lần đăng nhập đầu tiên `must_change_password = True`), khóa/mở khóa, xóa; tải file mẫu `.xlsx`/`.csv` và nhập hàng loạt tới 2.000 tài khoản.
+- **Quản lý tài khoản & Nhập hàng loạt Excel/CSV**: Cấp tài khoản, sửa, đặt lại mật khẩu theo chính sách phân vai (**Sinh viên**: mặc định theo mã sinh viên để thuận tiện bàn giao; **Admin & BTC** tạo thủ công/đặt lại: sinh mật khẩu tạm ngẫu nhiên mật mã học `secrets.token_urlsafe(9)`; **nhập hàng loạt Excel/CSV**: sinh mật khẩu tạm ngẫu nhiên — tất cả đều bắt buộc đổi mật khẩu ở lần đăng nhập đầu tiên `must_change_password = True`), khóa/mở khóa, xóa; tải file mẫu `.xlsx`/`.csv` và nhập hàng loạt tới 2.000 tài khoản.
 - **Quản lý ảnh khuôn mặt sinh viên 1:1 & Nhập hàng loạt**: Tải ảnh lẻ hoặc tải hàng loạt nhiều ảnh / thư mục / file `.zip` (tối đa 500MB) đặt tên `<MSSV>.jpg/png/webp` — tự đối chiếu MSSV, kiểm tra khuôn mặt & trích xuất vector ArcFace 512-D, đồng bộ avatar sinh viên và trả báo cáo chi tiết từng tệp.
-- **Giám sát & Hậu kiểm sự kiện toàn trường**: Kiểm tra chi tiết, tạm khóa/mở khóa sự kiện vi phạm (tự chặn BTC chỉnh sửa, cấp QR hay duyệt ĐRL trên sự kiện bị khóa), và xóa sự kiện chưa diễn ra / sự kiện demo chưa có dữ liệu điểm danh.
+- **Giám sát sự kiện toàn trường**: Kiểm tra chi tiết, tạm khóa/mở khóa sự kiện vi phạm (tự chặn BTC chỉnh sửa, cấp QR hay duyệt ĐRL trên sự kiện bị khóa), và xóa sự kiện chưa diễn ra / sự kiện demo chưa có dữ liệu điểm danh.
 - **Danh mục, Địa điểm GPS, Cấu hình AI, Home Banner & Nhật ký hoạt động 3 vai trò**: CRUD danh mục ĐRL & tọa độ GPS tích hợp **TrackAsia MapLibre Picker**, cấu hình ngưỡng Face AI (50%–60%) và khung thời gian, quản lý **Banner trang chủ Sinh viên** (tải ảnh bìa tùy chỉnh, chuyển đổi chế độ hiển thị `overlay` / `image_only`, khôi phục mặc định), theo dõi **Nhật ký hoạt động (Activity Logs) cho cả 3 vai trò (Sinh viên / BTC / Admin)** cùng lịch sử phiên đăng nhập toàn hệ thống (lọc vai trò, nhóm hành động, trạng thái, tháng/năm, tìm kiếm, xuất CSV).
 
 ---
@@ -104,10 +104,10 @@ KMA Hub/
 
 ## Cơ chế Bảo mật & Tối ưu đã tích hợp
 
-- **Xác thực & Phiên làm việc**: JWT kèm `token_version` (thu hồi phiên tức thì khi đổi/reset mật khẩu, khóa, hạ quyền hoặc đăng xuất tất cả thiết bị); chặn cứng phía Backend (`HTTP 403`) với tài khoản chưa đổi mật khẩu mặc định (`must_change_password = True`), kể cả quyền truy cập `/api/media/*` (chỉ cho phép xem ảnh khuôn mặt của chính mình).
-- **Chống brute-force & giả mạo IP**: Giới hạn thử sai theo IP, `(IP, tài khoản)` và độc lập theo từng tài khoản; chỉ đọc `X-Forwarded-For` khi peer IP nằm trong danh sách `TRUSTED_PROXY_IPS`.
-- **Chống DoS & Tấn công tệp tin**: Middleware ASGI đếm byte theo luồng (chặn cả `Transfer-Encoding: chunked` vượt ngưỡng) và xác thực trạng thái tài khoản/JWT `token_version` trực tiếp từ MySQL trước khi mở hạn mức tải lên >64KB; kiểm tra magic bytes & chặn ảnh decompression bomb (`<= 16MP`, `<= 4096×4096px`); giải nén `.zip` qua file tạm trên đĩa, lọc MSSV trước khi giải nén và cộng dồn dung lượng giải nén thực tế; cài `defusedxml` bảo vệ `openpyxl`; đẩy băm `bcrypt` hàng loạt & ONNX sang `run_in_threadpool`.
-- **Chống gian lận điểm danh**: Nonce 1 lần dùng bắt buộc cho cả `kiosk_qr` và `gps_only`; kiểm tra hợp lệ ảnh tải lên trước khi trừ lượt thử (`attempt_count`), đồng bộ `remaining_attempts` chính xác khi làm mới phiên; chốt `consumed_at` nguyên tử kèm khóa hàng `EventRegistration` chống race condition; khóa quyền BTC mở lại phiên/cấp QR sau khi sự kiện kết thúc khung điểm danh; kiểm tra hướng quay đầu có dấu `TRÁI`/`PHẢI`; phục vụ ảnh nhạy cảm qua `/api/media/{category}/{filename}` có kiểm tra RBAC trước kiểm tra tồn tại tệp.
+- **Xác thực & Phiên làm việc**: JWT kèm `jti` + `token_version` — hỗ trợ thu hồi tức thì phiên hiện tại qua `POST /api/auth/logout` (denylist `jti` phía máy chủ) và thu hồi toàn bộ thiết bị qua `POST /api/auth/logout-all` / đổi hoặc đặt lại mật khẩu / khóa / hạ quyền; chặn cứng phía Backend (`HTTP 403`) với tài khoản chưa đổi mật khẩu mặc định (`must_change_password = True`), kể cả quyền truy cập `/api/media/*` (chỉ cho phép xem ảnh khuôn mặt của chính mình).
+- **Chống brute-force & giả mạo IP**: Bộ giới hạn trượt dùng chung (`SlidingWindowLimiter`) theo IP, `(IP, tài khoản)` (chuẩn hóa theo `user.id` để chặn chia nhỏ hạn mức bằng username/email/MSSV) và giới hạn dồn theo từng tài khoản; giới hạn tốc độ tạo sự kiện, tải banner, gửi phiên điểm danh và đơn điểm danh bù; chỉ đọc `X-Forwarded-For` khi peer IP nằm trong `TRUSTED_PROXY_IPS`.
+- **Chống DoS & Tấn công tệp tin**: Middleware ASGI đếm byte theo luồng (chặn cả `Transfer-Encoding: chunked` vượt ngưỡng) và xác thực trạng thái tài khoản/JWT (`jti` & `token_version`) trực tiếp từ MySQL trước khi mở hạn mức tải lên >64KB; kiểm tra magic bytes, chặn decompression bomb (`<= 16MP`, `<= 4096×4096px`) và **mã hóa lại toàn bộ ảnh tải lên bằng Pillow** (`ImageOps.exif_transpose`) để xóa sạch EXIF GPS/thiết bị và dữ liệu nối đuôi; ràng buộc đường dẫn đọc ảnh nội bộ trong `UPLOAD_ROOT` / `FRONTEND_PUBLIC_DIR`; giải nén `.zip` qua file tạm trên đĩa có kiểm soát tổng dung lượng giải nén; cài `defusedxml` bảo vệ `openpyxl`; tách CSP Production nghiêm ngặt khỏi dev origins (`vite.config.js` + `deploy/nginx.conf`).
+- **Chống gian lận điểm danh**: Nonce 1 lần dùng bắt buộc cho cả `kiosk_qr` và `gps_only`; kiểm tra hợp lệ ảnh tải lên trước khi trừ lượt thử (`attempt_count`), đồng bộ `remaining_attempts` chính xác khi làm mới phiên; chống dùng lại ảnh selfie bằng SHA-256 + perceptual dHash 64-bit; chốt `consumed_at` nguyên tử kèm khóa hàng `EventRegistration` chống race condition; chỉ **Quản trị viên** mới được duyệt ngoại lệ bản ghi đã bị hệ thống chống gian lận đánh dấu `INVALID`; chặn chỉnh sửa hoặc duyệt bổ sung trên sự kiện đã hủy; kiểm tra hướng quay đầu có dấu `TRÁI`/`PHẢI`; phục vụ ảnh nhạy cảm qua `/api/media/{category}/{filename}` có kiểm tra RBAC trước kiểm tra tồn tại tệp.
 - **Hiệu năng**: Batch serialization khử truy vấn N+1 (`serialize_events_batch`), SQL `GROUP BY` + smart polling cho Kiosk QR, 4 index chuyên dụng cho đường dẫn ảnh bảo mật (`student_face_profiles.image_url`, `attendances.captured_image_url`, `attendances.frame2_image_url`, `makeup_evidences.image_url`), `deferred()` cho cột vector JSON trên bảng `users`, bộ nhớ đệm LRU cho vector khuôn mặt, và `React.lazy()` code-splitting.
 
 ---
@@ -209,11 +209,27 @@ Tải trực tiếp file mẫu chuẩn ngay tại giao diện **Quản lý tài 
 ## Chính sách Mật khẩu Mặc định & Lưu ý Triển khai Production
 
 ### Chính sách cấp/đặt lại mật khẩu thủ công (Admin)
-| Vai trò | Khi tạo thủ công (bỏ trống MK) hoặc Reset MK | Yêu cầu đăng nhập đầu tiên |
+| Vai trò | Khi tạo thủ công (bỏ trống MK) hoặc Đặt lại MK | Yêu cầu đăng nhập đầu tiên |
 | :--- | :--- | :--- |
-| **Sinh viên (`student`)** | Trùng **Mã sinh viên** (ví dụ `AT180123`) | Bắt buộc đổi mật khẩu (`must_change_password = True`) |
-| **Ban Tổ Chức (`btc`)** | Mặc định `123456@` | Bắt buộc đổi mật khẩu (`must_change_password = True`) |
-| **Quản trị viên (`admin`)** | Mặc định `123456@` | Bắt buộc đổi mật khẩu (`must_change_password = True`) |
+| **Sinh viên (`student`)** | Trùng **Mã sinh viên** viết hoa (ví dụ `AT180123`) | Bắt buộc đổi mật khẩu (`must_change_password = True`) |
+| **Ban Tổ Chức (`btc`)** | Sinh mật khẩu tạm ngẫu nhiên (`secrets.token_urlsafe(9)`), hiển thị 1 lần cho Admin | Bắt buộc đổi mật khẩu (`must_change_password = True`) |
+| **Quản trị viên (`admin`)** | Sinh mật khẩu tạm ngẫu nhiên (`secrets.token_urlsafe(9)`), hiển thị 1 lần cho Admin | Bắt buộc đổi mật khẩu (`must_change_password = True`) |
+
+### Kiểm thử tự động (Backend Security & Anti-Cheat)
+Chạy bộ kiểm thử tự động tích hợp sẵn (tự tạo và dọn sạch bản ghi tạm sau mỗi test case):
+```bash
+cd backend
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+# Hoặc nếu đã cài pytest:
+# pytest -v tests/
+```
+
+### Triển khai Production bằng Docker Compose & Nginx
+Dự án cung cấp sẵn `backend/Dockerfile`, `frontend/Dockerfile`, `deploy/nginx.conf` (tích hợp CSP Production, security headers, proxy `/api/` và SPA fallback) và `docker-compose.yml`:
+```bash
+# Tạo file .env ở thư mục gốc chứa DB_ROOT_PASSWORD, DB_PASSWORD, JWT_SECRET, CORS_ORIGINS
+docker compose up -d --build
+```
 
 ### Tài khoản mẫu trong `database/seed_data_public_clean.sql`
 Tất cả 5 tài khoản mẫu sạch (`admin`, `btc_doantruong`, `clb_ai_kma`, `sv_demo_01`, `sv_demo_02`) đều có `must_change_password = 1` và mật khẩu khởi tạo ghi rõ ở phần đầu file `database/seed_data_public_clean.sql`.

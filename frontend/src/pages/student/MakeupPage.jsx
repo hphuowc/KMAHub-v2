@@ -95,7 +95,7 @@ export default function MakeupPage() {
         );
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể tải dữ liệu điểm danh bù từ CSDL.');
+      toast.error(err.message || 'Không thể tải dữ liệu điểm danh bù.');
     } finally {
       setLoading(false);
     }
@@ -517,26 +517,26 @@ export default function MakeupPage() {
               }}
             />
           </div>
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-            <table>
-              <thead>
-                <tr>
-                  <th>Sự kiện</th>
-                  <th>Lượt</th>
-                  <th>Ngày gửi</th>
-                  <th>Trạng thái</th>
-                  <th style={{ textAlign: 'right' }}>Thao tác</th>
-                </tr>
-              </thead>
-              <tbody>
-                {pagedHistory.length === 0 ? (
+          {pagedHistory.length === 0 ? (
+            <div className="kma-table-empty">
+              {historyRows.length === 0
+                ? 'Bạn chưa gửi yêu cầu điểm danh bù nào.'
+                : 'Không có yêu cầu điểm danh bù nào phù hợp bộ lọc.'}
+            </div>
+          ) : (
+            <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+              <table>
+                <thead>
                   <tr>
-                    <td colSpan={5} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                      Bạn chưa gửi yêu cầu điểm danh bù nào.
-                    </td>
+                    <th>Sự kiện</th>
+                    <th>Lượt</th>
+                    <th>Ngày gửi</th>
+                    <th>Trạng thái</th>
+                    <th style={{ textAlign: 'right' }}>Thao tác</th>
                   </tr>
-                ) : (
-                  pagedHistory.map((row) => (
+                </thead>
+                <tbody>
+                  {pagedHistory.map((row) => (
                     <tr key={row.id}>
                       <td>
                         <div style={{ fontWeight: 700 }}>{row.title}</div>
@@ -561,11 +561,11 @@ export default function MakeupPage() {
                         </button>
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
           <Pagination
             page={page}
             totalItems={filteredHistory.length}

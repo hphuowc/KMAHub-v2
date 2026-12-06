@@ -3,10 +3,7 @@ KMA Hub — Makeup Attendance API Router (Hardened SEC-06, SEC-07, AC-05)
 File: backend/app/routers/makeup.py
 """
 
-from collections import deque
 import hashlib
-from threading import Lock
-import time
 from typing import List
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session, joinedload
@@ -25,45 +22,22 @@ from ..models.models import (
 )
 from ..schemas.schemas import MakeupResponse, MakeupEvidenceResponse, MessageResponse
 from ..services.face_ai import resolve_local_image_path
+from ..services.rate_limiter import SlidingWindowLimiter
 from ..services.time_engine import evaluate_makeup_window
 from ..services.system_config_service import get_runtime_config, record_audit_log
 from ..services.uploads import read_and_validate_uploaded_image, save_image_bytes, delete_uploaded_file
 
 router = APIRouter(prefix="/makeup", tags=["Makeup Requests"])
 
-# AC-05: Per-user sliding-window rate limiter on makeup submission (5 requests / 10 min)
-_MAKEUP_RATE_LOCK = Lock()
-_MAKEUP_RATE_WINDOW_SEC = 600
-_MAKEUP_MAX_SUBMITS = 5
-_MAKEUP_MAX_USERS = 4000
-_MAKEUP_SUBMIT_CALLS: dict[str, deque[float]] = {}
+# AC-05 & F-04: Shared per-user sliding-window rate limiter on makeup submission (5 requests / 10 min)
+_MAKEUP_SUBMIT_LIMITER = SlidingWindowLimiter(window_seconds=600, max_requests=5, max_keys=4000)
 
 
 def _enforce_makeup_rate_limit(user_id: str) -> None:
-    now_ts = time.monotonic()
-    cutoff = now_ts - _MAKEUP_RATE_WINDOW_SEC
-    with _MAKEUP_RATE_LOCK:
-        if len(_MAKEUP_SUBMIT_CALLS) >= _MAKEUP_MAX_USERS:
-            stale = []
-            for k, q in _MAKEUP_SUBMIT_CALLS.items():
-                while q and q[0] < cutoff:
-                    q.popleft()
-                if not q:
-                    stale.append(k)
-            for k in stale:
-                _MAKEUP_SUBMIT_CALLS.pop(k, None)
-            if len(_MAKEUP_SUBMIT_CALLS) >= _MAKEUP_MAX_USERS:
-                for k in list(_MAKEUP_SUBMIT_CALLS.keys())[: max(1, len(_MAKEUP_SUBMIT_CALLS) - _MAKEUP_MAX_USERS + 1)]:
-                    _MAKEUP_SUBMIT_CALLS.pop(k, None)
-        q = _MAKEUP_SUBMIT_CALLS.setdefault(user_id, deque())
-        while q and q[0] < cutoff:
-            q.popleft()
-        if len(q) >= _MAKEUP_MAX_SUBMITS:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Bạn gửi đơn điểm danh bù quá nhiều lần liên tiếp (tối đa 5 lần / 10 phút). Vui lòng thử lại sau.",
-            )
-        q.append(now_ts)
+    _MAKEUP_SUBMIT_LIMITER.consume(
+        user_id,
+        "Bạn gửi đơn điểm danh bù quá nhiều lần liên tiếp (tối đa 5 lần / 10 phút). Vui lòng thử lại sau.",
+    )
 
 
 def _expand_makeup_phases(check_type: str, midcheck_enabled: bool) -> set[str]:

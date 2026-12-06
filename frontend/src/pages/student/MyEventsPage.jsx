@@ -165,35 +165,35 @@ export default function MyEventsPage() {
       </div>
 
       <div className="card">
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table>
-            <thead>
-              <tr>
-                <th>Sự kiện</th>
-                <th>Thời gian</th>
-                <th>Điểm RL</th>
-                <th>Trạng thái</th>
-                <th style={{ textAlign: 'right' }}>Thao tác</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
+        {loading ? (
+          <div className="kma-table-empty">Đang tải danh sách sự kiện của bạn...</div>
+        ) : paged.length === 0 ? (
+          <div className="kma-table-empty">
+            {myEvents.length === 0 ? (
+              <>
+                Bạn chưa đăng ký sự kiện nào.{' '}
+                <Link to="/student/home" className="action-link">
+                  Khám phá sự kiện ngay
+                </Link>
+              </>
+            ) : (
+              'Không có sự kiện nào phù hợp với bộ lọc hiện tại.'
+            )}
+          </div>
+        ) : (
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            <table>
+              <thead>
                 <tr>
-                  <td colSpan={5} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Đang tải danh sách sự kiện của bạn...
-                  </td>
+                  <th>Sự kiện</th>
+                  <th>Thời gian</th>
+                  <th>Điểm RL</th>
+                  <th>Trạng thái</th>
+                  <th style={{ textAlign: 'right' }}>Thao tác</th>
                 </tr>
-              ) : paged.length === 0 ? (
-                <tr>
-                  <td colSpan={5} style={{ textAlign: 'center', padding: 36, color: 'var(--color-text-muted)' }}>
-                    Bạn chưa đăng ký sự kiện nào phù hợp.{' '}
-                    <Link to="/student/home" className="action-link">
-                      Khám phá sự kiện ngay
-                    </Link>
-                  </td>
-                </tr>
-              ) : (
-                paged.map((ev) => (
+              </thead>
+              <tbody>
+                {paged.map((ev) => (
                   <tr key={ev.id}>
                     <td>
                       <Link
@@ -247,11 +247,11 @@ export default function MyEventsPage() {
                       </div>
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
         <Pagination
           page={page}
           totalItems={filtered.length}

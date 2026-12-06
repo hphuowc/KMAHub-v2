@@ -31,6 +31,7 @@ export default function DashboardPage() {
 
   const events = Array.isArray(data?.events) ? data.events : [];
   const activeEvent = events.find((e) => e.status === 'ongoing') || events[0] || null;
+  const orgDisplayName = String(user.userName || 'Ban Tổ Chức').replace(/\s*[—–]\s*/g, ' · ');
 
   return (
     <>
@@ -44,8 +45,16 @@ export default function DashboardPage() {
           gap: 12,
         }}
       >
-        <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', margin: 0 }}>
-          Xin chào, {user.userName || 'Ban Tổ Chức'}!
+        <h1
+          style={{
+            fontSize: 'clamp(20px, 5vw, 26px)',
+            fontWeight: 800,
+            lineHeight: 1.25,
+            color: 'var(--color-text-primary)',
+            margin: 0,
+          }}
+        >
+          Xin chào, {orgDisplayName}
         </h1>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
           <Link to="/btc/attendance?tab=makeups" className="btn btn-outline btn-sm">
@@ -87,37 +96,36 @@ export default function DashboardPage() {
         style={!activeEvent ? { gridTemplateColumns: '1fr' } : undefined}
       >
         <div className="card">
-          <div className="card-header">
+          <div className="card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
             <h3 style={{ fontSize: 16, margin: 0 }}>Lịch trình điều hành sự kiện</h3>
             <Link to="/btc/events" className="action-link" style={{ fontSize: 13 }}>
               Quản lý tất cả →
             </Link>
           </div>
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-            <table>
-              <thead>
-                <tr>
-                  <th>Sự kiện</th>
-                  <th>Đăng ký</th>
-                  <th>Trạng thái</th>
-                  <th style={{ textAlign: 'right' }}>Điều hành</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
+          {loading ? (
+            <div className="kma-table-empty">Đang tải dữ liệu sự kiện...</div>
+          ) : events.length === 0 ? (
+            <div className="kma-table-empty">
+              <div style={{ marginBottom: 12 }}>
+                Đơn vị chưa có sự kiện nào. Tạo sự kiện đầu tiên để mở đăng ký và điểm danh.
+              </div>
+              <Link to="/btc/event-create" className="btn btn-primary btn-sm">
+                + Tạo sự kiện mới
+              </Link>
+            </div>
+          ) : (
+            <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+              <table>
+                <thead>
                   <tr>
-                    <td colSpan={4} style={{ textAlign: 'center', padding: 28, color: 'var(--color-text-muted)' }}>
-                      Đang tải dữ liệu sự kiện...
-                    </td>
+                    <th>Sự kiện</th>
+                    <th>Đăng ký</th>
+                    <th>Trạng thái</th>
+                    <th style={{ textAlign: 'right' }}>Điều hành</th>
                   </tr>
-                ) : events.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} style={{ textAlign: 'center', padding: 28, color: 'var(--color-text-muted)' }}>
-                      Đơn vị chưa có sự kiện nào. Hãy tạo sự kiện đầu tiên!
-                    </td>
-                  </tr>
-                ) : (
-                  events.slice(0, 6).map((ev) => (
+                </thead>
+                <tbody>
+                  {events.slice(0, 6).map((ev) => (
                     <tr key={ev.id}>
                       <td>
                         <div style={{ fontWeight: 700 }}>{ev.title}</div>
@@ -151,18 +159,18 @@ export default function DashboardPage() {
                       </td>
                       <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                         <Link
-                          to={`/btc/attendance?event=${encodeURIComponent(ev.id)}`}
+                          to={`/btc/attendance?eventId=${encodeURIComponent(ev.id)}`}
                           className="btn btn-outline btn-sm"
                         >
                           Điểm danh
                         </Link>
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
 
         {activeEvent && (

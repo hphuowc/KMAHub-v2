@@ -85,7 +85,7 @@ export default function HistoryPage() {
         );
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể tải lịch sử điểm danh từ CSDL.');
+      toast.error(err.message || 'Không thể tải lịch sử điểm danh.');
     } finally {
       setLoading(false);
     }
@@ -251,34 +251,30 @@ export default function HistoryPage() {
       </div>
 
       <div className="card">
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table>
-            <thead>
-              <tr>
-                <th>Sự kiện</th>
-                <th>Học kỳ / Ngày</th>
-                <th>Check-in</th>
-                <th>Check-out</th>
-                <th>GPS &amp; Khuôn mặt</th>
-                <th>ĐRL</th>
-                <th>Trạng thái</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
+        {loading ? (
+          <div className="kma-table-empty">Đang tải dữ liệu điểm danh...</div>
+        ) : paged.length === 0 ? (
+          <div className="kma-table-empty">
+            {rows.length === 0
+              ? 'Bạn chưa có dữ liệu điểm danh sự kiện nào.'
+              : 'Chưa có dữ liệu điểm danh nào phù hợp bộ lọc.'}
+          </div>
+        ) : (
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            <table>
+              <thead>
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Đang tải dữ liệu điểm danh...
-                  </td>
+                  <th>Sự kiện</th>
+                  <th>Học kỳ / Ngày</th>
+                  <th>Check-in</th>
+                  <th>Check-out</th>
+                  <th>GPS &amp; Khuôn mặt</th>
+                  <th>ĐRL</th>
+                  <th>Trạng thái</th>
                 </tr>
-              ) : paged.length === 0 ? (
-                <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Chưa có dữ liệu điểm danh nào phù hợp bộ lọc.
-                  </td>
-                </tr>
-              ) : (
-                paged.map((r) => (
+              </thead>
+              <tbody>
+                {paged.map((r) => (
                   <tr key={r.id}>
                     <td>
                       <div style={{ fontWeight: 700 }}>{r.title}</div>
@@ -344,7 +340,7 @@ export default function HistoryPage() {
                               : 'var(--color-error)',
                         }}
                       >
-                        Face: {r.face}
+                        Khuôn mặt: {r.face}
                       </div>
                     </td>
                     <td>
@@ -366,11 +362,11 @@ export default function HistoryPage() {
                       </span>
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
         <Pagination
           page={page}
           totalItems={filtered.length}

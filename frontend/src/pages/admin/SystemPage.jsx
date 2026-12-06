@@ -27,7 +27,7 @@ export default function SystemPage() {
   });
   const folderInputRef = useRef(null);
 
-  // 1. Face AI System Config state (MySQL `system_configs`)
+  // 1. Face verification system config state
   const [loadingCfg, setLoadingCfg] = useState(true);
   const [cfgLoaded, setCfgLoaded] = useState(false);
   const [aiModel, setAiModel] = useState('InsightFace ArcFace');
@@ -52,6 +52,7 @@ export default function SystemPage() {
   const [faceClassFilter, setFaceClassFilter] = useState('all');
   const [faceFacultyFilter, setFaceFacultyFilter] = useState('all');
   const [faceSortBy, setFaceSortBy] = useState('default');
+  const [mobileFaceFiltersOpen, setMobileFaceFiltersOpen] = useState(false);
   const [facePage, setFacePage] = useState(1);
   const [facePageSize, setFacePageSize] = useState(DEFAULT_PAGE_SIZE);
   const [selectedFaceUserIds, setSelectedFaceUserIds] = useState(() => new Set());
@@ -98,7 +99,7 @@ export default function SystemPage() {
       }
     } catch (err) {
       setCfgLoaded(false);
-      toast.error(err.message || 'Không thể tải cấu hình hệ thống từ CSDL.');
+      toast.error(err.message || 'Không thể tải cấu hình hệ thống.');
     } finally {
       setLoadingCfg(false);
     }
@@ -117,7 +118,7 @@ export default function SystemPage() {
   }, [toast]);
 
   useEffect(() => {
-    document.title = 'Cấu hình AI & Hệ thống — KMA Hub';
+    document.title = 'Cấu hình hệ thống — KMA Hub';
     loadConfig();
     loadFaces();
   }, [loadConfig, loadFaces]);
@@ -154,7 +155,7 @@ export default function SystemPage() {
   const handleSaveConfig = async (e) => {
     e.preventDefault();
     if (!cfgLoaded) {
-      toast.error('Chưa tải được cấu hình hiện tại từ CSDL. Vui lòng tải lại trước khi lưu.');
+      toast.error('Chưa tải được cấu hình hiện tại. Vui lòng tải lại trước khi lưu.');
       return;
     }
     const thresholdNum = Number(faceThreshold);
@@ -180,9 +181,9 @@ export default function SystemPage() {
     setSaving(true);
     try {
       const res = await KmaApi.put('/admin/system-config', payload);
-      toast.success(res?.message || 'Đã lưu cấu hình thuật toán Face AI vào CSDL thành công!');
+      toast.success(res?.message || 'Đã lưu cấu hình xác thực khuôn mặt thành công!');
     } catch (err) {
-      toast.error(err.message || 'Không thể lưu cấu hình hệ thống vào CSDL.');
+      toast.error(err.message || 'Không thể lưu cấu hình hệ thống.');
     } finally {
       setSaving(false);
     }
@@ -498,7 +499,7 @@ export default function SystemPage() {
         const batch = chunks[cIdx];
         setBulkProgressText(
           hasZip
-            ? `Đang giải nén & phân tích AI tệp ZIP (${batch[0]?.name || ''})...`
+            ? `Đang giải nén & phân tích tệp ZIP (${batch[0]?.name || ''})...`
             : `Đang xử lý đợt ${cIdx + 1}/${chunks.length} (${processed}/${bulkFiles.length} ảnh)...`
         );
         const fd = new FormData();
@@ -685,30 +686,36 @@ export default function SystemPage() {
   const enrolledCount = faces.filter((f) => f.has_face_profile).length;
   const missingCount = faces.length - enrolledCount;
   const effectiveBannerSrc = bannerPreview || bannerUrl;
+  const activeFaceFilterCount = [
+    faceCohortFilter !== 'all',
+    faceClassFilter !== 'all',
+    faceFacultyFilter !== 'all',
+    faceSortBy !== 'default',
+  ].filter(Boolean).length;
 
   return (
     <>
       <div style={{ marginBottom: 24 }}>
         <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', margin: 0 }}>
-          Cấu hình AI &amp; Hệ thống
+          Cấu hình hệ thống
         </h1>
       </div>
 
-      {/* Card 1: Cấu hình thuật toán Face AI */}
+      {/* Card 1: Cấu hình xác thực khuôn mặt */}
       <form onSubmit={handleSaveConfig} style={{ marginBottom: 24 }}>
         <div className="card">
           <div className="card-header">
             <h3 style={{ fontSize: 16, margin: 0, color: 'var(--color-primary)' }}>
-              1. Cấu hình thuật toán Face AI
+              1. Cấu hình xác thực khuôn mặt
             </h3>
             <button type="submit" className="btn btn-primary btn-sm" disabled={saving || loadingCfg || !cfgLoaded}>
-              {saving ? 'Đang lưu...' : 'Lưu cấu hình Face AI'}
+              {saving ? 'Đang lưu...' : 'Lưu cấu hình'}
             </button>
           </div>
           <div className="card-body">
             {loadingCfg ? (
               <p style={{ color: 'var(--color-text-muted)', fontSize: 14, margin: 0 }}>
-                Đang tải cấu hình từ CSDL...
+                Đang tải cấu hình hệ thống...
               </p>
             ) : !cfgLoaded ? (
               <div
@@ -726,7 +733,7 @@ export default function SystemPage() {
                 <div>
                   <div className="notice-title">Không thể tải cấu hình hệ thống hiện tại</div>
                   <p style={{ margin: 0 }}>
-                    Nút lưu đã được khóa an toàn để tránh ghi đè các tham số GPS và thời gian điểm danh trong CSDL.
+                    Nút lưu đã được khóa an toàn để tránh ghi đè các tham số GPS và thời gian điểm danh hiện có.
                   </p>
                 </div>
                 <button type="button" className="btn btn-outline btn-sm" onClick={loadConfig}>
@@ -735,98 +742,47 @@ export default function SystemPage() {
               </div>
             ) : (
               <>
-                <div className="grid grid-cols-2 gap-4">
-                  <div className="form-group">
-                    <label className="form-label">
-                      Mô hình nhận diện &amp; Liveness (đang chạy thực tế)
-                    </label>
-                    <div
-                      className="form-input"
-                      style={{
-                        height: 'auto',
-                        minHeight: 40,
-                        background: 'var(--color-bg-muted)',
-                        color: 'var(--color-text-primary)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: 8,
-                        lineHeight: 1.4,
-                        fontWeight: 600,
-                      }}
-                    >
-                      <span>InsightFace ONNX — SCRFD 500M + ArcFace 512-D + MiniFASNetV2</span>
-                      <span className="badge badge-success">Cố định theo backend</span>
-                    </div>
+                <div className="form-group" style={{ maxWidth: 520, marginBottom: 0 }}>
+                  <label className="form-label" htmlFor="faceThresholdInput">
+                    Ngưỡng trùng khớp tối thiểu ({faceThreshold}% — trong khoảng 50%–60%)
+                  </label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                    <input
+                      id="faceThresholdInput"
+                      type="range"
+                      min={50}
+                      max={60}
+                      step={1}
+                      value={faceThreshold}
+                      onChange={(e) => setFaceThreshold(Number(e.target.value))}
+                      style={{ flex: 1, accentColor: 'var(--color-primary)' }}
+                    />
+                    <span className="badge badge-primary" style={{ minWidth: 56, justifyContent: 'center' }}>
+                      {faceThreshold}%
+                    </span>
                   </div>
-                  <div className="form-group">
-                    <label className="form-label" htmlFor="faceThresholdInput">
-                      Ngưỡng trùng khớp tối thiểu ({faceThreshold}% — trong khoảng 50%–60%)
-                    </label>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-                      <input
-                        id="faceThresholdInput"
-                        type="range"
-                        min={50}
-                        max={60}
-                        step={1}
-                        value={faceThreshold}
-                        onChange={(e) => setFaceThreshold(Number(e.target.value))}
-                        style={{ flex: 1, accentColor: 'var(--color-primary)' }}
-                      />
-                      <span className="badge badge-primary" style={{ minWidth: 56, justifyContent: 'center' }}>
-                        {faceThreshold}%
-                      </span>
-                    </div>
-                    <div className="form-hint">
-                      Mặc định 55%. Ngưỡng cao hơn yêu cầu độ trùng khớp chặt hơn.
-                    </div>
+                  <div className="form-hint">
+                    Mặc định 55%. Ngưỡng cao hơn yêu cầu độ trùng khớp khuôn mặt chặt hơn khi sinh viên điểm danh.
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4">
-                  <div className="form-group" style={{ marginBottom: 0 }}>
-                    <label className="form-label">Chế độ đối chiếu &amp; quản lý dữ liệu mặt</label>
-                    <div
-                      className="form-input"
-                      style={{
-                        height: 'auto',
-                        minHeight: 40,
-                        background: 'var(--color-bg-muted)',
-                        color: 'var(--color-text-secondary)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        lineHeight: 1.4,
-                      }}
-                    >
-                      Đối chiếu 1:1 theo MSSV | Admin quản lý ảnh gốc
+                <details className="kma-tech-details">
+                  <summary>Thông số kỹ thuật mô hình nhận diện</summary>
+                  <div className="kma-tech-details-body">
+                    <div>
+                      <div className="kma-tech-details-label">Mô hình nhận diện &amp; chống giả mạo</div>
+                      <div>InsightFace ONNX — SCRFD 500M + ArcFace 512-D + MiniFASNetV2</div>
+                    </div>
+                    <div>
+                      <div className="kma-tech-details-label">Chế độ đối chiếu dữ liệu khuôn mặt</div>
+                      <div>Đối chiếu 1:1 theo MSSV | Quản trị viên quản lý ảnh gốc</div>
+                    </div>
+                    <div>
+                      <div className="kma-tech-details-label">Độ phân giải khuôn mặt tối thiểu</div>
+                      <div>150 × 150 px (chuẩn cố định trên máy chủ)</div>
                     </div>
                   </div>
-                  <div className="form-group" style={{ marginBottom: 0 }}>
-                    <label className="form-label">
-                      Độ phân giải khuôn mặt tối thiểu
-                    </label>
-                    <div
-                      className="form-input"
-                      style={{
-                        height: 'auto',
-                        minHeight: 40,
-                        background: 'var(--color-bg-muted)',
-                        color: 'var(--color-text-secondary)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        flexWrap: 'wrap',
-                        gap: 8,
-                        lineHeight: 1.4,
-                      }}
-                    >
-                      <span>150 × 150 px (chuẩn cố định theo mô hình)</span>
-                      <span className="badge badge-neutral">Chỉ đọc</span>
-                    </div>
-                  </div>
-                </div>
+                </details>
               </>
             )}
           </div>
@@ -930,14 +886,14 @@ export default function SystemPage() {
                       KMA <span style={{ color: 'var(--color-gold)' }}>Hub</span>
                     </div>
                     <div style={{ fontSize: 17, fontWeight: 700, color: 'rgba(255,255,255,0.96)', marginBottom: 8 }}>
-                      Truyền cảm hứng – Lan tỏa tri thức
+                      Cổng Sự kiện &amp; Điểm danh Sinh viên
                     </div>
                     <div style={{ fontSize: 13.5, color: 'rgba(255,255,255,0.86)', lineHeight: 1.55, marginBottom: 16 }}>
-                      Nền tảng quản lý sự kiện và điểm danh sinh viên thông minh của Học viện Kỹ thuật Mật mã.
+                      Theo dõi lịch sự kiện, đăng ký tham gia và điểm danh trực tuyến tại Học viện Kỹ thuật Mật mã.
                     </div>
                     <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                       <span className="btn btn-primary btn-sm" style={{ pointerEvents: 'none' }}>
-                        Khám phá sự kiện
+                        Xem danh sách sự kiện
                       </span>
                       <span
                         className="btn btn-outline btn-sm"
@@ -968,14 +924,14 @@ export default function SystemPage() {
                     KMA <span style={{ color: 'var(--color-accent)' }}>Hub</span>
                   </div>
                   <div style={{ fontSize: 17, fontWeight: 700, color: 'var(--color-text-primary)', marginBottom: 8 }}>
-                    Truyền cảm hứng – Lan tỏa tri thức
+                    Cổng Sự kiện &amp; Điểm danh Sinh viên
                   </div>
                   <div style={{ fontSize: 13.5, color: 'var(--color-text-secondary)', lineHeight: 1.55, marginBottom: 16 }}>
-                    Nền tảng quản lý sự kiện và điểm danh sinh viên thông minh của Học viện Kỹ thuật Mật mã.
+                    Theo dõi lịch sự kiện, đăng ký tham gia và điểm danh trực tuyến tại Học viện Kỹ thuật Mật mã.
                   </div>
                   <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                     <span className="btn btn-primary btn-sm" style={{ pointerEvents: 'none' }}>
-                      Khám phá sự kiện
+                      Xem danh sách sự kiện
                     </span>
                     <span
                       className="btn btn-outline btn-sm"
@@ -988,42 +944,6 @@ export default function SystemPage() {
                     </span>
                   </div>
                 </div>
-                <svg
-                  className="hero-wave-graphic"
-                  viewBox="0 0 500 250"
-                  fill="none"
-                  xmlns="http://www.w3.org/2000/svg"
-                  style={{ width: 320, height: 175 }}
-                >
-                  <path
-                    d="M50 200 C 150 120, 280 260, 480 140"
-                    stroke="#E08A28"
-                    strokeWidth="4"
-                    strokeLinecap="round"
-                  />
-                  <path
-                    d="M0 160 C 120 80, 260 220, 480 90"
-                    stroke="#8B0000"
-                    strokeWidth="6"
-                    strokeLinecap="round"
-                  />
-                  <rect
-                    x="280"
-                    y="20"
-                    width="180"
-                    height="120"
-                    rx="12"
-                    fill="none"
-                    stroke="rgba(139,0,0,0.15)"
-                    strokeWidth="2"
-                  />
-                  <path
-                    d="M260 50 L370 10 L480 50"
-                    fill="none"
-                    stroke="rgba(139,0,0,0.25)"
-                    strokeWidth="2"
-                  />
-                </svg>
               </div>
             )}
             <div className="form-hint" style={{ marginTop: 6 }}>
@@ -1164,77 +1084,91 @@ export default function SystemPage() {
             />
           </div>
 
-          <div className="kma-filter-controls">
-            <select
-              className="form-select"
-              style={{ width: 135 }}
-              aria-label="Lọc theo khóa"
-              value={faceCohortFilter}
-              onChange={(e) => {
-                setFaceCohortFilter(e.target.value);
-                setFacePage(1);
-              }}
+          <div>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm kma-mobile-filter-toggle"
+              aria-expanded={mobileFaceFiltersOpen}
+              onClick={() => setMobileFaceFiltersOpen((prev) => !prev)}
             >
-              <option value="all">Tất cả khóa</option>
-              {faceCohortOptions.map((c) => (
-                <option key={c} value={c}>
-                  Khóa {c}
-                </option>
-              ))}
-            </select>
+              <span>{mobileFaceFiltersOpen ? 'Ẩn bộ lọc' : 'Bộ lọc'}</span>
+              {activeFaceFilterCount > 0 && (
+                <span className="kma-filter-count-badge">{activeFaceFilterCount}</span>
+              )}
+            </button>
 
-            <select
-              className="form-select"
-              style={{ width: 145 }}
-              aria-label="Lọc theo lớp"
-              value={faceClassFilter}
-              onChange={(e) => {
-                setFaceClassFilter(e.target.value);
-                setFacePage(1);
-              }}
-            >
-              <option value="all">Tất cả lớp</option>
-              {faceClassOptions.map((cl) => (
-                <option key={cl} value={cl}>
-                  {cl}
-                </option>
-              ))}
-            </select>
+            <div className={`kma-mobile-filter-panel${mobileFaceFiltersOpen ? ' is-open' : ''}`}>
+              <select
+                className="form-select"
+                style={{ width: 135 }}
+                aria-label="Lọc theo khóa"
+                value={faceCohortFilter}
+                onChange={(e) => {
+                  setFaceCohortFilter(e.target.value);
+                  setFacePage(1);
+                }}
+              >
+                <option value="all">Tất cả khóa</option>
+                {faceCohortOptions.map((c) => (
+                  <option key={c} value={c}>
+                    Khóa {c}
+                  </option>
+                ))}
+              </select>
 
-            <select
-              className="form-select"
-              style={{ width: 185 }}
-              aria-label="Lọc theo khoa"
-              value={faceFacultyFilter}
-              onChange={(e) => {
-                setFaceFacultyFilter(e.target.value);
-                setFacePage(1);
-              }}
-            >
-              <option value="all">Tất cả khoa</option>
-              {faceFacultyOptions.map((fac) => (
-                <option key={fac} value={fac}>
-                  {fac}
-                </option>
-              ))}
-            </select>
+              <select
+                className="form-select"
+                style={{ width: 145 }}
+                aria-label="Lọc theo lớp"
+                value={faceClassFilter}
+                onChange={(e) => {
+                  setFaceClassFilter(e.target.value);
+                  setFacePage(1);
+                }}
+              >
+                <option value="all">Tất cả lớp</option>
+                {faceClassOptions.map((cl) => (
+                  <option key={cl} value={cl}>
+                    {cl}
+                  </option>
+                ))}
+              </select>
 
-            <select
-              className="form-select"
-              style={{ width: 195 }}
-              aria-label="Sắp xếp danh sách sinh viên"
-              value={faceSortBy}
-              onChange={(e) => {
-                setFaceSortBy(e.target.value);
-                setFacePage(1);
-              }}
-            >
-              <option value="default">Sắp xếp: Mặc định</option>
-              <option value="name_asc">Tên (A → Z)</option>
-              <option value="name_desc">Tên (Z → A)</option>
-              <option value="code_asc">Mã sinh viên (Tăng dần)</option>
-              <option value="code_desc">Mã sinh viên (Giảm dần)</option>
-            </select>
+              <select
+                className="form-select"
+                style={{ width: 185 }}
+                aria-label="Lọc theo khoa"
+                value={faceFacultyFilter}
+                onChange={(e) => {
+                  setFaceFacultyFilter(e.target.value);
+                  setFacePage(1);
+                }}
+              >
+                <option value="all">Tất cả khoa</option>
+                {faceFacultyOptions.map((fac) => (
+                  <option key={fac} value={fac}>
+                    {fac}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                className="form-select"
+                style={{ width: 195 }}
+                aria-label="Sắp xếp danh sách sinh viên"
+                value={faceSortBy}
+                onChange={(e) => {
+                  setFaceSortBy(e.target.value);
+                  setFacePage(1);
+                }}
+              >
+                <option value="default">Sắp xếp: Mặc định</option>
+                <option value="name_asc">Tên (A → Z)</option>
+                <option value="name_desc">Tên (Z → A)</option>
+                <option value="code_asc">Mã sinh viên (Tăng dần)</option>
+                <option value="code_desc">Mã sinh viên (Giảm dần)</option>
+              </select>
+            </div>
           </div>
         </div>
 
@@ -1258,46 +1192,38 @@ export default function SystemPage() {
           </button>
         </BulkSelectionBar>
 
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table className="admin-compact-table">
-            <thead>
-              <tr>
-                <th className="kma-checkbox-cell">
-                  <input
-                    type="checkbox"
-                    className="kma-checkbox"
-                    aria-label="Chọn tất cả sinh viên đã có ảnh trên trang này"
-                    checked={allFacePageSelected}
-                    ref={(el) => {
-                      if (el) el.indeterminate = !allFacePageSelected && someFacePageSelected;
-                    }}
-                    disabled={selectablePageFaceIds.length === 0}
-                    onChange={toggleSelectFacePage}
-                  />
-                </th>
-                <th style={{ width: 56 }}>Ảnh</th>
-                <th>Sinh viên</th>
-                <th>Lớp / Khoa</th>
-                <th>Trạng thái</th>
-                <th>Cập nhật lúc</th>
-                <th style={{ textAlign: 'right' }}>Thao tác</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loadingFaces ? (
+        {loadingFaces ? (
+          <div className="kma-table-empty">Đang tải danh sách ảnh khuôn mặt sinh viên...</div>
+        ) : pagedFaces.length === 0 ? (
+          <div className="kma-table-empty">Không tìm thấy sinh viên nào phù hợp.</div>
+        ) : (
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            <table className="admin-compact-table">
+              <thead>
                 <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Đang tải danh sách ảnh khuôn mặt sinh viên...
-                  </td>
+                  <th className="kma-checkbox-cell">
+                    <input
+                      type="checkbox"
+                      className="kma-checkbox"
+                      aria-label="Chọn tất cả sinh viên đã có ảnh trên trang này"
+                      checked={allFacePageSelected}
+                      ref={(el) => {
+                        if (el) el.indeterminate = !allFacePageSelected && someFacePageSelected;
+                      }}
+                      disabled={selectablePageFaceIds.length === 0}
+                      onChange={toggleSelectFacePage}
+                    />
+                  </th>
+                  <th style={{ width: 56 }}>Ảnh</th>
+                  <th>Sinh viên</th>
+                  <th>Lớp / Khoa</th>
+                  <th>Trạng thái</th>
+                  <th>Cập nhật lúc</th>
+                  <th style={{ textAlign: 'right' }}>Thao tác</th>
                 </tr>
-              ) : pagedFaces.length === 0 ? (
-                <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Không tìm thấy sinh viên nào phù hợp.
-                  </td>
-                </tr>
-              ) : (
-                pagedFaces.map((stu) => {
+              </thead>
+              <tbody>
+                {pagedFaces.map((stu) => {
                   const isSelected = selectedFaceUserIds.has(stu.user_id);
                   return (
                     <tr key={stu.user_id} className={isSelected ? 'kma-row-selected' : undefined}>
@@ -1414,11 +1340,11 @@ export default function SystemPage() {
                       </td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
 
         <Pagination
           page={facePage}
@@ -1533,7 +1459,7 @@ export default function SystemPage() {
               onClick={handleRunBulkFaceUpload}
             >
               {bulkUploading
-                ? bulkProgressText || 'AI đang đối chiếu & trích xuất khuôn mặt...'
+                ? bulkProgressText || 'Đang đối chiếu & trích xuất khuôn mặt...'
                 : `Tải lên & Tự khớp (${bulkFiles.length} tệp)`}
             </button>
           </>

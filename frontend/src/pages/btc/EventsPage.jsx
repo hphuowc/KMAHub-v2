@@ -54,7 +54,7 @@ export default function EventsPage() {
       }
     } catch (err) {
       if (!silent) {
-        toast.error(err.message || 'Không thể tải danh sách sự kiện từ CSDL.');
+        toast.error(err.message || 'Không thể tải danh sách sự kiện.');
       }
     } finally {
       if (!silent) setLoading(false);
@@ -200,7 +200,7 @@ export default function EventsPage() {
     if (busyEventIds.has(ev.id)) return;
     const ok = await confirm({
       title: 'Xóa / Hủy sự kiện',
-      message: `Bạn có chắc muốn xóa sự kiện "${ev.title}" khỏi CSDL? Thao tác này không thể hoàn tác.`,
+      message: `Bạn có chắc muốn xóa sự kiện "${ev.title}"? Thao tác này không thể hoàn tác.`,
       confirmText: 'Xóa sự kiện',
       danger: true,
     });
@@ -331,14 +331,6 @@ export default function EventsPage() {
           Quản lý sự kiện
         </h1>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-          <button
-            type="button"
-            className="btn btn-outline btn-sm"
-            onClick={() => loadEvents(false)}
-            disabled={loading}
-          >
-            Làm mới
-          </button>
           <Link to="/btc/event-create" className="btn btn-primary btn-sm">
             + Tạo sự kiện mới
           </Link>
@@ -427,43 +419,48 @@ export default function EventsPage() {
       </BulkSelectionBar>
 
       <div className="card">
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table className="admin-compact-table">
-            <thead>
-              <tr>
-                <th style={{ width: 40, textAlign: 'center' }}>
-                  <input
-                    ref={selectAllRef}
-                    type="checkbox"
-                    aria-label="Chọn tất cả sự kiện trên trang này"
-                    checked={allPageSelected}
-                    disabled={selectablePage.length === 0}
-                    onChange={toggleSelectPage}
-                    style={{ width: 16, height: 16, accentColor: 'var(--color-primary)', cursor: 'pointer' }}
-                  />
-                </th>
-                <th>Tên sự kiện</th>
-                <th>Thời gian</th>
-                <th>Đăng ký</th>
-                <th>Trạng thái</th>
-                <th style={{ textAlign: 'right' }}>Thao tác</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
+        {loading ? (
+          <div className="kma-table-empty">Đang tải dữ liệu sự kiện...</div>
+        ) : pagedEvents.length === 0 ? (
+          <div className="kma-table-empty">
+            {events.length === 0 ? (
+              <>
+                <div style={{ marginBottom: 12 }}>
+                  Đơn vị chưa có sự kiện nào. Tạo sự kiện đầu tiên để mở đăng ký cho sinh viên.
+                </div>
+                <Link to="/btc/event-create" className="btn btn-primary btn-sm">
+                  + Tạo sự kiện mới
+                </Link>
+              </>
+            ) : (
+              'Không tìm thấy sự kiện nào phù hợp.'
+            )}
+          </div>
+        ) : (
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            <table className="admin-compact-table">
+              <thead>
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: 28, color: 'var(--color-text-muted)' }}>
-                    Đang tải dữ liệu sự kiện...
-                  </td>
+                  <th style={{ width: 40, textAlign: 'center' }}>
+                    <input
+                      ref={selectAllRef}
+                      type="checkbox"
+                      aria-label="Chọn tất cả sự kiện trên trang này"
+                      checked={allPageSelected}
+                      disabled={selectablePage.length === 0}
+                      onChange={toggleSelectPage}
+                      style={{ width: 16, height: 16, accentColor: 'var(--color-primary)', cursor: 'pointer' }}
+                    />
+                  </th>
+                  <th>Tên sự kiện</th>
+                  <th>Thời gian</th>
+                  <th>Đăng ký</th>
+                  <th>Trạng thái</th>
+                  <th style={{ textAlign: 'right' }}>Thao tác</th>
                 </tr>
-              ) : pagedEvents.length === 0 ? (
-                <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Không tìm thấy sự kiện nào phù hợp.
-                  </td>
-                </tr>
-              ) : (
-                pagedEvents.map((ev) => {
+              </thead>
+              <tbody>
+                {pagedEvents.map((ev) => {
                   const selectable = isEventSelectable(ev);
                   const checked = selectedIds.has(ev.id);
                   const isBusy = busyEventIds.has(ev.id);
@@ -475,7 +472,7 @@ export default function EventsPage() {
                           aria-label={`Chọn sự kiện ${ev.title}`}
                           checked={checked}
                           disabled={!selectable}
-                          title={!selectable ? 'Sự kiện đang bị Admin tạm khóa hậu kiểm' : undefined}
+                          title={!selectable ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt' : undefined}
                           onChange={() => toggleSelectOne(ev.id)}
                           style={{
                             width: 16,
@@ -521,7 +518,7 @@ export default function EventsPage() {
                             <span
                               className="btn btn-ghost btn-sm disabled"
                               style={compactBtnStyle}
-                              title="Sự kiện đang bị Admin tạm khóa hậu kiểm"
+                              title="Sự kiện đang bị Admin tạm khóa kiểm duyệt"
                             >
                               Sửa
                             </span>
@@ -535,14 +532,14 @@ export default function EventsPage() {
                             </Link>
                           )}
                           <Link
-                            to={`/btc/registrants?event=${encodeURIComponent(ev.id)}`}
+                            to={`/btc/registrants?eventId=${encodeURIComponent(ev.id)}`}
                             className="btn btn-ghost btn-sm"
                             style={compactBtnStyle}
                           >
                             SV ({ev.current_seats ?? 0})
                           </Link>
                           <Link
-                            to={`/btc/attendance?event=${encodeURIComponent(ev.id)}`}
+                            to={`/btc/attendance?eventId=${encodeURIComponent(ev.id)}`}
                             className="btn btn-outline btn-sm"
                             style={compactBtnStyle}
                           >
@@ -563,7 +560,7 @@ export default function EventsPage() {
                               className="btn btn-ghost btn-sm"
                               style={compactBtnStyle}
                               disabled={isBusy || ev.moderation_status === 'locked'}
-                              title={ev.moderation_status === 'locked' ? 'Sự kiện đang bị Admin tạm khóa hậu kiểm' : undefined}
+                              title={ev.moderation_status === 'locked' ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt' : undefined}
                               onClick={() => handleToggleRegistration(ev)}
                             >
                               {isBusy ? 'Đang xử lý...' : ev.registration_open === false ? 'Mở ĐK' : 'Đóng ĐK'}
@@ -576,7 +573,7 @@ export default function EventsPage() {
                             disabled={isBusy || ev.moderation_status === 'locked' || ev.can_delete === false}
                             title={
                               ev.moderation_status === 'locked'
-                                ? 'Sự kiện đang bị Admin tạm khóa hậu kiểm'
+                                ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt'
                                 : ev.can_delete === false
                                 ? ev.delete_block_reason || 'Không thể xóa sự kiện đang diễn ra hoặc đã có điểm danh'
                                 : undefined
@@ -589,11 +586,11 @@ export default function EventsPage() {
                       </td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
         <Pagination
           page={page}
           totalItems={filteredEvents.length}

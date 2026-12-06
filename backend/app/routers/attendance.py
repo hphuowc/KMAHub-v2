@@ -6,11 +6,8 @@ File: backend/app/routers/attendance.py
 """
 
 import asyncio
-from collections import deque
 import math
 import secrets
-from threading import Lock
-import time
 from datetime import timedelta
 from typing import Optional
 
@@ -45,6 +42,7 @@ from ..services.face_ai import (
     verify_attendance_faces_onnx,
 )
 from ..services.kiosk_qr import generate_kiosk_secret, verify_kiosk_qr_payload
+from ..services.rate_limiter import SlidingWindowLimiter
 from ..services.time_engine import evaluate_attendance_window
 from ..services.system_config_service import get_runtime_config, record_audit_log
 from ..services.uploads import (
@@ -58,39 +56,9 @@ router = APIRouter(prefix="/attendance", tags=["Attendance"])
 _FACE_AI_SEMAPHORE = asyncio.Semaphore(max(1, int(settings.FACE_AI_MAX_CONCURRENCY)))
 _MOBILE_UA_TOKENS = ("android", "iphone", "ipad", "ipod", "mobile", "windows phone")
 
-# SEC-AUD-04: Bounded per-user sliding-window rate limiter on attendance session/verify
-_ATT_RATE_LOCK = Lock()
-_ATT_RATE_WINDOW_SEC = 300
-_ATT_MAX_SESSIONS_PER_USER = 20
-_ATT_MAX_VERIFIES_PER_USER = 30
-_ATT_MAX_TRACKED_USERS = 4000
-_ATT_SESSION_CALLS: dict[str, deque[float]] = {}
-_ATT_VERIFY_CALLS: dict[str, deque[float]] = {}
-
-
-def _enforce_attendance_rate_limit(store: dict[str, deque[float]], user_id: str, limit: int, err_msg: str) -> None:
-    now_ts = time.monotonic()
-    cutoff = now_ts - _ATT_RATE_WINDOW_SEC
-    with _ATT_RATE_LOCK:
-        if len(store) >= _ATT_MAX_TRACKED_USERS:
-            stale = []
-            for k, q in store.items():
-                while q and q[0] < cutoff:
-                    q.popleft()
-                if not q:
-                    stale.append(k)
-            for k in stale:
-                store.pop(k, None)
-            if len(store) >= _ATT_MAX_TRACKED_USERS:
-                for k in list(store.keys())[: max(1, len(store) - _ATT_MAX_TRACKED_USERS + 1)]:
-                    store.pop(k, None)
-
-        q = store.setdefault(user_id, deque())
-        while q and q[0] < cutoff:
-            q.popleft()
-        if len(q) >= limit:
-            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=err_msg)
-        q.append(now_ts)
+# SEC-AUD-04 & F-04: Shared bounded per-user sliding-window rate limiters
+_ATT_SESSION_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=20, max_keys=4000)
+_ATT_VERIFY_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=30, max_keys=4000)
 
 
 def _is_mobile_user_agent(ua: str) -> bool:
@@ -176,10 +144,8 @@ def create_attendance_session(
             detail="Chính sách an toàn yêu cầu điểm danh trực tiếp trên điện thoại cá nhân (không dùng trình duyệt máy tính).",
         )
 
-    _enforce_attendance_rate_limit(
-        _ATT_SESSION_CALLS,
+    _ATT_SESSION_LIMITER.consume(
         current_user.id,
-        _ATT_MAX_SESSIONS_PER_USER,
         "Bạn đang tạo phiên điểm danh quá nhanh. Vui lòng chờ một lát rồi thử lại.",
     )
 
@@ -378,10 +344,8 @@ async def verify_attendance(
             detail="Chính sách an toàn yêu cầu điểm danh trực tiếp trên điện thoại cá nhân (không dùng trình duyệt máy tính).",
         )
 
-    _enforce_attendance_rate_limit(
-        _ATT_VERIFY_CALLS,
+    _ATT_VERIFY_LIMITER.consume(
         current_user.id,
-        _ATT_MAX_VERIFIES_PER_USER,
         "Bạn gửi yêu cầu điểm danh quá nhiều lần liên tiếp. Vui lòng chờ một lát rồi thử lại.",
     )
 

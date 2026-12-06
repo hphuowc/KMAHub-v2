@@ -3,11 +3,9 @@ KMA Hub — Authentication API Router (Hardened SEC-05, SEC-11, R2-DEC-02)
 File: backend/app/routers/auth.py
 """
 
-from collections import deque
-from threading import Lock
-import time
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from sqlalchemy import extract, or_
 
@@ -17,8 +15,9 @@ from ..core.security import (
     verify_password,
     get_password_hash,
     create_access_token,
+    decode_access_token,
 )
-from ..core.dependencies import get_current_user
+from ..core.dependencies import get_current_user, security_scheme
 from ..models.models import AuditLog, Event, LoginHistory, User
 from ..schemas.schemas import (
     AuditLogResponse,
@@ -31,124 +30,75 @@ from ..schemas.schemas import (
 )
 from ..services.event_helpers import serialize_user
 from ..services.login_history_service import extract_client_ip, parse_device_label, record_login_event
+from ..services.rate_limiter import SlidingWindowLimiter, revoke_jti
 from ..services.system_config_service import apply_audit_action_group_filter, escape_like, record_audit_log
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 # -----------------------------------------------------------------------------
-# SEC-11 & SEC-02: Bounded sliding-window login brute-force rate limiter
-# (per IP and per (IP, raw_username) — avoids global account lockout DoS & MSSV-email oracle)
+# SEC-11, SEC-02 & F-04: Shared bounded sliding-window login brute-force rate limiters
+# - Per IP (20 / 5 min)
+# - Per (IP, raw_username) and (IP, canonical uid) (8 / 5 min) -> prevents username/email/MSSV alias doubling
+# - Progressive per-account burst limiter across IPs (20 / 5 min) -> mitigates distributed brute force
 # -----------------------------------------------------------------------------
-_RATE_LOCK = Lock()
-_RATE_WINDOW_SEC = 300  # 5 minutes
-_MAX_FAILS_PER_USER_IP = 8
-_MAX_FAILS_PER_IP = 20
-_MAX_CHANGE_PW_FAILS = 5
-_MAX_TRACKED_KEYS = 5000
-_USER_IP_FAILS: dict[tuple[str, str], deque[float]] = {}
-_IP_FAILS: dict[str, deque[float]] = {}
-_CHANGE_PW_FAILS: dict[str, deque[float]] = {}
-
-
-def _prune_deque(q: deque[float], now_ts: float) -> None:
-    cutoff = now_ts - _RATE_WINDOW_SEC
-    while q and q[0] < cutoff:
-        q.popleft()
-
-
-def _evict_stale_entries(store: dict, now_ts: float) -> None:
-    stale_keys = []
-    for key, q in store.items():
-        _prune_deque(q, now_ts)
-        if not q:
-            stale_keys.append(key)
-    for key in stale_keys:
-        store.pop(key, None)
-    if len(store) > _MAX_TRACKED_KEYS:
-        # Evict oldest keys first to cap process memory
-        overflow = len(store) - _MAX_TRACKED_KEYS
-        for key in list(store.keys())[:overflow]:
-            store.pop(key, None)
+_IP_LOGIN_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=20, max_keys=5000)
+_USER_IP_LOGIN_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=8, max_keys=5000)
+_ACCOUNT_BURST_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=20, max_keys=5000)
+_CHANGE_PW_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=5, max_keys=5000)
 
 
 def _check_login_rate_limit(client_ip: str, user_key: str) -> None:
-    now_ts = time.monotonic()
-    with _RATE_LOCK:
-        ip_q = _IP_FAILS.get(client_ip)
-        if ip_q is not None:
-            _prune_deque(ip_q, now_ts)
-            if not ip_q:
-                _IP_FAILS.pop(client_ip, None)
-            elif len(ip_q) >= _MAX_FAILS_PER_IP:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Quá nhiều lần đăng nhập thất bại từ thiết bị này. Vui lòng thử lại sau vài phút.",
-                )
-
-        u_q = _USER_IP_FAILS.get((client_ip, user_key))
-        if u_q is not None:
-            _prune_deque(u_q, now_ts)
-            if not u_q:
-                _USER_IP_FAILS.pop((client_ip, user_key), None)
-            elif len(u_q) >= _MAX_FAILS_PER_USER_IP:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Bạn đã nhập sai mật khẩu quá nhiều lần từ thiết bị này. Vui lòng chờ 5 phút rồi thử lại.",
-                )
+    _IP_LOGIN_LIMITER.check(
+        client_ip,
+        "Quá nhiều lần đăng nhập thất bại từ thiết bị này. Vui lòng thử lại sau vài phút.",
+    )
+    _USER_IP_LOGIN_LIMITER.check(
+        (client_ip, user_key),
+        "Bạn đã nhập sai mật khẩu quá nhiều lần từ thiết bị này. Vui lòng chờ 5 phút rồi thử lại.",
+    )
 
 
-def _record_login_failure(client_ip: str, *user_keys: str) -> None:
-    now_ts = time.monotonic()
-    distinct_keys = {k for k in user_keys if k}
-    with _RATE_LOCK:
-        for store in (_IP_FAILS, _USER_IP_FAILS):
-            if len(store) >= _MAX_TRACKED_KEYS:
-                _evict_stale_entries(store, now_ts)
-
-        ip_q = _IP_FAILS.setdefault(client_ip, deque())
-        _prune_deque(ip_q, now_ts)
-        ip_q.append(now_ts)
-
-        for uk in distinct_keys:
-            u_q = _USER_IP_FAILS.setdefault((client_ip, uk), deque())
-            _prune_deque(u_q, now_ts)
-            u_q.append(now_ts)
+def _check_canonical_login_rate_limit(client_ip: str, canonical_key: str) -> None:
+    _USER_IP_LOGIN_LIMITER.check(
+        (client_ip, canonical_key),
+        "Bạn đã nhập sai mật khẩu quá nhiều lần từ thiết bị này. Vui lòng chờ 5 phút rồi thử lại.",
+    )
+    _ACCOUNT_BURST_LIMITER.check(
+        canonical_key,
+        "Tài khoản đang có quá nhiều lượt đăng nhập thất bại liên tiếp. Vui lòng thử lại sau 5 phút.",
+    )
 
 
-def _clear_login_failure(client_ip: str, *user_keys: str) -> None:
-    with _RATE_LOCK:
-        for uk in {k for k in user_keys if k}:
-            _USER_IP_FAILS.pop((client_ip, uk), None)
+def _record_login_failure(client_ip: str, user_key: str, canonical_key: Optional[str] = None) -> None:
+    _IP_LOGIN_LIMITER.record(client_ip)
+    if user_key:
+        _USER_IP_LOGIN_LIMITER.record((client_ip, user_key))
+    if canonical_key:
+        _USER_IP_LOGIN_LIMITER.record((client_ip, canonical_key))
+        _ACCOUNT_BURST_LIMITER.record(canonical_key)
+
+
+def _clear_login_failure(client_ip: str, user_key: str, canonical_key: Optional[str] = None) -> None:
+    if user_key:
+        _USER_IP_LOGIN_LIMITER.clear((client_ip, user_key))
+    if canonical_key:
+        _USER_IP_LOGIN_LIMITER.clear((client_ip, canonical_key))
+        _ACCOUNT_BURST_LIMITER.clear(canonical_key)
 
 
 def _check_change_pw_rate_limit(user_id: str) -> None:
-    now_ts = time.monotonic()
-    with _RATE_LOCK:
-        q = _CHANGE_PW_FAILS.get(user_id)
-        if q is not None:
-            _prune_deque(q, now_ts)
-            if not q:
-                _CHANGE_PW_FAILS.pop(user_id, None)
-            elif len(q) >= _MAX_CHANGE_PW_FAILS:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Bạn đã nhập sai mật khẩu hiện tại quá nhiều lần (tối đa 5 lần / 5 phút). Vui lòng thử lại sau.",
-                )
+    _CHANGE_PW_LIMITER.check(
+        user_id,
+        "Bạn đã nhập sai mật khẩu hiện tại quá nhiều lần (tối đa 5 lần / 5 phút). Vui lòng thử lại sau.",
+    )
 
 
 def _record_change_pw_failure(user_id: str) -> None:
-    now_ts = time.monotonic()
-    with _RATE_LOCK:
-        if len(_CHANGE_PW_FAILS) >= _MAX_TRACKED_KEYS:
-            _evict_stale_entries(_CHANGE_PW_FAILS, now_ts)
-        q = _CHANGE_PW_FAILS.setdefault(user_id, deque())
-        _prune_deque(q, now_ts)
-        q.append(now_ts)
+    _CHANGE_PW_LIMITER.record(user_id)
 
 
 def _clear_change_pw_failure(user_id: str) -> None:
-    with _RATE_LOCK:
-        _CHANGE_PW_FAILS.pop(user_id, None)
+    _CHANGE_PW_LIMITER.clear(user_id)
 
 
 def _issue_user_token(user: User) -> str:
@@ -207,8 +157,11 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
             detail="Tên đăng nhập hoặc mật khẩu không chính xác.",
         )
 
+    canonical_key = f"uid:{user.id}"
+    _check_canonical_login_rate_limit(client_ip, canonical_key)
+
     if not verify_password(payload.password, user.password_hash):
-        _record_login_failure(client_ip, user_lower)
+        _record_login_failure(client_ip, user_lower, canonical_key)
         record_login_event(
             db,
             user=user,
@@ -239,7 +192,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
             detail="Tài khoản của bạn hiện đang bị khóa. Vui lòng liên hệ Quản trị viên.",
         )
 
-    _clear_login_failure(client_ip, user_lower)
+    _clear_login_failure(client_ip, user_lower, canonical_key)
     token = _issue_user_token(user)
     fp = user.face_profile
 
@@ -350,6 +303,28 @@ def change_password(
             "must_change_password": False,
         },
     )
+
+
+@router.post("/logout", response_model=MessageResponse)
+def logout_current_session(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """F-02: Revokes the current session JWT immediately via server-side `jti` denylist."""
+    if credentials and credentials.credentials:
+        payload = decode_access_token(credentials.credentials)
+        if payload:
+            revoke_jti(payload.get("jti"), payload.get("exp"))
+    record_audit_log(
+        db,
+        current_user,
+        action="Đăng xuất hệ thống",
+        target=f"{current_user.student_code or current_user.username} ({current_user.full_name})",
+        detail="Người dùng đăng xuất và thu hồi phiên hiện tại.",
+    )
+    db.commit()
+    return MessageResponse(message="Đã đăng xuất phiên hiện tại thành công.")
 
 
 @router.post("/logout-all", response_model=MessageResponse)

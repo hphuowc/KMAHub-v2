@@ -421,8 +421,8 @@ export default function AttendancePage() {
           message: !accuracy
             ? 'Không xác định được độ chính xác GPS hợp lệ. Hãy bật vị trí chính xác rồi bấm "Làm mới GPS".'
             : distance <= effectiveRadius
-            ? `Vị trí hợp lệ — cách tâm sự kiện ${distance}m (bán kính ≤ ${effectiveRadius}m${accSuffix})`
-            : `Ngoài vùng điểm danh — cách tâm ${distance}m / ≤ ${effectiveRadius}m${accSuffix}`,
+            ? `Vị trí hợp lệ: cách tâm sự kiện ${distance}m (bán kính ≤ ${effectiveRadius}m${accSuffix})`
+            : `Ngoài vùng điểm danh: cách tâm ${distance}m / ≤ ${effectiveRadius}m${accSuffix}`,
         });
       },
       (err) => {
@@ -485,7 +485,7 @@ export default function AttendancePage() {
       probeStream.getTracks().forEach((t) => t.stop());
       if (mountedRef.current) {
         setCameraPerm('granted');
-        toast.success('Đã cấp quyền Camera thành công — sẵn sàng quét QR & xác thực khuôn mặt!');
+        toast.success('Đã cấp quyền Camera thành công, sẵn sàng quét QR và xác thực khuôn mặt!');
       }
       return true;
     } catch (err) {
@@ -644,7 +644,7 @@ export default function AttendancePage() {
       setManualQrInput(cleanCode);
       await stopQrScanner();
       if (!mountedRef.current) return;
-      toast.info('Đã đọc mã QR — đang tự động xác thực phiên điểm danh...');
+      toast.info('Đã đọc mã QR, đang tự động xác thực phiên điểm danh...');
       await beginAttendanceSession(cleanCode);
     };
 
@@ -783,7 +783,7 @@ export default function AttendancePage() {
         clearCapturedFrames();
         setDoneState({
           kind: 'RETRY',
-          title: `Chưa đạt — Vui lòng thử chụp lại (Lần ${nextAttempt}/3, còn ${nextRem} lượt)`,
+          title: `Chưa đạt: vui lòng thử chụp lại (Lần ${nextAttempt}/3, còn ${nextRem} lượt)`,
           desc: res.message,
         });
         toast.warning(res.message);
@@ -797,12 +797,12 @@ export default function AttendancePage() {
       if (res.is_valid) {
         const gpsPart =
           res.distance_meters != null ? ` | GPS ${res.distance_meters}m/${res.radius_meters}m` : '';
-        const facePart = res.face_match_percent != null ? ` | Face AI ${res.face_match_percent}%` : '';
+        const facePart = res.face_match_percent != null ? ` | Khớp khuôn mặt ${res.face_match_percent}%` : '';
         const livePart = res.liveness_score != null ? ` (${res.liveness_score}%)` : '';
         setDoneState({
           kind: 'VALID',
           title: `✓ ${phaseLabelVN(res.check_type)} hợp lệ`,
-          desc: `${res.message} | Lúc ${checkedTime}${gpsPart}${facePart} | Liveness đạt${livePart}.`,
+          desc: `${res.message} | Lúc ${checkedTime}${gpsPart}${facePart} | Xác thực người thật đạt${livePart}.`,
         });
         toast.success(res.message);
       } else if (res.status === 'INVALID' || res.action === 'INVALID') {
@@ -815,7 +815,7 @@ export default function AttendancePage() {
       } else {
         setDoneState({
           kind: 'REVIEW',
-          title: 'Đã ghi nhận — Chờ BTC kiểm tra',
+          title: 'Đã ghi nhận (Chờ BTC kiểm tra)',
           desc: `${res.message} | Lúc ${checkedTime}.`,
         });
         toast.warning(res.message);
@@ -901,7 +901,7 @@ export default function AttendancePage() {
           }}
         >
           <div className="notice-title" style={{ color: 'var(--color-error)' }}>
-            Cảnh báo trình duyệt tích hợp ({inAppBrowser}) — Không hỗ trợ Camera WebRTC ổn định
+            Cảnh báo trình duyệt tích hợp ({inAppBrowser}): không hỗ trợ Camera WebRTC ổn định
           </div>
           <p style={{ marginBottom: 10 }}>
             Trình duyệt trong Zalo / Messenger / Facebook thường chặn quyền Camera hoặc GPS. Vui lòng bấm biểu tượng{' '}
@@ -912,14 +912,14 @@ export default function AttendancePage() {
             className="btn btn-primary btn-sm"
             onClick={async () => {
               if (!navigator.clipboard?.writeText) {
-                toast.error('Trình duyệt không hỗ trợ sao chép tự động — hãy sao chép URL trên thanh địa chỉ.');
+                toast.error('Trình duyệt không hỗ trợ sao chép tự động, hãy sao chép URL trên thanh địa chỉ.');
                 return;
               }
               try {
                 await navigator.clipboard.writeText(window.location.href);
-                toast.info('Đã sao chép đường dẫn — hãy dán vào Safari hoặc Chrome.');
+                toast.info('Đã sao chép đường dẫn, hãy dán vào Safari hoặc Chrome.');
               } catch {
-                toast.error('Không thể truy cập bộ nhớ tạm — hãy sao chép URL trên thanh địa chỉ.');
+                toast.error('Không thể truy cập bộ nhớ tạm, hãy sao chép URL trên thanh địa chỉ.');
               }
             }}
           >
@@ -979,23 +979,11 @@ export default function AttendancePage() {
           <h2 style={{ fontSize: 18, marginBottom: 4 }}>{ev.title}</h2>
           <div style={{ fontSize: 13.5, color: 'var(--color-text-muted)' }}>
             {ev.location_name} | Chế độ:{' '}
-            {isKioskMode ? (
-              effectiveRadius > eventRadius ? (
-                <>
-                  <strong>Kiosk QR 5s + GPS khuôn viên ≤ {effectiveRadius}m</strong> (sự kiện:{' '}
-                  {eventRadius}m)
-                </>
-              ) : (
-                <>
-                  <strong>Kiosk QR 5s + GPS khuôn viên</strong> (≤ {effectiveRadius}m)
-                </>
-              )
-            ) : (
-              <>
-                <strong>GPS Geofence ngoài trời</strong> (≤ {effectiveRadius}m)
-              </>
-            )}{' '}
-            | <strong style={{ color: 'var(--color-primary)' }}>+{ev.drl_points ?? 0} ĐRL</strong>
+            <strong>
+              {isKioskMode ? 'Quét mã QR hội trường + Định vị GPS' : 'Định vị GPS ngoài trời'}
+            </strong>{' '}
+            (≤ {effectiveRadius}m) |{' '}
+            <strong style={{ color: 'var(--color-primary)' }}>+{ev.drl_points ?? 0} ĐRL</strong>
           </div>
         </div>
         <div>
@@ -1049,33 +1037,28 @@ export default function AttendancePage() {
             </div>
           )}
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <button type="button" className="btn btn-outline btn-sm" onClick={requestGps}>
             Làm mới GPS
           </button>
-          <button
-            type="button"
-            className="btn btn-sm btn-outline"
-            style={
-              cameraPerm === 'granted'
-                ? {
-                    borderColor: '#86efac',
-                    background: 'var(--color-success-bg)',
-                    color: 'var(--color-success)',
-                  }
-                : undefined
-            }
-            onClick={requestCameraPermission}
-            disabled={checkingCameraPerm}
-          >
-            {checkingCameraPerm
-              ? 'Đang hỏi quyền Camera...'
-              : cameraPerm === 'granted'
-              ? '✓ Camera đã sẵn sàng'
-              : cameraPerm === 'denied'
-              ? 'Camera bị chặn — Thử lại'
-              : 'Cấp quyền Camera'}
-          </button>
+          {cameraPerm === 'granted' ? (
+            <span className="badge badge-success" style={{ padding: '6px 12px', fontSize: 13 }}>
+              Camera đã sẵn sàng
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-sm btn-outline"
+              onClick={requestCameraPermission}
+              disabled={checkingCameraPerm}
+            >
+              {checkingCameraPerm
+                ? 'Đang hỏi quyền Camera...'
+                : cameraPerm === 'denied'
+                ? 'Camera bị chặn · Thử lại'
+                : 'Cấp quyền Camera'}
+            </button>
+          )}
         </div>
       </div>
 
@@ -1147,7 +1130,7 @@ export default function AttendancePage() {
                     </button>
                   )}
                   <span style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
-                    Mã QR đổi mỗi 5 giây trên màn chiếu — quét xong hệ thống sẽ tự điền mã và mở khóa phiên chụp mặt 25 giây.
+                    Mã QR đổi mỗi 5 giây trên màn chiếu. Quét xong hệ thống tự điền mã và mở phiên chụp mặt 25 giây.
                   </span>
                 </div>
 
@@ -1231,7 +1214,7 @@ export default function AttendancePage() {
             ) : (
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
                 <p style={{ margin: 0, fontSize: 14, color: 'var(--color-text-secondary)' }}>
-                  Sự kiện ngoài trời sử dụng GPS Geofence + Nhận diện khuôn mặt 2 khung hình (Liveness).
+                  Sự kiện ngoài trời sử dụng Định vị GPS và Xác thực khuôn mặt 2 khung hình.
                 </p>
                 <button
                   type="button"
@@ -1414,7 +1397,7 @@ export default function AttendancePage() {
                     disabled={!cameraState.active || verifying}
                     onClick={handleCaptureFrame2AndVerify}
                   >
-                    {verifying ? 'AI đang xác thực khuôn mặt & Liveness...' : 'Chụp Liveness & Gửi điểm danh'}
+                    {verifying ? 'Đang xác thực khuôn mặt...' : 'Chụp bước 2 & Gửi điểm danh'}
                   </button>
                 </>
               )}

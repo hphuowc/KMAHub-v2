@@ -130,6 +130,8 @@ export default function TrackAsiaMapPicker({
   onChange,
   onAddressSuggest,
   height = 280,
+  readOnly = false,
+  statusLabel = '',
 }) {
   const safeLat =
     Number.isFinite(Number(lat)) && Number(lat) >= -90 && Number(lat) <= 90 ? Number(lat) : DEFAULT_LAT;
@@ -339,7 +341,7 @@ export default function TrackAsiaMapPicker({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [readOnly]);
 
-  // Switch Street (TrackAsia 2026) / Satellite (Esri)
+  // Switch Street (TrackAsia) / Satellite (Esri)
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -618,13 +620,12 @@ export default function TrackAsiaMapPicker({
         <span className="badge badge-success">
           ✓ {statusLabel || 'Đã xác nhận vị trí trên bản đồ'}
         </span>
-        <span className="badge badge-primary">TrackAsia 2026</span>
         <span className="kma-map-footer-hint" title={resolvedAddress || undefined}>
           {readOnly
             ? `Vùng điểm danh hiện tại: bán kính ${safeRadius}m`
             : resolvedAddress
               ? `Bán kính ${safeRadius}m | ${resolvedAddress}`
-              : `Click hoặc kéo ghim đỏ để chỉnh vị trí | Bán kính ${safeRadius}m`}
+              : `Nhấn hoặc kéo ghim đỏ để chỉnh vị trí | Bán kính ${safeRadius}m`}
         </span>
       </div>
     </div>

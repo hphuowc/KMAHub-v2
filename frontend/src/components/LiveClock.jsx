@@ -2,6 +2,7 @@ import { useLiveClock } from '../hooks/useLiveClock.js';
 
 export default function LiveClock() {
   const clockText = useLiveClock();
+  const formattedClock = String(clockText || '').replace(/\s*—\s*/g, ' · ');
 
   return (
     <div className="kma-clock-pill" title="Thời gian thực hệ thống">
@@ -18,7 +19,7 @@ export default function LiveClock() {
         <circle cx="12" cy="12" r="10" />
         <polyline points="12 6 12 12 16 14" />
       </svg>
-      <span className="kma-live-clock">{clockText}</span>
+      <span className="kma-live-clock">{formattedClock}</span>
     </div>
   );
 }

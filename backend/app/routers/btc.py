@@ -3,9 +3,7 @@ KMA Hub — Ban Tổ Chức (BTC) Management API Router
 File: backend/app/routers/btc.py
 """
 
-from collections import deque
 from datetime import timedelta
-from threading import Lock
 import time
 import uuid
 from typing import List, Optional
@@ -60,18 +58,16 @@ from ..services.kiosk_qr import (
     compute_kiosk_slot,
     build_kiosk_qr_payload,
 )
+from ..services.rate_limiter import SlidingWindowLimiter
 from ..services.time_engine import evaluate_attendance_window
 from ..services.system_config_service import escape_like, get_runtime_config, record_audit_log
 from ..services.uploads import save_uploaded_image
 
 router = APIRouter(prefix="/btc", tags=["Ban Tổ Chức (BTC)"])
 
-# SEC-L03: Per-user sliding-window rate limiter on banner uploads (20 uploads / 5 min)
-_BANNER_RATE_LOCK = Lock()
-_BANNER_RATE_WINDOW_SEC = 300
-_BANNER_MAX_UPLOADS = 20
-_BANNER_MAX_USERS = 2000
-_BANNER_UPLOAD_CALLS: dict[str, deque[float]] = {}
+# SEC-L03, F-04 & F-09: Shared per-user sliding-window rate limiters
+_BANNER_UPLOAD_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=20, max_keys=2000)
+_EVENT_CREATE_LIMITER = SlidingWindowLimiter(window_seconds=600, max_requests=15, max_keys=2000)
 
 _NON_NULLABLE_EVENT_UPDATE_FIELDS = (
     "title",
@@ -109,30 +105,10 @@ _LOCKED_AFTER_ACTIVITY_FIELDS = (
 
 
 def _enforce_banner_upload_rate_limit(user_id: str) -> None:
-    now_ts = time.monotonic()
-    cutoff = now_ts - _BANNER_RATE_WINDOW_SEC
-    with _BANNER_RATE_LOCK:
-        if len(_BANNER_UPLOAD_CALLS) >= _BANNER_MAX_USERS:
-            stale = []
-            for k, q in _BANNER_UPLOAD_CALLS.items():
-                while q and q[0] < cutoff:
-                    q.popleft()
-                if not q:
-                    stale.append(k)
-            for k in stale:
-                _BANNER_UPLOAD_CALLS.pop(k, None)
-            if len(_BANNER_UPLOAD_CALLS) >= _BANNER_MAX_USERS:
-                for k in list(_BANNER_UPLOAD_CALLS.keys())[: max(1, len(_BANNER_UPLOAD_CALLS) - _BANNER_MAX_USERS + 1)]:
-                    _BANNER_UPLOAD_CALLS.pop(k, None)
-        q = _BANNER_UPLOAD_CALLS.setdefault(user_id, deque())
-        while q and q[0] < cutoff:
-            q.popleft()
-        if len(q) >= _BANNER_MAX_UPLOADS:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Bạn tải ảnh bìa quá nhiều lần liên tiếp (tối đa 20 lần / 5 phút). Vui lòng thử lại sau.",
-            )
-        q.append(now_ts)
+    _BANNER_UPLOAD_LIMITER.consume(
+        user_id,
+        "Bạn tải ảnh bìa quá nhiều lần liên tiếp (tối đa 20 lần / 5 phút). Vui lòng thử lại sau.",
+    )
 
 
 def _assert_banner_ownership(
@@ -194,12 +170,17 @@ def _assert_event_access(db: Session, event_id: str, current_user: User) -> Even
     return ev
 
 
-def _assert_event_mutable(ev: Event, current_user: User) -> None:
-    """SEC-10: Prevents BTC from editing, re-opening, or deleting an Admin-locked event."""
+def _assert_event_mutable(ev: Event, current_user: User, *, allow_cancelled: bool = False) -> None:
+    """SEC-10 & F-06: Prevents mutating an Admin-locked event (for BTC) or a cancelled event."""
     if current_user.role == "btc" and ev.moderation_status == "locked":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Sự kiện đang bị Quản trị viên tạm khóa hậu kiểm, BTC không thể chỉnh sửa hoặc xóa.",
+            detail="Sự kiện đang bị Quản trị viên tạm khóa kiểm duyệt, BTC không thể chỉnh sửa hoặc xóa.",
+        )
+    if not allow_cancelled and ev.status == "cancelled":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sự kiện đã bị hủy, không thể tiếp tục chỉnh sửa hoặc duyệt bổ sung.",
         )
 
 
@@ -211,8 +192,11 @@ def _validate_event_invariants(
     end_dt,
     deadline_dt,
     drl_points: int,
+    *,
+    require_active_category: bool = True,
+    require_active_location: bool = True,
 ) -> None:
-    """LOGIC-04: Enforces backend domain invariants cleanly with HTTP 400 instead of DB 500."""
+    """LOGIC-04 & F-09: Enforces backend domain invariants cleanly with HTTP 400 instead of DB 500."""
     if end_dt <= start_dt:
         raise HTTPException(status_code=400, detail="Thời gian kết thúc phải sau thời gian bắt đầu.")
     if deadline_dt and deadline_dt > start_dt:
@@ -224,6 +208,8 @@ def _validate_event_invariants(
     cat = db.query(Category).filter(Category.id == category_id).first()
     if not cat:
         raise HTTPException(status_code=400, detail="Danh mục sự kiện không tồn tại.")
+    if require_active_category and not bool(cat.is_active):
+        raise HTTPException(status_code=400, detail="Danh mục sự kiện này hiện đã bị vô hiệu hóa.")
     if drl_points < cat.min_drl or drl_points > cat.max_drl:
         raise HTTPException(
             status_code=400,
@@ -234,6 +220,8 @@ def _validate_event_invariants(
         loc = db.query(Location).filter(Location.id == location_id).first()
         if not loc:
             raise HTTPException(status_code=400, detail="Địa điểm chuẩn được chọn không tồn tại.")
+        if require_active_location and not bool(loc.is_active):
+            raise HTTPException(status_code=400, detail="Địa điểm chuẩn được chọn hiện đã bị vô hiệu hóa.")
 
 
 @router.get("/dashboard")
@@ -307,7 +295,11 @@ def create_event(
     current_user: User = Depends(require_role(["btc", "admin"])),
     db: Session = Depends(get_db),
 ):
-    """Creates and publishes a new event immediately (DEC-02a Hậu kiểm: moderation_status='approved')."""
+    """Creates and publishes a new event immediately (moderation_status='approved')."""
+    _EVENT_CREATE_LIMITER.consume(
+        current_user.id,
+        "Bạn tạo sự kiện quá nhanh liên tiếp (tối đa 15 sự kiện / 10 phút). Vui lòng thử lại sau.",
+    )
     start_dt = to_vn_naive(payload.start_time)
     end_dt = to_vn_naive(payload.end_time)
     deadline_dt = to_vn_naive(payload.registration_deadline)
@@ -496,7 +488,31 @@ def update_event(
         end_dt=next_end,
         deadline_dt=next_deadline,
         drl_points=next_drl,
+        require_active_category=(next_cat_id != ev.category_id),
+        require_active_location=(next_loc_id != ev.location_id),
     )
+
+    # F-09: Block re-opening registration via PUT on ended, cancelled, or past-deadline events
+    if update_data.get("registration_open") is True:
+        next_status = update_data.get("status", ev.status)
+        next_eff_status = (
+            "cancelled"
+            if next_status == "cancelled"
+            else compute_effective_status(
+                Event(start_time=next_start, end_time=next_end, status=next_status),
+                now,
+            )
+        )
+        if next_eff_status in ("ended", "cancelled"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không thể mở lại đăng ký cho sự kiện đã kết thúc hoặc đã hủy.",
+            )
+        if next_deadline and now > next_deadline:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không thể mở lại đăng ký khi đã quá hạn đăng ký của sự kiện.",
+            )
 
     live_seats = count_active_registrations(db, ev.id)
     if next_max_seats < live_seats:
@@ -760,7 +776,7 @@ def delete_event(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
         )
-    _assert_event_mutable(ev, current_user)
+    _assert_event_mutable(ev, current_user, allow_cancelled=True)
 
     result = perform_event_deletion(db, ev, current_user, reason=reason)
     db.commit()
@@ -1214,7 +1230,17 @@ def bulk_review_attendance(
                 BulkActionSkippedItem(
                     id=aid,
                     label=label,
-                    reason="Sự kiện đang bị Quản trị viên tạm khóa hậu kiểm.",
+                    reason="Sự kiện đang bị Quản trị viên tạm khóa kiểm duyệt.",
+                )
+            )
+            continue
+
+        if ev.status == "cancelled":
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=aid,
+                    label=label,
+                    reason="Sự kiện đã bị hủy, không thể duyệt bổ sung.",
                 )
             )
             continue
@@ -1225,6 +1251,16 @@ def bulk_review_attendance(
                     id=aid,
                     label=label,
                     reason="Bản ghi điểm danh này đã được xử lý trước đó.",
+                )
+            )
+            continue
+
+        if payload.action == "approve" and att.validation_status == "INVALID" and current_user.role != "admin":
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=aid,
+                    label=label,
+                    reason="Bản ghi vi phạm chống gian lận (INVALID) chỉ Quản trị viên mới có quyền duyệt ngoại lệ.",
                 )
             )
             continue
@@ -1362,6 +1398,11 @@ def approve_attendance(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Bản ghi điểm danh này đã được xử lý trước đó.",
+        )
+    if att.validation_status == "INVALID" and current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bản ghi đã bị hệ thống chống gian lận đánh dấu KHÔNG HỢP LỆ (INVALID). Chỉ Quản trị viên mới có quyền duyệt ngoại lệ.",
         )
 
     dup_valid = (

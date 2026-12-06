@@ -11,12 +11,14 @@ from sqlalchemy.orm import Session
 from .config import settings
 from .database import get_db
 from .security import decode_access_token
+from ..services.rate_limiter import is_jti_revoked
 
 security_scheme = HTTPBearer(auto_error=False)
 
 _PW_RESET_EXACT_PATHS = {
     f"{settings.API_PREFIX}/auth/me",
     f"{settings.API_PREFIX}/auth/change-password",
+    f"{settings.API_PREFIX}/auth/logout",
     f"{settings.API_PREFIX}/auth/logout-all",
     f"{settings.API_PREFIX}/auth/login-history",
 }
@@ -56,6 +58,13 @@ def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Phiên làm việc hết hạn hoặc token không hợp lệ.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if is_jti_revoked(payload.get("jti")):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Phiên đăng nhập đã được đăng xuất. Vui lòng đăng nhập lại.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 

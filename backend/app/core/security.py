@@ -5,6 +5,7 @@ File: backend/app/core/security.py
 
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
+import uuid
 import bcrypt
 import jwt
 from .config import settings
@@ -46,7 +47,7 @@ def create_access_token(data: Dict[str, Any], expires_delta: Optional[timedelta]
     else:
         expire = now_utc + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
 
-    to_encode.update({"exp": expire, "iat": now_utc})
+    to_encode.update({"exp": expire, "iat": now_utc, "jti": uuid.uuid4().hex})
     return jwt.encode(to_encode, settings.JWT_SECRET, algorithm=settings.JWT_ALGORITHM)
 
 

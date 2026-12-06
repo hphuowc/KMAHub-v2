@@ -20,7 +20,7 @@ const ACTION_GROUP_OPTIONS = [
   { key: 'event', label: 'Sự kiện' },
   { key: 'attendance', label: 'Điểm danh' },
   { key: 'makeup', label: 'Điểm danh bù' },
-  { key: 'system', label: 'Hệ thống & Face AI' },
+  { key: 'system', label: 'Hệ thống & Xác thực' },
 ];
 
 const ACTION_GROUP_BADGES = {
@@ -148,9 +148,6 @@ export default function ActivityLogsPage({ roleOverride }) {
           </p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
-          <button type="button" className="btn btn-outline btn-sm" onClick={loadLogs}>
-            Làm mới
-          </button>
           <button
             type="button"
             className="btn btn-outline btn-sm"
@@ -214,32 +211,28 @@ export default function ActivityLogsPage({ roleOverride }) {
       </div>
 
       <div className="card">
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table>
-            <thead>
-              <tr>
-                <th>Thời gian</th>
-                <th>Nhóm</th>
-                <th>Hành động</th>
-                <th>Đối tượng</th>
-                <th>Chi tiết</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
+        {loading ? (
+          <div className="kma-table-empty">Đang tải nhật ký hoạt động...</div>
+        ) : pagedLogs.length === 0 ? (
+          <div className="kma-table-empty">
+            {logs.length === 0
+              ? 'Chưa có nhật ký hoạt động nào.'
+              : 'Chưa có nhật ký hoạt động nào khớp điều kiện lọc.'}
+          </div>
+        ) : (
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            <table>
+              <thead>
                 <tr>
-                  <td colSpan={5} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Đang tải nhật ký hoạt động...
-                  </td>
+                  <th>Thời gian</th>
+                  <th>Nhóm</th>
+                  <th>Hành động</th>
+                  <th>Đối tượng</th>
+                  <th>Chi tiết</th>
                 </tr>
-              ) : pagedLogs.length === 0 ? (
-                <tr>
-                  <td colSpan={5} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Chưa có nhật ký hoạt động nào khớp điều kiện lọc.
-                  </td>
-                </tr>
-              ) : (
-                pagedLogs.map((l) => {
+              </thead>
+              <tbody>
+                {pagedLogs.map((l) => {
                   const grpKey = classifyActionGroup(l);
                   const grpMeta = ACTION_GROUP_BADGES[grpKey] || ACTION_GROUP_BADGES.system;
                   return (
@@ -269,11 +262,11 @@ export default function ActivityLogsPage({ roleOverride }) {
                       </td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
         <Pagination
           page={page}
           totalItems={filteredLogs.length}

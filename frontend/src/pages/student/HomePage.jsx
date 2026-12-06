@@ -203,15 +203,20 @@ export default function HomePage() {
   const heroContent = (
     <div className="student-hero-content">
       <h1 className="student-hero-title">
-        KMA <span>Hub</span>
+        Cổng Sự kiện &amp; <span>Điểm danh</span>
       </h1>
-      <div className="student-hero-headline">Truyền cảm hứng – Lan tỏa tri thức</div>
+      <div className="student-hero-headline">Học viện Kỹ thuật Mật mã</div>
       <div className="student-hero-desc">
-        Nền tảng quản lý sự kiện và điểm danh sinh viên thông minh của Học viện Kỹ thuật Mật mã.
+        Đăng ký tham gia hoạt động sinh viên, xác thực điểm danh tại hội trường và theo dõi điểm rèn luyện theo học kỳ.
+      </div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 20 }}>
+        <span className="badge badge-success">● Đang diễn ra: {statusCounts.ongoing}</span>
+        <span className="badge badge-primary">Sắp diễn ra: {statusCounts.upcoming}</span>
+        <span className="badge badge-neutral">Tổng sự kiện: {statusCounts.all}</span>
       </div>
       <div className="hero-actions">
         <a href="#featured-events" className="btn btn-primary btn-lg">
-          Khám phá sự kiện
+          Xem danh sách sự kiện
         </a>
         <Link
           to="/student/attendance"
@@ -238,45 +243,7 @@ export default function HomePage() {
           {heroContent}
         </div>
       ) : (
-        <div className="student-hero">
-          {heroContent}
-
-          <svg
-            className="hero-wave-graphic"
-            viewBox="0 0 500 250"
-            fill="none"
-            xmlns="http://www.w3.org/2000/svg"
-          >
-            <path
-              d="M50 200 C 150 120, 280 260, 480 140"
-              stroke="#E08A28"
-              strokeWidth="4"
-              strokeLinecap="round"
-            />
-            <path
-              d="M0 160 C 120 80, 260 220, 480 90"
-              stroke="#8B0000"
-              strokeWidth="6"
-              strokeLinecap="round"
-            />
-            <rect
-              x="280"
-              y="20"
-              width="180"
-              height="120"
-              rx="12"
-              fill="none"
-              stroke="rgba(139,0,0,0.15)"
-              strokeWidth="2"
-            />
-            <path
-              d="M260 50 L370 10 L480 50"
-              fill="none"
-              stroke="rgba(139,0,0,0.25)"
-              strokeWidth="2"
-            />
-          </svg>
-        </div>
+        <div className="student-hero">{heroContent}</div>
       )}
 
       <div id="featured-events" className="section-title-wrap">
@@ -359,7 +326,9 @@ export default function HomePage() {
       ) : visibleEvents.length === 0 ? (
         <div className="card" style={{ marginBottom: 48 }}>
           <div className="card-body" style={{ textAlign: 'center', padding: 40, color: 'var(--color-text-muted)' }}>
-            Không tìm thấy sự kiện nào khớp với bộ lọc hiện tại.
+            {events.length === 0
+              ? 'Hiện chưa có sự kiện nào đang mở đăng ký.'
+              : 'Không tìm thấy sự kiện nào khớp với bộ lọc hiện tại.'}
           </div>
         </div>
       ) : (

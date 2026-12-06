@@ -18,6 +18,7 @@ from .core.config import settings
 from .core.database import SessionLocal, get_db
 from .core.security import decode_access_token
 from .models.models import User
+from .services.rate_limiter import is_jti_revoked
 from .services.uploads import UPLOAD_ROOT, ensure_upload_dirs
 from .routers import (
     auth,
@@ -66,6 +67,10 @@ _SECURITY_HEADERS = [
 
 def _resolve_body_limit(path: str) -> int:
     norm_path = (path or "").rstrip("/")
+    # F-11: Auth JSON endpoints never need >64KB; capping them at 64KB avoids
+    # pre-auth DB checks rejecting chunked /auth/change-password during must_change_password.
+    if norm_path.startswith(f"{settings.API_PREFIX}/auth"):
+        return MAX_UNAUTH_BODY_BYTES
     if norm_path.endswith("/admin/faces/bulk"):
         return MAX_BULK_FACE_BODY_BYTES
     if norm_path.endswith("/admin/users/import"):
@@ -143,6 +148,8 @@ async def _check_elevated_auth_status(raw_headers: dict, path: str) -> str:
         return "denied"
     payload = decode_access_token(token)
     if not isinstance(payload, dict):
+        return "unauth"
+    if is_jti_revoked(payload.get("jti")):
         return "unauth"
     user_id = payload.get("sub")
     raw_tv = payload.get("tv")

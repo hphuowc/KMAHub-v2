@@ -72,7 +72,7 @@ export default function AuditLogsPage() {
           setLoginsLoaded(true);
         }
       } catch (err) {
-        toast.error(err.message || 'Không thể tải nhật ký hệ thống từ CSDL.');
+        toast.error(err.message || 'Không thể tải nhật ký hệ thống.');
       } finally {
         setLoading(false);
       }
@@ -191,14 +191,6 @@ export default function AuditLogsPage() {
           </h1>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
-          <button
-            type="button"
-            className="btn btn-outline btn-sm"
-            disabled={loading}
-            onClick={() => loadTab(viewMode, true)}
-          >
-            Làm mới
-          </button>
           <button
             type="button"
             className="btn btn-outline btn-sm"
@@ -340,33 +332,31 @@ export default function AuditLogsPage() {
       </div>
 
       <div className="card">
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          {viewMode === 'audit' ? (
-            <table>
-              <thead>
-                <tr>
-                  <th>Thời gian</th>
-                  <th>Người thực hiện</th>
-                  <th>Hành động</th>
-                  <th>Đối tượng</th>
-                  <th>Chi tiết</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
+        {loading ? (
+          <div className="kma-table-empty">
+            {viewMode === 'audit' ? 'Đang tải nhật ký hệ thống...' : 'Đang tải lịch sử phiên đăng nhập...'}
+          </div>
+        ) : paged.length === 0 ? (
+          <div className="kma-table-empty">
+            {viewMode === 'audit'
+              ? 'Chưa có bản ghi nhật ký nào khớp điều kiện lọc.'
+              : 'Chưa có phiên đăng nhập nào khớp điều kiện lọc.'}
+          </div>
+        ) : (
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            {viewMode === 'audit' ? (
+              <table>
+                <thead>
                   <tr>
-                    <td colSpan={5} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                      Đang tải nhật ký hệ thống...
-                    </td>
+                    <th>Thời gian</th>
+                    <th>Người thực hiện</th>
+                    <th>Hành động</th>
+                    <th>Đối tượng</th>
+                    <th>Chi tiết</th>
                   </tr>
-                ) : paged.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                      Chưa có bản ghi nhật ký nào khớp điều kiện lọc.
-                    </td>
-                  </tr>
-                ) : (
-                  paged.map((l) => {
+                </thead>
+                <tbody>
+                  {paged.map((l) => {
                     const rm = ROLE_META[l.actor_role] || ROLE_META.system;
                     return (
                       <tr key={l.id}>
@@ -406,37 +396,23 @@ export default function AuditLogsPage() {
                         </td>
                       </tr>
                     );
-                  })
-                )}
-              </tbody>
-            </table>
-          ) : (
-            <table>
-              <thead>
-                <tr>
-                  <th>Thời gian</th>
-                  <th>Tài khoản</th>
-                  <th>Địa chỉ IP</th>
-                  <th>Thiết bị / Trình duyệt</th>
-                  <th>Trạng thái</th>
-                  <th>Chi tiết</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
+                  })}
+                </tbody>
+              </table>
+            ) : (
+              <table>
+                <thead>
                   <tr>
-                    <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                      Đang tải lịch sử phiên đăng nhập...
-                    </td>
+                    <th>Thời gian</th>
+                    <th>Tài khoản</th>
+                    <th>Địa chỉ IP</th>
+                    <th>Thiết bị / Trình duyệt</th>
+                    <th>Trạng thái</th>
+                    <th>Chi tiết</th>
                   </tr>
-                ) : paged.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                      Chưa có phiên đăng nhập nào khớp điều kiện lọc.
-                    </td>
-                  </tr>
-                ) : (
-                  paged.map((r) => {
+                </thead>
+                <tbody>
+                  {paged.map((r) => {
                     const rm = ROLE_META[r.actor_role] || ROLE_META.unknown;
                     const sm = LOGIN_STATUS_META[r.status] || LOGIN_STATUS_META.FAILED;
                     return (
@@ -458,12 +434,12 @@ export default function AuditLogsPage() {
                         </td>
                       </tr>
                     );
-                  })
-                )}
-              </tbody>
-            </table>
-          )}
-        </div>
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
         <Pagination
           page={page}
           totalItems={activeList.length}

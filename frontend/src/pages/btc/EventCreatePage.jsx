@@ -5,6 +5,7 @@ import { normalizeVietnamIso } from '../../core/config.js';
 import { getSafeBannerUrl } from '../../core/dataStore.js';
 import { broadcastEventsChanged } from '../../core/listUtils.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
+import BtcEventContextBar from '../../components/BtcEventContextBar.jsx';
 
 const TrackAsiaMapPicker = lazy(() => import('../../components/TrackAsiaMapPicker.jsx'));
 
@@ -42,7 +43,7 @@ export default function EventCreatePage() {
   const navigate = useNavigate();
   const { toast } = useFeedback();
 
-  const editId = paramId || searchParams.get('id') || '';
+  const editId = paramId || searchParams.get('edit') || searchParams.get('id') || '';
   const isEditMode = Boolean(editId);
 
   const [locations, setLocations] = useState([]);
@@ -160,6 +161,34 @@ export default function EventCreatePage() {
     }
   };
 
+  const handleBannerUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      toast.error('Ảnh bìa chỉ hỗ trợ JPG, PNG hoặc WEBP.');
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      toast.error('Dung lượng ảnh bìa không được vượt quá 5MB.');
+      return;
+    }
+    setUploadingBanner(true);
+    try {
+      const fd = new FormData();
+      fd.append('banner', file, file.name);
+      const res = await KmaApi.uploadForm('/btc/events/upload-banner', fd);
+      if (res?.url) {
+        setBannerUrl(res.url);
+        toast.success('Đã tải lên ảnh bìa sự kiện.');
+      }
+    } catch (err) {
+      toast.error(err.message || 'Không thể tải ảnh bìa lên máy chủ.');
+    } finally {
+      setUploadingBanner(false);
+      e.target.value = '';
+    }
+  };
+
   const updateAgendaRow = (rowId, field, value) => {
     setAgenda((prev) => prev.map((row) => (row.id === rowId ? { ...row, [field]: value } : row)));
   };
@@ -179,7 +208,7 @@ export default function EventCreatePage() {
     e.preventDefault();
     setFormError('');
     if (isLockedEvent) {
-      failValidation('Sự kiện đang bị Quản trị viên tạm khóa hậu kiểm, không thể chỉnh sửa.');
+      failValidation('Sự kiện đang bị Quản trị viên tạm khóa kiểm duyệt, không thể chỉnh sửa.');
       return;
     }
     if (!title.trim()) {
@@ -280,7 +309,7 @@ export default function EventCreatePage() {
     try {
       if (isEditMode) {
         await KmaApi.put(`/btc/events/${encodeURIComponent(editId)}`, payload);
-        toast.success(`Đã cập nhật sự kiện "${payload.title}" vào CSDL thành công!`);
+        toast.success(`Đã cập nhật sự kiện "${payload.title}" thành công!`);
       } else {
         await KmaApi.post('/btc/events', payload);
         toast.success(`Đã tạo và công khai sự kiện "${payload.title}" thành công!`);
@@ -288,7 +317,7 @@ export default function EventCreatePage() {
       broadcastEventsChanged();
       navigate('/btc/events');
     } catch (err) {
-      const msg = err.message || 'Không thể lưu sự kiện vào CSDL.';
+      const msg = err.message || 'Không thể lưu sự kiện.';
       setFormError(msg);
       toast.error(msg);
     } finally {
@@ -300,7 +329,7 @@ export default function EventCreatePage() {
     return (
       <div className="card" style={{ maxWidth: 920 }}>
         <div className="card-body" style={{ textAlign: 'center', padding: 40, color: 'var(--color-text-muted)' }}>
-          Đang tải thông tin sự kiện từ CSDL...
+          Đang tải biểu mẫu sự kiện...
         </div>
       </div>
     );
@@ -327,7 +356,7 @@ export default function EventCreatePage() {
 
   return (
     <div style={{ maxWidth: 920 }}>
-      <div style={{ marginBottom: 24 }}>
+      <div style={{ marginBottom: 16 }}>
         <Link to="/btc/events" className="action-link" style={{ fontSize: 13 }}>
           ← Quay lại danh sách sự kiện
         </Link>
@@ -335,6 +364,16 @@ export default function EventCreatePage() {
           {isEditMode ? 'Chỉnh sửa sự kiện' : 'Tạo sự kiện mới'}
         </h1>
       </div>
+
+      {isEditMode && editId && (
+        <BtcEventContextBar
+          eventId={editId}
+          eventTitle={title}
+          activeTab="edit"
+          showKiosk={attendanceMode !== 'gps_only' && !isLockedEvent}
+          canEdit={!isLockedEvent}
+        />
+      )}
 
       {isLockedEvent && (
         <div
@@ -349,7 +388,7 @@ export default function EventCreatePage() {
             Sự kiện đang bị Admin tạm khóa (Chỉ xem)
           </div>
           <p>
-            Quản trị viên đang tạm khóa hậu kiểm sự kiện này nên Ban Tổ Chức không thể lưu thay đổi cho đến khi được mở khóa.
+            Quản trị viên đang tạm khóa kiểm duyệt sự kiện này nên Ban Tổ Chức không thể lưu thay đổi cho đến khi được mở khóa.
           </p>
         </div>
       )}
@@ -637,6 +676,7 @@ export default function EventCreatePage() {
                   lng={lng}
                   radius={Number(radius) || 50}
                   height={280}
+                  readOnly={isLockedEvent}
                   onChange={({ lat: nextLat, lng: nextLng }) => {
                     setLocationIdChoice('custom');
                     setLat(nextLat);
@@ -666,7 +706,7 @@ export default function EventCreatePage() {
                     Kiosk QR động 5s + GPS khuôn viên (Hội trường)
                   </option>
                   <option value="gps_only">
-                    GPS Geofence + Face AI (Ngoài trời / không máy chiếu)
+                    Định vị GPS + Xác thực khuôn mặt (Ngoài trời / không máy chiếu)
                   </option>
                 </select>
               </div>

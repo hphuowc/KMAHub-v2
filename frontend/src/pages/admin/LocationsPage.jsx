@@ -101,10 +101,10 @@ export default function LocationsPage() {
     try {
       if (editingId) {
         await KmaApi.put(`/admin/locations/${editingId}`, payload);
-        toast.success('Đã cập nhật địa điểm GPS trong CSDL.');
+        toast.success('Đã cập nhật địa điểm GPS trong hệ thống.');
       } else {
         await KmaApi.post('/admin/locations', payload);
-        toast.success('Đã thêm địa điểm GPS mới vào CSDL.');
+        toast.success('Đã thêm địa điểm GPS mới vào hệ thống.');
       }
       setModalOpen(false);
       await loadLocations();
@@ -154,33 +154,25 @@ export default function LocationsPage() {
       </div>
 
       <div className="card">
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table className="admin-compact-table">
-            <thead>
-              <tr>
-                <th>Tên địa điểm</th>
-                <th>Địa chỉ / Khu vực</th>
-                <th>Tọa độ (Lat, Lng)</th>
-                <th>Bán kính</th>
-                <th>Trạng thái</th>
-                <th style={{ textAlign: 'right' }}>Thao tác</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
+        {loading ? (
+          <div className="kma-table-empty">Đang tải danh sách địa điểm GPS...</div>
+        ) : locations.length === 0 ? (
+          <div className="kma-table-empty">Chưa có địa điểm GPS nào được cấu hình.</div>
+        ) : (
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            <table className="admin-compact-table">
+              <thead>
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Đang tải danh sách địa điểm GPS...
-                  </td>
+                  <th>Tên địa điểm</th>
+                  <th>Địa chỉ / Khu vực</th>
+                  <th>Tọa độ (Lat, Lng)</th>
+                  <th>Bán kính</th>
+                  <th>Trạng thái</th>
+                  <th style={{ textAlign: 'right' }}>Thao tác</th>
                 </tr>
-              ) : locations.length === 0 ? (
-                <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Chưa có địa điểm GPS nào được cấu hình.
-                  </td>
-                </tr>
-              ) : (
-                locations.map((loc) => {
+              </thead>
+              <tbody>
+                {locations.map((loc) => {
                   const inUse = Boolean(loc.is_in_use) || (loc.event_count || 0) > 0;
                   return (
                     <tr key={loc.id}>
@@ -225,11 +217,11 @@ export default function LocationsPage() {
                       </td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       <Modal

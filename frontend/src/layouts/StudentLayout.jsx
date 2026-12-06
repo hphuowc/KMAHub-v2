@@ -76,12 +76,16 @@ export default function StudentLayout() {
           <NavLink to="/student/makeup" className={({ isActive }) => (isActive ? 'active' : '')}>
             Điểm danh bù
           </NavLink>
-          <NavLink
-            to="/student/activity-logs"
-            className={({ isActive }) => (isActive ? 'active' : '')}
+          <button
+            type="button"
+            className="student-drawer-logout"
+            onClick={(e) => {
+              setMobileMenuOpen(false);
+              handleLogout(e);
+            }}
           >
-            Nhật ký hoạt động
-          </NavLink>
+            Đăng xuất
+          </button>
         </nav>
 
         <div className="navbar-user">
@@ -113,7 +117,11 @@ export default function StudentLayout() {
               </div>
             </div>
           </NavLink>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={handleLogout}>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm student-topbar-logout"
+            onClick={handleLogout}
+          >
             Đăng xuất
           </button>
         </div>
@@ -122,18 +130,9 @@ export default function StudentLayout() {
       <main className="page-content">
         <Suspense
           fallback={
-            <div
-              style={{
-                minHeight: '40vh',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: 'var(--color-text-muted)',
-                fontSize: 14,
-                fontWeight: 600,
-              }}
-            >
-              Đang tải trang...
+            <div className="kma-route-loader" role="status" aria-live="polite">
+              <span className="kma-route-spinner" aria-hidden="true" />
+              <span>Đang tải...</span>
             </div>
           }
         >

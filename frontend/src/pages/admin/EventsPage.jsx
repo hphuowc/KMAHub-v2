@@ -49,7 +49,7 @@ export default function EventsPage() {
   }, [toast]);
 
   useEffect(() => {
-    document.title = 'Giám sát & Hậu kiểm sự kiện — KMA Hub';
+    document.title = 'Giám sát sự kiện — KMA Hub';
     loadEvents(false);
     return subscribeEventsChanged(() => loadEvents(true));
   }, [loadEvents]);
@@ -389,9 +389,6 @@ export default function EventsPage() {
           Giám sát sự kiện toàn trường
         </h1>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="btn btn-outline btn-sm" onClick={() => loadEvents(false)} disabled={loading}>
-            Làm mới
-          </button>
           <button
             type="button"
             className="btn btn-outline btn-sm"
@@ -453,7 +450,7 @@ export default function EventsPage() {
             <div className="kma-filter-controls">
               <select
                 className="form-select"
-                style={{ width: 175 }}
+                style={{ width: 198 }}
                 aria-label="Lọc trạng thái kiểm duyệt"
                 value={modFilter}
                 onChange={(e) => {
@@ -519,45 +516,37 @@ export default function EventsPage() {
           </button>
         </BulkSelectionBar>
 
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table className="admin-compact-table">
-            <thead>
-              <tr>
-                <th className="kma-checkbox-cell">
-                  <input
-                    type="checkbox"
-                    className="kma-checkbox"
-                    aria-label="Chọn tất cả sự kiện trên trang này"
-                    checked={allPageSelected}
-                    ref={(el) => {
-                      if (el) el.indeterminate = !allPageSelected && somePageSelected;
-                    }}
-                    disabled={pageIds.length === 0}
-                    onChange={toggleSelectPage}
-                  />
-                </th>
-                <th>Sự kiện &amp; BTC</th>
-                <th>Thời gian / Địa điểm</th>
-                <th>ĐK / Điểm danh</th>
-                <th>Giám sát</th>
-                <th style={{ textAlign: 'right' }}>Thao tác quản trị</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
+        {loading ? (
+          <div className="kma-table-empty">Đang tải danh sách sự kiện...</div>
+        ) : paged.length === 0 ? (
+          <div className="kma-table-empty">Không có sự kiện nào trong mục này.</div>
+        ) : (
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            <table className="admin-compact-table">
+              <thead>
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Đang tải danh sách sự kiện...
-                  </td>
+                  <th className="kma-checkbox-cell">
+                    <input
+                      type="checkbox"
+                      className="kma-checkbox"
+                      aria-label="Chọn tất cả sự kiện trên trang này"
+                      checked={allPageSelected}
+                      ref={(el) => {
+                        if (el) el.indeterminate = !allPageSelected && somePageSelected;
+                      }}
+                      disabled={pageIds.length === 0}
+                      onChange={toggleSelectPage}
+                    />
+                  </th>
+                  <th>Sự kiện &amp; BTC</th>
+                  <th>Thời gian / Địa điểm</th>
+                  <th>ĐK / Điểm danh</th>
+                  <th>Giám sát</th>
+                  <th style={{ textAlign: 'right' }}>Thao tác quản trị</th>
                 </tr>
-              ) : paged.length === 0 ? (
-                <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Không có sự kiện nào trong mục này.
-                  </td>
-                </tr>
-              ) : (
-                paged.map((ev) => {
+              </thead>
+              <tbody>
+                {paged.map((ev) => {
                   const isLocked = ev.moderation_status === 'locked';
                   const canDelete = Boolean(ev.can_delete);
                   const isBusy = busyEventId === ev.id;
@@ -674,11 +663,11 @@ export default function EventsPage() {
                       </td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
         <Pagination
           page={page}
           totalItems={filtered.length}

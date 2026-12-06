@@ -111,15 +111,61 @@ async def read_and_validate_uploaded_image(file: UploadFile) -> Tuple[bytes, str
     return content, (file.filename or "image")
 
 
+def _sanitize_image_bytes(content: bytes, ext: str) -> bytes:
+    """
+    F-08: Re-encodes uploaded images through Pillow with EXIF orientation applied
+    (`ImageOps.exif_transpose`) and strips all EXIF GPS/device PII metadata & trailing bytes.
+    """
+    from PIL import Image, ImageOps
+
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    try:
+        with Image.open(io.BytesIO(content)) as im:
+            im = ImageOps.exif_transpose(im)
+            out = io.BytesIO()
+            if ext == "jpg":
+                if im.mode not in ("RGB", "L"):
+                    im = im.convert("RGB")
+                elif im.mode == "L":
+                    im = im.convert("RGB")
+                im.save(out, format="JPEG", quality=90, optimize=True)
+            elif ext == "png":
+                if im.mode not in ("RGB", "RGBA", "L", "LA"):
+                    im = im.convert("RGBA" if "transparency" in im.info else "RGB")
+                im.save(out, format="PNG", optimize=True)
+            elif ext == "webp":
+                if im.mode not in ("RGB", "RGBA"):
+                    im = im.convert("RGBA" if "transparency" in im.info else "RGB")
+                im.save(out, format="WEBP", quality=90)
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Định dạng ảnh không được hỗ trợ.",
+                )
+            sanitized = out.getvalue()
+            if not sanitized:
+                raise HTTPException(status_code=400, detail="Không thể xử lý dữ liệu ảnh tải lên.")
+            return sanitized
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Tệp ảnh bị lỗi cấu trúc hoặc không thể chuẩn hóa an toàn.",
+        ) from exc
+
+
 def save_image_bytes(content: bytes, orig_filename: str, subdir: str) -> Tuple[str, str]:
     """
-    Validates raw image bytes (magic bytes + 5MB cap + 16MP dimension cap) and saves safely under `backend/uploads/<subdir>/`.
+    Validates and re-encodes raw image bytes (magic bytes + 5MB cap + 16MP dimension cap + EXIF strip)
+    and saves safely under `backend/uploads/<subdir>/`.
     Reused by both single UploadFile handlers and bulk/ZIP face photo imports.
     """
     if subdir not in ALLOWED_SUBDIRS:
         raise HTTPException(status_code=400, detail="Thư mục lưu trữ ảnh không hợp lệ.")
 
     ext = validate_image_bytes(content)
+    sanitized_bytes = _sanitize_image_bytes(content, ext)
 
     ensure_upload_dirs()
     filename = f"{uuid.uuid4().hex}.{ext}"
@@ -130,7 +176,7 @@ def save_image_bytes(content: bytes, orig_filename: str, subdir: str) -> Tuple[s
         raise HTTPException(status_code=400, detail="Đường dẫn tệp không hợp lệ.")
 
     with open(dest_path, "wb") as f:
-        f.write(content)
+        f.write(sanitized_bytes)
 
     orig_name = os.path.basename(orig_filename or filename)[:150]
     url_prefix = "/api/media" if subdir in PROTECTED_SUBDIRS else "/uploads"

@@ -375,7 +375,7 @@ export default function KioskQrPage() {
             )}
           </div>
 
-          {/* Right: Live Hall Stats + 1-Click BTC Phase Controls + Student Instructions */}
+          {/* Right: Live Hall Stats + Quick Phase Controls + Student Instructions */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             {/* Live Stats */}
             <div className="grid grid-cols-4 gap-4">
@@ -413,15 +413,15 @@ export default function KioskQrPage() {
                   color: '#92400e',
                 }}
               >
-                Sự kiện có bật mốc điểm danh giữa giờ (3 phút) — Đã hoàn tất: {kiosk.midcheck_valid_count} / {kiosk.total_registered} SV
+                Sự kiện có bật mốc điểm danh giữa giờ (3 phút) · Đã hoàn tất: {kiosk.midcheck_valid_count} / {kiosk.total_registered} SV
               </div>
             )}
 
-            {/* BTC 1-Click Flexible Phase Controls */}
+            {/* Quick Phase Controls */}
             <div className="card">
               <div className="card-header">
                 <h3 style={{ fontSize: 16, margin: 0, color: 'var(--color-primary)' }}>
-                  Điều khiển phiên điểm danh nhanh (1-Click BTC)
+                  Điều khiển nhanh phiên điểm danh
                 </h3>
                 {kiosk.phase_remaining_seconds > 0 && (
                   <span className="badge badge-primary">

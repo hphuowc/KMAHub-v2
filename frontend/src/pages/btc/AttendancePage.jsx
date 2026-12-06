@@ -14,6 +14,7 @@ import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
+import BtcEventContextBar from '../../components/BtcEventContextBar.jsx';
 import ProtectedImage from '../../components/ProtectedImage.jsx';
 import MonthYearFilter, {
   extractAvailableYears,
@@ -46,7 +47,7 @@ function formatDirectionLabel(code) {
 
 export default function AttendancePage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const queryEventId = searchParams.get('event') || '';
+  const queryEventId = searchParams.get('eventId') || searchParams.get('event') || '';
   const queryTab = searchParams.get('tab') || '';
   const initialQueryEventIdRef = useRef(queryEventId);
   const reqSeqRef = useRef(0);
@@ -75,6 +76,7 @@ export default function AttendancePage() {
   const [reviewBusy, setReviewBusy] = useState(false);
   const [modalItem, setModalItem] = useState(null);
   const [controllingPhase, setControllingPhase] = useState(false);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
   useEffect(() => {
     document.title = 'Điểm danh & Duyệt bù BTC — KMA Hub';
@@ -357,7 +359,7 @@ export default function AttendancePage() {
 
   const handleSelectEvent = (nextId) => {
     setSelectedEventId(nextId);
-    setSearchParams({ event: nextId, tab: viewMode });
+    setSearchParams({ eventId: nextId, tab: viewMode });
     setPhaseTab('ALL');
     setStatusFilter('all');
     setCohortFilter('all');
@@ -544,6 +546,13 @@ export default function AttendancePage() {
   };
 
   const compactBtn = { padding: '5px 9px', fontSize: 12.5 };
+  const activeFilterCount =
+    (cohortFilter !== 'all' ? 1 : 0) +
+    (classFilter !== 'all' ? 1 : 0) +
+    (statusFilter !== 'all' ? 1 : 0) +
+    (sortBy !== 'newest' ? 1 : 0) +
+    (monthFilter ? 1 : 0) +
+    (yearFilter ? 1 : 0);
 
   return (
     <div className="btc-attendance-page">
@@ -552,7 +561,7 @@ export default function AttendancePage() {
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'flex-start',
-          marginBottom: 24,
+          marginBottom: 20,
           flexWrap: 'wrap',
           gap: 12,
         }}
@@ -600,7 +609,33 @@ export default function AttendancePage() {
         </div>
       </div>
 
-      {/* BTC 1-Click Flexible Phase Control Strip */}
+      {selectedEventId && (
+        <BtcEventContextBar
+          eventId={selectedEventId}
+          eventTitle={currentEvent?.title}
+          activeTab="attendance"
+          showKiosk={canOpenKiosk}
+          canEdit={!isEventLocked}
+        />
+      )}
+
+      {!eventsLoading && events.length === 0 ? (
+        <div className="card">
+          <div className="kma-table-empty">
+            <div style={{ fontWeight: 700, color: 'var(--color-text-primary)', marginBottom: 6 }}>
+              Đơn vị chưa có sự kiện nào
+            </div>
+            <div style={{ marginBottom: 14 }}>
+              Tạo sự kiện đầu tiên để mở phiên điểm danh, chiếu mã QR hội trường và duyệt đơn điểm danh bù.
+            </div>
+            <Link to="/btc/event-create" className="btn btn-primary btn-sm">
+              + Tạo sự kiện mới
+            </Link>
+          </div>
+        </div>
+      ) : (
+        <>
+      {/* BTC Quick Phase Control Strip */}
       {currentEvent && currentEvent.moderation_status !== 'locked' && currentEvent.status !== 'cancelled' && (
         <div className="card" style={{ marginBottom: 16 }}>
           <div
@@ -754,7 +789,22 @@ export default function AttendancePage() {
             />
           </div>
 
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="kma-mobile-filter-toggle"
+            aria-expanded={mobileFiltersOpen}
+            onClick={() => setMobileFiltersOpen((prev) => !prev)}
+          >
+            <span>{mobileFiltersOpen ? 'Ẩn bộ lọc nâng cao' : 'Bộ lọc nâng cao'}</span>
+            {activeFilterCount > 0 && (
+              <span className="kma-filter-count-badge">{activeFilterCount}</span>
+            )}
+          </button>
+
+          <div
+            className={`kma-mobile-filter-panel${mobileFiltersOpen ? ' is-open' : ''}`}
+            style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}
+          >
             <select
               className="form-select"
               style={{ width: 135 }}
@@ -874,45 +924,47 @@ export default function AttendancePage() {
       )}
 
       <div className="card">
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          {viewMode === 'logs' ? (
-            <table>
-              <thead>
-                <tr>
-                  <th style={{ width: 40, textAlign: 'center' }}>
-                    <input
-                      ref={selectAllLogsRef}
-                      type="checkbox"
-                      aria-label="Chọn tất cả lượt điểm danh trên trang này"
-                      checked={allPageLogsSelected}
-                      disabled={selectablePageLogs.length === 0}
-                      onChange={toggleSelectPageLogs}
-                      style={{ width: 16, height: 16, accentColor: 'var(--color-primary)', cursor: 'pointer' }}
-                    />
-                  </th>
-                  <th>Sinh viên</th>
-                  <th>Lượt / Giờ</th>
-                  <th>GPS</th>
-                  <th>Khuôn mặt</th>
-                  <th>Trạng thái</th>
-                  <th style={{ textAlign: 'right' }}>Thao tác</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
+        {loading ? (
+          <div className="kma-table-empty">
+            {viewMode === 'logs' ? 'Đang tải dữ liệu điểm danh...' : 'Đang tải đơn xin điểm danh bù...'}
+          </div>
+        ) : pagedRows.length === 0 ? (
+          <div className="kma-table-empty">
+            {viewMode === 'logs'
+              ? logs.length === 0
+                ? 'Chưa có lượt điểm danh nào cho sự kiện này.'
+                : 'Không có lượt điểm danh nào phù hợp bộ lọc.'
+              : makeups.length === 0
+              ? 'Chưa có đơn điểm danh bù nào cho sự kiện này.'
+              : 'Không có đơn điểm danh bù nào phù hợp bộ lọc.'}
+          </div>
+        ) : (
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            {viewMode === 'logs' ? (
+              <table>
+                <thead>
                   <tr>
-                    <td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                      Đang tải dữ liệu điểm danh...
-                    </td>
+                    <th style={{ width: 40, textAlign: 'center' }}>
+                      <input
+                        ref={selectAllLogsRef}
+                        type="checkbox"
+                        aria-label="Chọn tất cả lượt điểm danh trên trang này"
+                        checked={allPageLogsSelected}
+                        disabled={selectablePageLogs.length === 0}
+                        onChange={toggleSelectPageLogs}
+                        style={{ width: 16, height: 16, accentColor: 'var(--color-primary)', cursor: 'pointer' }}
+                      />
+                    </th>
+                    <th>Sinh viên</th>
+                    <th>Lượt / Giờ</th>
+                    <th>GPS</th>
+                    <th>Khuôn mặt</th>
+                    <th>Trạng thái</th>
+                    <th style={{ textAlign: 'right' }}>Thao tác</th>
                   </tr>
-                ) : pagedRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                      Chưa có lượt điểm danh nào phù hợp cho sự kiện này.
-                    </td>
-                  </tr>
-                ) : (
-                  pagedRows.map((row) => {
+                </thead>
+                <tbody>
+                  {pagedRows.map((row) => {
                     const isReview =
                       row.validation_status === 'PENDING_REVIEW' || row.validation_status === 'INVALID';
                     const isValid =
@@ -930,7 +982,7 @@ export default function AttendancePage() {
                             title={
                               !selectable
                                 ? isEventLocked || row?.locked
-                                  ? 'Sự kiện đang bị Admin tạm khóa hậu kiểm'
+                                  ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt'
                                   : 'Chỉ có thể chọn hàng loạt các lượt đang Chờ duyệt'
                                 : undefined
                             }
@@ -1035,7 +1087,7 @@ export default function AttendancePage() {
                                   className="btn btn-primary btn-sm"
                                   style={compactBtn}
                                   disabled={isEventLocked || reviewBusy}
-                                  title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa hậu kiểm' : undefined}
+                                  title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt' : undefined}
                                   onClick={() => handleApproveLog(row)}
                                 >
                                   Duyệt
@@ -1045,7 +1097,7 @@ export default function AttendancePage() {
                                   className="btn btn-danger btn-sm"
                                   style={compactBtn}
                                   disabled={isEventLocked || reviewBusy}
-                                  title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa hậu kiểm' : undefined}
+                                  title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt' : undefined}
                                   onClick={() => handleRejectLog(row)}
                                 >
                                   Từ chối
@@ -1056,37 +1108,23 @@ export default function AttendancePage() {
                         </td>
                       </tr>
                     );
-                  })
-                )}
-              </tbody>
-            </table>
-          ) : (
-            <table>
-              <thead>
-                <tr>
-                  <th>Sinh viên</th>
-                  <th>Lượt xin bù</th>
-                  <th>Thời gian gửi</th>
-                  <th>Minh chứng</th>
-                  <th>Trạng thái</th>
-                  <th style={{ textAlign: 'right' }}>Thao tác</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
+                  })}
+                </tbody>
+              </table>
+            ) : (
+              <table>
+                <thead>
                   <tr>
-                    <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                      Đang tải đơn xin điểm danh bù...
-                    </td>
+                    <th>Sinh viên</th>
+                    <th>Lượt xin bù</th>
+                    <th>Thời gian gửi</th>
+                    <th>Minh chứng</th>
+                    <th>Trạng thái</th>
+                    <th style={{ textAlign: 'right' }}>Thao tác</th>
                   </tr>
-                ) : pagedRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                      Chưa có đơn điểm danh bù nào cho sự kiện này.
-                    </td>
-                  </tr>
-                ) : (
-                  pagedRows.map((mk) => (
+                </thead>
+                <tbody>
+                  {pagedRows.map((mk) => (
                     <tr key={mk.id}>
                       <td>
                         <div style={{ fontWeight: 700 }}>{mk.student_name}</div>
@@ -1133,7 +1171,7 @@ export default function AttendancePage() {
                                 className="btn btn-primary btn-sm"
                                 style={compactBtn}
                                 disabled={isEventLocked || reviewBusy}
-                                title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa hậu kiểm' : undefined}
+                                title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt' : undefined}
                                 onClick={() => handleReviewMakeup(mk, 'APPROVED')}
                               >
                                 Duyệt
@@ -1143,7 +1181,7 @@ export default function AttendancePage() {
                                 className="btn btn-danger btn-sm"
                                 style={compactBtn}
                                 disabled={isEventLocked || reviewBusy}
-                                title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa hậu kiểm' : undefined}
+                                title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt' : undefined}
                                 onClick={() => handleReviewMakeup(mk, 'REJECTED')}
                               >
                                 Từ chối
@@ -1153,12 +1191,12 @@ export default function AttendancePage() {
                         </div>
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          )}
-        </div>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
         <Pagination
           page={page}
           totalItems={activeList.length}
@@ -1171,13 +1209,15 @@ export default function AttendancePage() {
           itemLabel={viewMode === 'logs' ? 'lượt điểm danh' : 'đơn điểm danh bù'}
         />
       </div>
+        </>
+      )}
 
       <Modal
         open={Boolean(modalItem)}
         onClose={() => setModalItem(null)}
         title={
           modalItem
-            ? `${modalItem.kind === 'log' ? 'Hồ sơ điểm danh' : 'Đơn xin điểm danh bù'} — ${
+            ? `${modalItem.kind === 'log' ? 'Hồ sơ điểm danh' : 'Đơn xin điểm danh bù'} · ${
                 modalItem.data.student_name
               } (${modalItem.data.student_code})`
             : ''
@@ -1193,7 +1233,7 @@ export default function AttendancePage() {
                 type="button"
                 className="btn btn-danger btn-sm"
                 disabled={isEventLocked || reviewBusy}
-                title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa hậu kiểm' : undefined}
+                title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt' : undefined}
                 onClick={() => handleRejectLog(modalItem.data)}
               >
                 Từ chối
@@ -1202,7 +1242,7 @@ export default function AttendancePage() {
                 type="button"
                 className="btn btn-primary btn-sm"
                 disabled={isEventLocked || reviewBusy}
-                title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa hậu kiểm' : undefined}
+                title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt' : undefined}
                 onClick={() => handleApproveLog(modalItem.data)}
               >
                 Phê duyệt hợp lệ
@@ -1214,7 +1254,7 @@ export default function AttendancePage() {
                 type="button"
                 className="btn btn-danger btn-sm"
                 disabled={isEventLocked || reviewBusy}
-                title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa hậu kiểm' : undefined}
+                title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt' : undefined}
                 onClick={() => handleReviewMakeup(modalItem.data, 'REJECTED')}
               >
                 Từ chối đơn
@@ -1223,7 +1263,7 @@ export default function AttendancePage() {
                 type="button"
                 className="btn btn-primary btn-sm"
                 disabled={isEventLocked || reviewBusy}
-                title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa hậu kiểm' : undefined}
+                title={isEventLocked ? 'Sự kiện đang bị Admin tạm khóa kiểm duyệt' : undefined}
                 onClick={() => handleReviewMakeup(modalItem.data, 'APPROVED')}
               >
                 Phê duyệt đơn
@@ -1248,7 +1288,7 @@ export default function AttendancePage() {
               <div>
                 <strong>Chế độ:</strong>{' '}
                 <span className="badge badge-neutral">
-                  {modalItem.data.verification_mode === 'kiosk_qr' ? 'Kiosk QR 5s' : 'GPS Geofence'}
+                  {modalItem.data.verification_mode === 'kiosk_qr' ? 'Kiosk QR 5s' : 'Định vị GPS'}
                 </span>
               </div>
             </div>

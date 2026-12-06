@@ -281,9 +281,10 @@ export default function BtcLayout() {
                   flexShrink: 0,
                 }}
               />
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              <span className="topbar-title-desktop" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                 BAN TỔ CHỨC SỰ KIỆN KMA HUB
               </span>
+              <span className="topbar-title-mobile">Ban Tổ Chức</span>
             </div>
           </div>
 
@@ -296,18 +297,9 @@ export default function BtcLayout() {
         <div className="btc-content">
           <Suspense
             fallback={
-              <div
-                style={{
-                  minHeight: '40vh',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: 'var(--color-text-muted)',
-                  fontSize: 14,
-                  fontWeight: 600,
-                }}
-              >
-                Đang tải trang...
+              <div className="kma-route-loader" role="status" aria-live="polite">
+                <span className="kma-route-spinner" aria-hidden="true" />
+                <span>Đang tải...</span>
               </div>
             }
           >

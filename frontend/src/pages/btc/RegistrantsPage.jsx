@@ -11,6 +11,7 @@ import {
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
+import BtcEventContextBar from '../../components/BtcEventContextBar.jsx';
 
 function getStudentCohort(s) {
   return (
@@ -34,7 +35,7 @@ function getAttendanceBucket(s) {
 
 export default function RegistrantsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const queryEventId = searchParams.get('event') || '';
+  const queryEventId = searchParams.get('eventId') || searchParams.get('event') || '';
   const initialQueryEventIdRef = useRef(queryEventId);
   const reqSeqRef = useRef(0);
   const selectAllRef = useRef(null);
@@ -320,7 +321,7 @@ export default function RegistrantsPage() {
         <div style={{ display: 'flex', gap: 10 }}>
           {selectedId && (
             <Link
-              to={`/btc/attendance?event=${encodeURIComponent(selectedId)}`}
+              to={`/btc/attendance?eventId=${encodeURIComponent(selectedId)}`}
               className="btn btn-outline btn-sm"
             >
               Mở điểm danh
@@ -337,6 +338,36 @@ export default function RegistrantsPage() {
         </div>
       </div>
 
+      {selectedId && (
+        <BtcEventContextBar
+          eventId={selectedId}
+          eventTitle={currentEv?.title}
+          activeTab="registrants"
+          showKiosk={
+            currentEv?.attendance_mode !== 'gps_only' &&
+            currentEv?.moderation_status !== 'locked' &&
+            currentEv?.status !== 'cancelled'
+          }
+          canEdit={currentEv?.moderation_status !== 'locked'}
+        />
+      )}
+
+      {!eventsLoading && events.length === 0 ? (
+        <div className="card">
+          <div className="kma-table-empty">
+            <div style={{ fontWeight: 700, color: 'var(--color-text-primary)', marginBottom: 6 }}>
+              Đơn vị chưa có sự kiện nào
+            </div>
+            <div style={{ marginBottom: 14 }}>
+              Hãy tạo sự kiện đầu tiên để mở cổng đăng ký và theo dõi danh sách sinh viên tham gia.
+            </div>
+            <Link to="/btc/event-create" className="btn btn-primary btn-sm">
+              + Tạo sự kiện mới
+            </Link>
+          </div>
+        </div>
+      ) : (
+        <>
       <div className="card" style={{ marginBottom: 20 }}>
         <div
           className="card-body"
@@ -362,7 +393,7 @@ export default function RegistrantsPage() {
               value={selectedId}
               onChange={(e) => {
                 setSelectedId(e.target.value);
-                setSearchParams({ event: e.target.value });
+                setSearchParams({ eventId: e.target.value });
                 setCohortFilter('all');
                 setClassFilter('all');
                 setFacultyFilter('all');
@@ -512,45 +543,41 @@ export default function RegistrantsPage() {
       </BulkSelectionBar>
 
       <div className="card">
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table>
-            <thead>
-              <tr>
-                <th style={{ width: 40, textAlign: 'center' }}>
-                  <input
-                    ref={selectAllRef}
-                    type="checkbox"
-                    aria-label="Chọn tất cả sinh viên trên trang này"
-                    checked={allPageSelected}
-                    disabled={paged.length === 0}
-                    onChange={toggleSelectPage}
-                    style={{ width: 16, height: 16, accentColor: 'var(--color-primary)', cursor: 'pointer' }}
-                  />
-                </th>
-                <th>STT</th>
-                <th>MSSV</th>
-                <th>Họ và tên</th>
-                <th>Lớp</th>
-                <th>Thời gian đăng ký</th>
-                <th>Trạng thái</th>
-                <th>Điểm RL</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
+        {loading ? (
+          <div className="kma-table-empty">Đang tải danh sách sinh viên...</div>
+        ) : paged.length === 0 ? (
+          <div className="kma-table-empty">
+            {students.length === 0
+              ? 'Chưa có sinh viên nào đăng ký tham gia sự kiện này.'
+              : 'Không có sinh viên đăng ký nào phù hợp bộ lọc.'}
+          </div>
+        ) : (
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            <table>
+              <thead>
                 <tr>
-                  <td colSpan={8} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Đang tải danh sách sinh viên...
-                  </td>
+                  <th style={{ width: 40, textAlign: 'center' }}>
+                    <input
+                      ref={selectAllRef}
+                      type="checkbox"
+                      aria-label="Chọn tất cả sinh viên trên trang này"
+                      checked={allPageSelected}
+                      disabled={paged.length === 0}
+                      onChange={toggleSelectPage}
+                      style={{ width: 16, height: 16, accentColor: 'var(--color-primary)', cursor: 'pointer' }}
+                    />
+                  </th>
+                  <th>STT</th>
+                  <th>MSSV</th>
+                  <th>Họ và tên</th>
+                  <th>Lớp</th>
+                  <th>Thời gian đăng ký</th>
+                  <th>Trạng thái</th>
+                  <th>Điểm RL</th>
                 </tr>
-              ) : paged.length === 0 ? (
-                <tr>
-                  <td colSpan={8} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Không có sinh viên đăng ký nào phù hợp bộ lọc.
-                  </td>
-                </tr>
-              ) : (
-                paged.map((s, idx) => {
+              </thead>
+              <tbody>
+                {paged.map((s, idx) => {
                   const checked = selectedRowIds.has(s.registration_id);
                   return (
                     <tr key={s.registration_id} className={checked ? 'kma-row-selected' : undefined}>
@@ -592,11 +619,11 @@ export default function RegistrantsPage() {
                       <td>{s.drl_label}</td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
         <Pagination
           page={page}
           totalItems={filteredAndSorted.length}
@@ -609,6 +636,8 @@ export default function RegistrantsPage() {
           itemLabel="sinh viên"
         />
       </div>
+        </>
+      )}
     </>
   );
 }

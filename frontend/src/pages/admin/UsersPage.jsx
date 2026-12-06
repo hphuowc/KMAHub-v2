@@ -88,6 +88,7 @@ export default function UsersPage() {
   const [faceFilter, setFaceFilter] = useState('all');
   const [sortBy, setSortBy] = useState('default');
   const [searchTerm, setSearchTerm] = useState('');
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
 
@@ -123,7 +124,7 @@ export default function UsersPage() {
         setUsers(res.map(mapApiUser));
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể tải danh sách tài khoản từ CSDL.');
+      toast.error(err.message || 'Không thể tải danh sách tài khoản từ hệ thống.');
     } finally {
       setLoading(false);
     }
@@ -509,7 +510,7 @@ export default function UsersPage() {
           );
         }
       } catch (err) {
-        toast.error(err.message || 'Không thể lưu tài khoản mới vào CSDL.');
+        toast.error(err.message || 'Không thể lưu tài khoản mới vào hệ thống.');
       } finally {
         setSaving(false);
       }
@@ -531,7 +532,7 @@ export default function UsersPage() {
       toast.success(`Đã cập nhật tài khoản ${editingUser.id}.`);
       setUserModalOpen(false);
     } catch (err) {
-      toast.error(err.message || 'Không thể cập nhật tài khoản trong CSDL.');
+      toast.error(err.message || 'Không thể cập nhật tài khoản trong hệ thống.');
     } finally {
       setSaving(false);
     }
@@ -606,7 +607,7 @@ export default function UsersPage() {
         );
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể đặt lại mật khẩu trong CSDL.');
+      toast.error(err.message || 'Không thể đặt lại mật khẩu.');
     } finally {
       setBusyUserId(null);
     }
@@ -622,8 +623,8 @@ export default function UsersPage() {
     const ok = await confirm({
       title: 'Xóa tài khoản',
       message: u.faceEnrolled
-        ? `Xóa vĩnh viễn tài khoản ${u.id} (${u.name}) khỏi cơ sở dữ liệu? Ảnh khuôn mặt xác minh liên kết với tài khoản này cũng sẽ tự động bị xóa theo.`
-        : `Xóa vĩnh viễn tài khoản ${u.id} (${u.name}) khỏi cơ sở dữ liệu?`,
+        ? `Xóa vĩnh viễn tài khoản ${u.id} (${u.name}) khỏi hệ thống? Ảnh khuôn mặt xác minh liên kết với tài khoản này cũng sẽ tự động bị xóa theo.`
+        : `Xóa vĩnh viễn tài khoản ${u.id} (${u.name}) khỏi hệ thống?`,
       confirmText: 'Xóa tài khoản',
       danger: true,
     });
@@ -641,7 +642,7 @@ export default function UsersPage() {
       });
       toast.success(res?.message || `Đã xóa tài khoản ${u.id} (${u.name}).`);
     } catch (err) {
-      toast.error(err.message || 'Không thể xóa tài khoản khỏi CSDL.');
+      toast.error(err.message || 'Không thể xóa tài khoản khỏi hệ thống.');
     } finally {
       setBusyUserId(null);
     }
@@ -718,7 +719,7 @@ export default function UsersPage() {
       await loadUsersFromBackend();
       if (report.created_count > 0) {
         toast.success(
-          `Đã tạo ${report.created_count}/${report.total_rows} tài khoản vào CSDL${
+          `Đã tạo ${report.created_count}/${report.total_rows} tài khoản vào hệ thống${
             report.skipped_count ? ` (bỏ qua ${report.skipped_count} trùng)` : ''
           }${report.error_count ? ` (${report.error_count} lỗi)` : ''}.`
         );
@@ -726,13 +727,21 @@ export default function UsersPage() {
         toast.warning('Không có tài khoản mới nào được tạo (tất cả bị trùng hoặc lỗi dữ liệu).');
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể nhập file Excel/CSV vào CSDL.');
+      toast.error(err.message || 'Không thể nhập file Excel/CSV vào hệ thống.');
     } finally {
       setImporting(false);
     }
   };
 
   const compactBtn = { padding: '4px 8px', fontSize: 12, whiteSpace: 'nowrap' };
+  const activeSecondaryFilterCount = [
+    cohortFilter !== 'all',
+    classFilter !== 'all',
+    facultyFilter !== 'all',
+    statusFilter !== 'all',
+    faceFilter !== 'all',
+    sortBy !== 'default',
+  ].filter(Boolean).length;
 
   return (
     <>
@@ -807,107 +816,121 @@ export default function UsersPage() {
             />
           </div>
 
-          <div className="kma-filter-controls">
-            <select
-              className="form-select"
-              style={{ width: 135 }}
-              aria-label="Lọc theo khóa"
-              value={cohortFilter}
-              onChange={(e) => {
-                setCohortFilter(e.target.value);
-                setPage(1);
-              }}
+          <div>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm kma-mobile-filter-toggle"
+              aria-expanded={mobileFiltersOpen}
+              onClick={() => setMobileFiltersOpen((prev) => !prev)}
             >
-              <option value="all">Tất cả khóa</option>
-              {cohortOptions.map((c) => (
-                <option key={c} value={c}>
-                  Khóa {c}
-                </option>
-              ))}
-            </select>
+              <span>{mobileFiltersOpen ? 'Ẩn bộ lọc' : 'Bộ lọc'}</span>
+              {activeSecondaryFilterCount > 0 && (
+                <span className="kma-filter-count-badge">{activeSecondaryFilterCount}</span>
+              )}
+            </button>
 
-            <select
-              className="form-select"
-              style={{ width: 145 }}
-              aria-label="Lọc theo lớp"
-              value={classFilter}
-              onChange={(e) => {
-                setClassFilter(e.target.value);
-                setPage(1);
-              }}
-            >
-              <option value="all">Tất cả lớp</option>
-              {classOptions.map((cl) => (
-                <option key={cl} value={cl}>
-                  {cl}
-                </option>
-              ))}
-            </select>
+            <div className={`kma-mobile-filter-panel${mobileFiltersOpen ? ' is-open' : ''}`}>
+              <select
+                className="form-select"
+                style={{ width: 135 }}
+                aria-label="Lọc theo khóa"
+                value={cohortFilter}
+                onChange={(e) => {
+                  setCohortFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">Tất cả khóa</option>
+                {cohortOptions.map((c) => (
+                  <option key={c} value={c}>
+                    Khóa {c}
+                  </option>
+                ))}
+              </select>
 
-            <select
-              className="form-select"
-              style={{ width: 180 }}
-              aria-label="Lọc theo khoa"
-              value={facultyFilter}
-              onChange={(e) => {
-                setFacultyFilter(e.target.value);
-                setPage(1);
-              }}
-            >
-              <option value="all">Tất cả khoa / đơn vị</option>
-              {facultyOptions.map((fac) => (
-                <option key={fac} value={fac}>
-                  {fac}
-                </option>
-              ))}
-            </select>
+              <select
+                className="form-select"
+                style={{ width: 145 }}
+                aria-label="Lọc theo lớp"
+                value={classFilter}
+                onChange={(e) => {
+                  setClassFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">Tất cả lớp</option>
+                {classOptions.map((cl) => (
+                  <option key={cl} value={cl}>
+                    {cl}
+                  </option>
+                ))}
+              </select>
 
-            <select
-              className="form-select"
-              style={{ width: 155 }}
-              aria-label="Lọc trạng thái tài khoản"
-              value={statusFilter}
-              onChange={(e) => {
-                setStatusFilter(e.target.value);
-                setPage(1);
-              }}
-            >
-              <option value="all">Mọi trạng thái</option>
-              <option value="active">Đang hoạt động</option>
-              <option value="locked">Đã khóa</option>
-            </select>
+              <select
+                className="form-select"
+                style={{ width: 180 }}
+                aria-label="Lọc theo khoa"
+                value={facultyFilter}
+                onChange={(e) => {
+                  setFacultyFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">Tất cả khoa / đơn vị</option>
+                {facultyOptions.map((fac) => (
+                  <option key={fac} value={fac}>
+                    {fac}
+                  </option>
+                ))}
+              </select>
 
-            <select
-              className="form-select"
-              style={{ width: 185, minWidth: 185, whiteSpace: 'nowrap' }}
-              aria-label="Lọc trạng thái ảnh khuôn mặt"
-              value={faceFilter}
-              onChange={(e) => {
-                setFaceFilter(e.target.value);
-                setPage(1);
-              }}
-            >
-              <option value="all">Mọi ảnh khuôn mặt</option>
-              <option value="enrolled">Đã có ảnh mặt</option>
-              <option value="missing">Chưa có ảnh mặt</option>
-            </select>
+              <select
+                className="form-select"
+                style={{ width: 155 }}
+                aria-label="Lọc trạng thái tài khoản"
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">Mọi trạng thái</option>
+                <option value="active">Đang hoạt động</option>
+                <option value="locked">Đã khóa</option>
+              </select>
 
-            <select
-              className="form-select"
-              style={{ width: 195 }}
-              aria-label="Sắp xếp danh sách"
-              value={sortBy}
-              onChange={(e) => {
-                setSortBy(e.target.value);
-                setPage(1);
-              }}
-            >
-              <option value="default">Sắp xếp: Mặc định</option>
-              <option value="name_asc">Tên (A → Z)</option>
-              <option value="name_desc">Tên (Z → A)</option>
-              <option value="code_asc">Mã sinh viên (Tăng dần)</option>
-              <option value="code_desc">Mã sinh viên (Giảm dần)</option>
-            </select>
+              <select
+                className="form-select"
+                style={{ width: 185, minWidth: 185, whiteSpace: 'nowrap' }}
+                aria-label="Lọc trạng thái ảnh khuôn mặt"
+                value={faceFilter}
+                onChange={(e) => {
+                  setFaceFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">Mọi ảnh khuôn mặt</option>
+                <option value="enrolled">Đã có ảnh mặt</option>
+                <option value="missing">Chưa có ảnh mặt</option>
+              </select>
+
+              <select
+                className="form-select"
+                style={{ width: 195 }}
+                aria-label="Sắp xếp danh sách"
+                value={sortBy}
+                onChange={(e) => {
+                  setSortBy(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="default">Sắp xếp: Mặc định</option>
+                <option value="name_asc">Tên (A → Z)</option>
+                <option value="name_desc">Tên (Z → A)</option>
+                <option value="code_asc">Mã sinh viên (Tăng dần)</option>
+                <option value="code_desc">Mã sinh viên (Giảm dần)</option>
+              </select>
+            </div>
           </div>
         </div>
       </div>
@@ -949,45 +972,37 @@ export default function UsersPage() {
           </button>
         </BulkSelectionBar>
 
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table className="admin-users-table">
-            <thead>
-              <tr>
-                <th className="kma-checkbox-cell">
-                  <input
-                    type="checkbox"
-                    className="kma-checkbox"
-                    aria-label="Chọn tất cả tài khoản trên trang này"
-                    checked={allPageSelected}
-                    ref={(el) => {
-                      if (el) el.indeterminate = !allPageSelected && somePageSelected;
-                    }}
-                    disabled={selectablePageIds.length === 0}
-                    onChange={toggleSelectPage}
-                  />
-                </th>
-                <th>Tài khoản / Họ tên</th>
-                <th>Vai trò</th>
-                <th>Trạng thái</th>
-                <th>Ảnh khuôn mặt</th>
-                <th style={{ textAlign: 'right' }}>Thao tác</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
+        {loading ? (
+          <div className="kma-table-empty">Đang tải danh sách tài khoản...</div>
+        ) : pagedUsers.length === 0 ? (
+          <div className="kma-table-empty">Không tìm thấy tài khoản nào khớp bộ lọc.</div>
+        ) : (
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            <table className="admin-users-table">
+              <thead>
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: 28, color: 'var(--color-text-muted)' }}>
-                    Đang tải danh sách tài khoản...
-                  </td>
+                  <th className="kma-checkbox-cell">
+                    <input
+                      type="checkbox"
+                      className="kma-checkbox"
+                      aria-label="Chọn tất cả tài khoản trên trang này"
+                      checked={allPageSelected}
+                      ref={(el) => {
+                        if (el) el.indeterminate = !allPageSelected && somePageSelected;
+                      }}
+                      disabled={selectablePageIds.length === 0}
+                      onChange={toggleSelectPage}
+                    />
+                  </th>
+                  <th>Tài khoản / Họ tên</th>
+                  <th>Vai trò</th>
+                  <th>Trạng thái</th>
+                  <th>Ảnh khuôn mặt</th>
+                  <th style={{ textAlign: 'right' }}>Thao tác</th>
                 </tr>
-              ) : pagedUsers.length === 0 ? (
-                <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Không tìm thấy tài khoản nào khớp bộ lọc.
-                  </td>
-                </tr>
-              ) : (
-                pagedUsers.map((u) => {
+              </thead>
+              <tbody>
+                {pagedUsers.map((u) => {
                   const roleInfo = ROLE_LABELS[u.role] || ROLE_LABELS.student;
                   const isLocked = u.status === 'locked';
                   const selfAccount = isSelfUser(u);
@@ -1058,7 +1073,7 @@ export default function UsersPage() {
                         >
                           <button
                             type="button"
-                            className="btn btn-ghost btn-sm"
+                            className="btn btn-outline btn-sm"
                             style={compactBtn}
                             disabled={isBusy}
                             onClick={() => openEditModal(u)}
@@ -1073,7 +1088,7 @@ export default function UsersPage() {
                             title={selfAccount ? 'Không thể đặt lại mật khẩu tài khoản đang đăng nhập tại đây' : 'Đặt lại mật khẩu'}
                             onClick={() => handleResetPassword(u)}
                           >
-                            Reset MK
+                            Đặt lại MK
                           </button>
                           <button
                             type="button"
@@ -1099,11 +1114,11 @@ export default function UsersPage() {
                       </td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
         <Pagination
           page={page}
           totalItems={visibleUsers.length}
@@ -1374,7 +1389,7 @@ export default function UsersPage() {
               disabled={!importFile || importing}
               onClick={handleConfirmImport}
             >
-              {importing ? 'Đang xử lý & lưu vào CSDL...' : 'Nhập tài khoản vào CSDL'}
+              {importing ? 'Đang xử lý & lưu vào hệ thống...' : 'Nhập danh sách tài khoản'}
             </button>
           </>
         }
@@ -1542,7 +1557,7 @@ export default function UsersPage() {
               className="btn btn-outline btn-sm"
               onClick={() => setFaceUser(null)}
             >
-              Quản lý ảnh tại mục AI
+              Quản lý ảnh khuôn mặt
             </Link>
             <button type="button" className="btn btn-primary btn-sm" onClick={() => setFaceUser(null)}>
               Đóng

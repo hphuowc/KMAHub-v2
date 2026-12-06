@@ -223,11 +223,12 @@ def invalidate_embedding_cache(user_id: Optional[str] = None) -> None:
 
 
 def resolve_local_image_path(image_url: Optional[str]) -> Optional[str]:
-    """Resolves `/api/media/...`, `/uploads/...`, `/images/...`, or an existing disk path."""
+    """
+    Resolves `/api/media/...`, `/uploads/...`, `/images/...`, or an internal disk path
+    STRICTLY constrained inside `UPLOAD_ROOT` or `FRONTEND_PUBLIC_DIR` (F-08).
+    """
     if not image_url:
         return None
-    if os.path.isfile(image_url):
-        return image_url
 
     rel = None
     if image_url.startswith("/api/media/"):
@@ -240,6 +241,13 @@ def resolve_local_image_path(image_url: Optional[str]) -> Optional[str]:
             return candidate
         return None
     else:
+        # Allow absolute/relative disk path ONLY if canonical realpath stays within allowed media roots
+        candidate = os.path.realpath(image_url)
+        if (
+            candidate.startswith(UPLOAD_ROOT + os.sep)
+            or candidate.startswith(FRONTEND_PUBLIC_DIR + os.sep)
+        ) and os.path.isfile(candidate):
+            return candidate
         return None
 
     candidate = os.path.realpath(os.path.join(UPLOAD_ROOT, rel))

@@ -413,6 +413,34 @@ export default function AccountInfoPage({ roleOverride }) {
           </div>
         </div>
 
+        {isStudentMode && !user.mustChangePassword && (
+          <div className="card" style={{ marginTop: 24 }}>
+            <div className="card-header">
+              <h3 style={{ fontSize: 16, margin: 0 }}>Nhật ký hoạt động</h3>
+            </div>
+            <div
+              className="card-body"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 700, fontSize: 14 }}>Nhật ký thao tác cá nhân</div>
+                <div style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
+                  Tra cứu lịch sử đăng ký sự kiện, điểm danh và gửi yêu cầu điểm danh bù của bạn
+                </div>
+              </div>
+              <Link to="/student/activity-logs" className="btn btn-outline btn-sm">
+                Xem nhật ký hoạt động cá nhân
+              </Link>
+            </div>
+          </div>
+        )}
+
         {/* Lịch sử phiên đăng nhập (Chỉ hiển thị cho Admin & BTC; đã ẩn cho Sinh viên) */}
         {showLoginHistory && (
           <div className="card" style={{ marginTop: 24 }}>
@@ -456,31 +484,23 @@ export default function AccountInfoPage({ roleOverride }) {
               }}
             />
           </div>
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-            <table>
-              <thead>
-                <tr>
-                  <th>Thời gian</th>
-                  <th>Địa chỉ IP</th>
-                  <th>Thiết bị / Trình duyệt</th>
-                  <th>Trạng thái</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loadingLogins ? (
+          {loadingLogins ? (
+            <div className="kma-table-empty">Đang tải lịch sử phiên đăng nhập...</div>
+          ) : pagedLogins.length === 0 ? (
+            <div className="kma-table-empty">Chưa có lịch sử đăng nhập nào khớp bộ lọc.</div>
+          ) : (
+            <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+              <table>
+                <thead>
                   <tr>
-                    <td colSpan={4} style={{ textAlign: 'center', padding: 24, color: 'var(--color-text-muted)' }}>
-                      Đang tải lịch sử phiên đăng nhập...
-                    </td>
+                    <th>Thời gian</th>
+                    <th>Địa chỉ IP</th>
+                    <th>Thiết bị / Trình duyệt</th>
+                    <th>Trạng thái</th>
                   </tr>
-                ) : pagedLogins.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} style={{ textAlign: 'center', padding: 24, color: 'var(--color-text-muted)' }}>
-                      Chưa có lịch sử đăng nhập nào khớp bộ lọc.
-                    </td>
-                  </tr>
-                ) : (
-                  pagedLogins.map((row) => {
+                </thead>
+                <tbody>
+                  {pagedLogins.map((row) => {
                     const sm = LOGIN_STATUS_MAP[row.status] || LOGIN_STATUS_MAP.FAILED;
                     return (
                       <tr key={row.id}>
@@ -492,11 +512,11 @@ export default function AccountInfoPage({ roleOverride }) {
                         </td>
                       </tr>
                     );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
           <Pagination
             page={loginPage}
             totalItems={filteredLogins.length}

@@ -162,6 +162,7 @@
 .layout-btc {
   display: flex;
   min-height: 100vh;
+  overflow-x: clip;
 }
 
 .sidebar {
@@ -483,25 +484,54 @@
 
 @media (max-width: 1320px) {
   .navbar {
-    padding: 0 16px;
-    gap: 10px;
+    padding: 0 14px;
+    gap: 8px;
+  }
+  .navbar-brand {
+    font-size: 20px;
+    gap: 8px;
+  }
+  .navbar-brand-logo {
+    width: 34px;
+    height: 34px;
+  }
+  .navbar-brand-sub {
+    display: none;
   }
   .navbar-left {
-    gap: 10px;
+    gap: 8px;
+  }
+  .navbar-nav {
+    gap: 2px;
   }
   .navbar-nav a {
-    padding: 0 8px;
+    padding: 0 7px;
     font-size: 13px;
+  }
+  .navbar-user {
+    gap: 7px;
+  }
+  .navbar .kma-clock-pill {
+    padding: 4px 8px;
+    font-size: 11.5px;
+    gap: 4px;
   }
   .navbar-profile-link {
     padding: 4px 6px;
-    gap: 8px;
+    gap: 7px;
   }
-}
-
-@media (max-width: 1240px) {
-  .navbar-brand-sub {
-    display: none;
+  .navbar-profile-info {
+    max-width: 120px;
+    overflow: hidden;
+  }
+  .navbar-profile-info > div {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .navbar-user .btn-sm {
+    padding: 5px 10px;
+    font-size: 12.5px;
   }
 }
 
@@ -744,6 +774,7 @@
 
   /* Filter Tabs horizontal scroll with no wrapping */
   .filter-tabs {
+    max-width: 100%;
     overflow-x: auto;
     flex-wrap: nowrap;
     -webkit-overflow-scrolling: touch;
@@ -753,6 +784,8 @@
 
   .filter-tab {
     flex-shrink: 0;
+    padding: 7px 12px;
+    font-size: 12.5px;
   }
 
   /* Event card image height */
@@ -764,6 +797,60 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 12px;
+  }
+}
+
+/* ---- Topbar Responsive Title & Student Mobile Drawer Logout ---- */
+.topbar-title-desktop {
+  display: inline;
+}
+
+.topbar-title-mobile {
+  display: none;
+}
+
+.student-drawer-logout {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .topbar-title-desktop {
+    display: none;
+  }
+
+  .topbar-title-mobile {
+    display: inline;
+  }
+
+  .student-topbar-logout {
+    display: none !important;
+  }
+
+  .student-drawer-logout {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 8px;
+    width: 100%;
+    margin-top: 4px;
+    padding: 10px 12px;
+    border-top: 1px solid var(--color-border-rose);
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: var(--color-error);
+    font-size: 15px;
+    font-weight: 700;
+    text-align: left;
+  }
+
+  .student-drawer-logout:hover {
+    background-color: var(--color-error-bg);
+    color: var(--color-error-dark);
+  }
+
+  .btc-topbar {
+    padding: 10px 12px;
+    gap: 8px;
   }
 }
 

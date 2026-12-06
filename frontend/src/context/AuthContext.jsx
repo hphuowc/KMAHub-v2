@@ -282,6 +282,9 @@ export function AuthProvider({ children }) {
   }, []);
 
   const logout = useCallback(() => {
+    if (getActiveStorage()?.getItem(K.TOKEN)) {
+      KmaApi.post('/auth/logout', {}).catch(() => {});
+    }
     clearProtectedImageCache();
     clearAuthStorage();
     setUser(readStoredUser());

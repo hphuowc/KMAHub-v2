@@ -38,18 +38,9 @@ const AdminSystemPage = lazy(() => import('../pages/admin/SystemPage.jsx'));
 
 function RouteLoader() {
   return (
-    <div
-      style={{
-        minHeight: '50vh',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        color: 'var(--color-text-muted)',
-        fontSize: 14,
-        fontWeight: 600,
-      }}
-    >
-      Đang tải giao diện...
+    <div className="kma-route-loader" role="status" aria-live="polite">
+      <span className="kma-route-spinner" aria-hidden="true" />
+      <span>Đang tải...</span>
     </div>
   );
 }

@@ -27,8 +27,20 @@ function attachGracefulProxyError(proxy) {
   });
 }
 
+function devCspPlugin() {
+  const devConnectOrigins =
+    'http://localhost:* ws://localhost:* http://127.0.0.1:* ws://127.0.0.1:* wss://*.trycloudflare.com https://*.trycloudflare.com';
+  return {
+    name: 'kma-dev-csp',
+    apply: 'serve',
+    transformIndexHtml(html) {
+      return html.replace(/connect-src\s+'self'/, `connect-src 'self' ${devConnectOrigins}`);
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: useHttps ? [react(), basicSsl()] : [react()],
+  plugins: useHttps ? [react(), devCspPlugin(), basicSsl()] : [react(), devCspPlugin()],
   optimizeDeps: {
     exclude: ['maplibre-gl'],
   },

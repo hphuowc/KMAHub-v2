@@ -74,42 +74,34 @@ export default function DashboardPage() {
               Xem toàn bộ nhật ký →
             </Link>
           </div>
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-            <table>
-              <thead>
-                <tr>
-                  <th>Thời gian</th>
-                  <th>Người thực hiện</th>
-                  <th>Hành động</th>
-                  <th>Đối tượng</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
+          {loading ? (
+            <div className="kma-table-empty">Đang tải nhật ký hệ thống...</div>
+          ) : recentLogs.length === 0 ? (
+            <div className="kma-table-empty">Chưa có nhật ký thao tác nào.</div>
+          ) : (
+            <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+              <table>
+                <thead>
                   <tr>
-                    <td colSpan={4} style={{ textAlign: 'center', padding: 28, color: 'var(--color-text-muted)' }}>
-                      Đang tải nhật ký hệ thống...
-                    </td>
+                    <th>Thời gian</th>
+                    <th>Người thực hiện</th>
+                    <th>Hành động</th>
+                    <th>Đối tượng</th>
                   </tr>
-                ) : recentLogs.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} style={{ textAlign: 'center', padding: 28, color: 'var(--color-text-muted)' }}>
-                      Chưa có nhật ký thao tác nào.
-                    </td>
-                  </tr>
-                ) : (
-                  recentLogs.map((l) => (
+                </thead>
+                <tbody>
+                  {recentLogs.map((l) => (
                     <tr key={l.id}>
                       <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>{formatDateTimeVN(l.created_at)}</td>
                       <td style={{ fontWeight: 600 }}>{formatMetaSeparator(l.actor_label)}</td>
                       <td style={{ color: 'var(--color-primary)', fontWeight: 600 }}>{formatMetaSeparator(l.action)}</td>
                       <td>{formatMetaSeparator(l.target)}</td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
 
         <div className="card">
@@ -118,13 +110,16 @@ export default function DashboardPage() {
           </div>
           <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <Link to="/admin/events" className="btn btn-outline btn-block btn-sm">
-              Giám sát &amp; Hậu kiểm sự kiện
+              Giám sát sự kiện
             </Link>
             <Link to="/admin/users" className="btn btn-outline btn-block btn-sm">
               Quản lý tài khoản &amp; Phân quyền
             </Link>
             <Link to="/admin/system" className="btn btn-outline btn-block btn-sm">
-              Cấu hình AI &amp; Ảnh khuôn mặt SV
+              Cấu hình hệ thống
+            </Link>
+            <Link to="/admin/system#student-faces" className="btn btn-outline btn-block btn-sm">
+              Quản lý ảnh khuôn mặt sinh viên
             </Link>
             <Link to="/admin/locations" className="btn btn-outline btn-block btn-sm">
               Quản lý Địa điểm &amp; Tọa độ GPS

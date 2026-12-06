@@ -108,10 +108,10 @@ export default function CategoriesPage() {
     try {
       if (editingId) {
         await KmaApi.put(`/admin/categories/${editingId}`, payload);
-        toast.success('Đã cập nhật danh mục sự kiện vào CSDL.');
+        toast.success('Đã cập nhật danh mục sự kiện vào hệ thống.');
       } else {
         await KmaApi.post('/admin/categories', payload);
-        toast.success('Đã thêm danh mục sự kiện mới vào CSDL.');
+        toast.success('Đã thêm danh mục sự kiện mới vào hệ thống.');
       }
       setModalOpen(false);
       await loadCategories();
@@ -125,7 +125,7 @@ export default function CategoriesPage() {
   const handleDelete = async (c) => {
     const ok = await confirm({
       title: 'Xóa danh mục sự kiện',
-      message: `Bạn có chắc chắn muốn xóa danh mục "${c.name}" (${c.code}) khỏi CSDL?`,
+      message: `Bạn có chắc chắn muốn xóa danh mục "${c.name}" (${c.code}) khỏi hệ thống?`,
       confirmText: 'Xóa danh mục',
       danger: true,
     });
@@ -180,33 +180,25 @@ export default function CategoriesPage() {
       </div>
 
       <div className="card">
-        <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-          <table className="admin-compact-table">
-            <thead>
-              <tr>
-                <th>Mã danh mục</th>
-                <th>Tên danh mục &amp; Mô tả</th>
-                <th>Khung ĐRL</th>
-                <th>Sự kiện</th>
-                <th>Trạng thái</th>
-                <th style={{ textAlign: 'right' }}>Thao tác</th>
-              </tr>
-            </thead>
-            <tbody>
-              {loading ? (
+        {loading ? (
+          <div className="kma-table-empty">Đang tải danh mục sự kiện...</div>
+        ) : categories.length === 0 ? (
+          <div className="kma-table-empty">Chưa có danh mục sự kiện nào trong hệ thống.</div>
+        ) : (
+          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+            <table className="admin-compact-table">
+              <thead>
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Đang tải danh mục sự kiện...
-                  </td>
+                  <th>Mã danh mục</th>
+                  <th>Tên danh mục &amp; Mô tả</th>
+                  <th>Khung ĐRL</th>
+                  <th>Sự kiện</th>
+                  <th>Trạng thái</th>
+                  <th style={{ textAlign: 'right' }}>Thao tác</th>
                 </tr>
-              ) : categories.length === 0 ? (
-                <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>
-                    Chưa có danh mục sự kiện nào trong hệ thống.
-                  </td>
-                </tr>
-              ) : (
-                categories.map((c) => {
+              </thead>
+              <tbody>
+                {categories.map((c) => {
                   const drlLabel =
                     c.min_drl === c.max_drl ? `+${c.min_drl} ĐRL` : `+${c.min_drl} đến +${c.max_drl} ĐRL`;
                   const inUse = (c.event_count || 0) > 0;
@@ -256,11 +248,11 @@ export default function CategoriesPage() {
                       </td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       <Modal
