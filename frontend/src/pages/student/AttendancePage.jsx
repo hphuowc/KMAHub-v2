@@ -877,7 +877,7 @@ export default function AttendancePage() {
           className="notice"
           style={{
             marginBottom: 20,
-            borderLeftColor: 'var(--color-error)',
+            borderColor: '#FECACA',
             background: '#fef2f2',
           }}
         >
@@ -896,7 +896,7 @@ export default function AttendancePage() {
           className="notice"
           style={{
             marginBottom: 20,
-            borderLeftColor: 'var(--color-error)',
+            borderColor: '#FECACA',
             background: '#fef2f2',
           }}
         >
@@ -1412,12 +1412,12 @@ export default function AttendancePage() {
           className="notice"
           style={{
             marginBottom: 20,
-            borderLeftColor:
+            borderColor:
               doneState.kind === 'VALID'
-                ? 'var(--color-success)'
+                ? 'var(--color-success-border)'
                 : doneState.kind === 'RETRY' || doneState.kind === 'INVALID'
-                ? 'var(--color-error)'
-                : 'var(--color-warning)',
+                ? '#FECACA'
+                : '#FDE68A',
             background:
               doneState.kind === 'VALID'
                 ? 'var(--color-success-bg)'

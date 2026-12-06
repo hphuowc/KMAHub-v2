@@ -334,7 +334,7 @@ export default function MakeupPage() {
                 className="notice"
                 style={{
                   marginBottom: 18,
-                  borderLeftColor: makeupWindow.allowed ? 'var(--color-success)' : 'var(--color-error)',
+                  borderColor: makeupWindow.allowed ? 'var(--color-success-border)' : '#FECACA',
                   background: makeupWindow.allowed ? 'var(--color-success-bg)' : 'var(--color-error-bg)',
                 }}
               >

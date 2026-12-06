@@ -82,7 +82,7 @@ const ADMIN_NAV_ITEMS = [
   },
   {
     to: '/admin/system',
-    label: 'Cấu hình AI & Hệ thống',
+    label: 'Cấu hình hệ thống',
     icon: (
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
         <circle cx="12" cy="12" r="3" />
@@ -106,7 +106,7 @@ export default function AdminLayout() {
       profileAvatar="AD"
       displayName={displayName}
       displaySub={displaySub}
-      topbarTitleDesktop="HỆ THỐNG QUẢN TRỊ KMA HUB"
+      topbarTitleDesktop="Quản trị hệ thống · KMA Hub"
       topbarTitleMobile="Quản trị KMA Hub"
     />
   );

@@ -273,7 +273,7 @@ export default function KioskQrPage() {
       ) : (
         <>
           {pollWarning && (
-            <div className="notice" style={{ borderLeftColor: 'var(--color-warning)', background: 'var(--color-warning-bg)' }}>
+            <div className="notice" style={{ borderColor: '#FDE68A', background: 'var(--color-warning-bg)' }}>
               <div className="notice-title" style={{ color: 'var(--color-warning)' }}>Cảnh báo đồng bộ Kiosk QR</div>
               <p>{pollWarning}</p>
             </div>

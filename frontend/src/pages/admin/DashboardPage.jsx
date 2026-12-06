@@ -31,9 +31,9 @@ export default function DashboardPage() {
 
   return (
     <>
-      <div style={{ marginBottom: 24 }}>
-        <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', margin: 0 }}>
-          Bảng điều khiển Quản trị viên
+      <div style={{ marginBottom: 20 }}>
+        <h1 style={{ fontSize: 23, fontWeight: 700, color: 'var(--color-text-primary)', margin: 0 }}>
+          Tổng quan quản trị
         </h1>
       </div>
 
@@ -111,6 +111,9 @@ export default function DashboardPage() {
           <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <Link to="/admin/events" className="btn btn-outline btn-block btn-sm">
               Giám sát sự kiện
+            </Link>
+            <Link to="/admin/reports" className="btn btn-outline btn-block btn-sm">
+              Báo cáo &amp; Tổng hợp ĐRL
             </Link>
             <Link to="/admin/users" className="btn btn-outline btn-block btn-sm">
               Quản lý tài khoản &amp; Phân quyền

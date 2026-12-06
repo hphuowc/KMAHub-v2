@@ -9,10 +9,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 0 28px;
-  height: 64px;
+  padding: 0 24px;
+  height: 60px;
   background-color: var(--color-bg-white);
-  border-bottom: 1px solid var(--color-border-rose);
+  border-bottom: 1px solid var(--color-border);
   position: sticky;
   top: 0;
   z-index: 100;
@@ -23,25 +23,25 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 22px;
-  font-weight: 900;
+  font-size: 18px;
+  font-weight: 800;
   color: var(--color-primary);
   text-decoration: none;
-  letter-spacing: -0.5px;
+  letter-spacing: -0.02em;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 .navbar-brand-logo {
-  width: 38px;
-  height: 38px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   object-fit: contain;
   flex-shrink: 0;
 }
 
 .navbar-brand span {
-  color: var(--color-accent);
+  color: inherit;
 }
 
 .navbar-brand-sub {
@@ -59,7 +59,7 @@
   display: flex;
   align-items: center;
   gap: 14px;
-  height: 64px;
+  height: 60px;
   min-width: 0;
   flex-shrink: 0;
 }
@@ -68,7 +68,7 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 64px;
+  height: 60px;
   margin-right: auto;
   min-width: 0;
 }
@@ -77,13 +77,13 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 64px;
+  height: 60px;
   padding: 0 11px;
-  font-size: 14px;
-  font-weight: 700;
+  font-size: 13.5px;
+  font-weight: 600;
   line-height: 1;
   white-space: nowrap;
-  color: var(--color-text-muted);
+  color: var(--color-text-secondary);
   text-decoration: none;
   border-bottom: 2px solid transparent;
   box-sizing: border-box;
@@ -204,16 +204,16 @@
 }
 
 .sidebar-brand h2 {
-  font-size: 22px;
-  font-weight: 900;
+  font-size: 19px;
+  font-weight: 800;
   color: var(--color-text-white);
-  letter-spacing: -0.5px;
-  line-height: 1.15;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
   white-space: nowrap;
 }
 
 .sidebar-brand h2 span {
-  color: var(--color-gold);
+  color: inherit;
 }
 
 .sidebar-brand p {
@@ -259,9 +259,9 @@
 }
 
 .sidebar-link.active {
-  background-color: rgba(255, 255, 255, 0.14);
+  background-color: rgba(255, 255, 255, 0.16);
   color: var(--color-text-white);
-  border-left: 3px solid var(--color-gold);
+  font-weight: 700;
   box-shadow: none;
 }
 
@@ -364,9 +364,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 24px;
+  padding: 12px 24px;
   background-color: var(--color-bg-white);
-  border-bottom: 1px solid var(--color-border-rose);
+  border-bottom: 1px solid var(--color-border);
   position: sticky;
   top: 0;
   z-index: 40;
@@ -374,7 +374,7 @@
 }
 
 .btc-content {
-  padding: 24px;
+  padding: 20px 24px;
   flex: 1;
   min-width: 0;
   overflow-x: clip;

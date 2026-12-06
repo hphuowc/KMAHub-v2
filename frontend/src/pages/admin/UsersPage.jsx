@@ -882,7 +882,7 @@ export default function UsersPage() {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div
               className="notice"
-              style={{ margin: 0, borderLeftColor: 'var(--color-warning)', background: 'var(--color-warning-bg)' }}
+              style={{ margin: 0, borderColor: '#FDE68A', background: 'var(--color-warning-bg)' }}
             >
               <div className="notice-title" style={{ color: 'var(--color-warning)' }}>
                 Chỉ hiển thị 1 lần duy nhất

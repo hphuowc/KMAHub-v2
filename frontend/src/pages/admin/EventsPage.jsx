@@ -689,7 +689,7 @@ export default function EventsPage() {
               viên đăng ký | Đã điểm danh hợp lệ: {detailEvent.attended_count ?? 0} SV
             </div>
             {!detailEvent.can_delete && detailEvent.delete_block_reason && (
-              <div className="notice" style={{ borderLeftColor: 'var(--color-warning)' }}>
+              <div className="notice" style={{ borderColor: '#FDE68A', background: 'var(--color-warning-bg)' }}>
                 <div className="notice-title">Bảo vệ dữ liệu sự kiện</div>
                 <p>{formatMetaSeparator(detailEvent.delete_block_reason)}</p>
               </div>

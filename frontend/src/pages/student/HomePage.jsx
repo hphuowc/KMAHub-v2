@@ -178,7 +178,7 @@ export default function HomePage() {
     if (ev.status === 'ongoing') {
       return (
         <span className="badge badge-success" style={{ fontWeight: 700 }}>
-          ● Đang diễn ra
+          Đang diễn ra
         </span>
       );
     }
@@ -202,28 +202,23 @@ export default function HomePage() {
   const safeHomeBanner = resolvePublicBannerSrc(homeBannerUrl);
   const heroContent = (
     <div className="student-hero-content">
-      <h1 className="student-hero-title">
-        Cổng Sự kiện &amp; <span>Điểm danh</span>
-      </h1>
-      <div className="student-hero-headline">Học viện Kỹ thuật Mật mã</div>
-      <div className="student-hero-desc">
-        Đăng ký tham gia hoạt động sinh viên, xác thực điểm danh tại hội trường và theo dõi điểm rèn luyện theo học kỳ.
-      </div>
-      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 20 }}>
-        <span className="badge badge-success">● Đang diễn ra: {statusCounts.ongoing}</span>
-        <span className="badge badge-primary">Sắp diễn ra: {statusCounts.upcoming}</span>
-        <span className="badge badge-neutral">Tổng sự kiện: {statusCounts.all}</span>
+      <div className="student-hero-copy">
+        <div className="student-hero-headline">Học viện Kỹ thuật Mật mã</div>
+        <h1 className="student-hero-title">Sự kiện &amp; Điểm danh sinh viên</h1>
+        <div className="student-hero-desc">
+          Đăng ký tham gia hoạt động, điểm danh tại hội trường và theo dõi điểm rèn luyện theo học kỳ.
+        </div>
       </div>
       <div className="hero-actions">
-        <a href="#featured-events" className="btn btn-primary btn-lg">
-          Xem danh sách sự kiện
-        </a>
+        <Link to="/student/attendance" className="btn btn-primary">
+          Vào điểm danh
+        </Link>
         <Link
-          to="/student/attendance"
-          className="btn btn-outline btn-lg"
+          to="/student/my-events"
+          className="btn btn-outline"
           style={{ background: '#ffffff' }}
         >
-          Vào điểm danh ngay
+          Sự kiện của tôi
         </Link>
       </div>
     </div>
@@ -352,7 +347,7 @@ export default function HomePage() {
                       : undefined
                   }
                 >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
                     {renderStatusBadge(ev)}
                     <span
                       className="badge"
@@ -360,28 +355,11 @@ export default function HomePage() {
                         background: '#FEF3C7',
                         color: '#92400E',
                         fontWeight: 700,
-                        fontSize: 12,
                       }}
                     >
                       +{ev.drl_points ?? 0} ĐRL
                     </span>
                   </div>
-                  {!safeBanner && (
-                    <svg viewBox="0 0 300 50" fill="none" style={{ width: '100%' }}>
-                      <path
-                        d="M0 35 C 70 5, 180 50, 300 15"
-                        stroke="#E08A28"
-                        strokeWidth="3"
-                        opacity="0.7"
-                      />
-                      <path
-                        d="M0 45 C 100 15, 200 60, 300 25"
-                        stroke="#FFFFFF"
-                        strokeWidth="2"
-                        opacity="0.3"
-                      />
-                    </svg>
-                  )}
                 </div>
 
                 <div className="event-card-body">
@@ -485,7 +463,7 @@ export default function HomePage() {
                           {busy ? 'Đang xử lý...' : 'Hủy đăng ký'}
                         </button>
                       ) : (
-                        <span className="badge badge-success">✓ Đã đăng ký</span>
+                        <span className="badge badge-success">Đã đăng ký</span>
                       )
                     ) : (
                       <button

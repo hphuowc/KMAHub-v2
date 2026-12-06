@@ -391,7 +391,7 @@ export default function EventCreatePage() {
           className="notice"
           style={{
             marginBottom: 20,
-            borderLeftColor: 'var(--color-error)',
+            borderColor: '#FECACA',
             background: '#fef2f2',
           }}
         >

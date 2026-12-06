@@ -81,10 +81,8 @@ export default function LoginPage() {
             <img src="/images/kma-logo.png" alt="Logo Học viện Kỹ thuật Mật mã" />
           </div>
           <div className="auth-academy-name">Học viện Kỹ thuật Mật mã</div>
-          <div className="auth-brand-title">
-            KMA <span>Hub</span>
-          </div>
-          <p className="auth-brand-tagline">Cổng quản lý sự kiện và điểm danh trực tuyến</p>
+          <div className="auth-brand-title">KMA Hub</div>
+          <p className="auth-brand-tagline">Hệ thống quản lý sự kiện và điểm danh sinh viên</p>
           <div className="auth-banner-footer">© Học viện Kỹ thuật Mật mã</div>
         </div>
 
@@ -216,21 +214,21 @@ export default function LoginPage() {
       <Modal
         open={forgotOpen}
         onClose={() => setForgotOpen(false)}
-        title="Hướng dẫn cấp lại mật khẩu"
-        subtitle="Phòng Đào tạo & Công nghệ thông tin — Học viện KMA"
-        maxWidth={460}
+        title="Cấp lại mật khẩu"
+        subtitle="Phòng Đào tạo · Học viện Kỹ thuật Mật mã"
+        maxWidth={440}
         footer={
           <button
             type="button"
             className="btn btn-primary btn-sm"
             onClick={() => setForgotOpen(false)}
           >
-            Đã hiểu
+            Đóng
           </button>
         }
       >
-        <p style={{ fontSize: 14, color: 'var(--color-text-secondary)', lineHeight: 1.65, marginBottom: 12 }}>
-          Vì lý do bảo mật tài khoản nội bộ, hệ thống <strong>KMA Hub</strong> không hỗ trợ tự đặt lại mật khẩu trực tuyến.
+        <p style={{ fontSize: 13.5, color: 'var(--color-text-secondary)', lineHeight: 1.6, marginBottom: 12 }}>
+          Hệ thống không hỗ trợ tự đặt lại mật khẩu trực tuyến. Vui lòng liên hệ theo đúng đối tượng:
         </p>
         <div
           style={{

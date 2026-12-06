@@ -99,7 +99,7 @@ export default function BtcLayout() {
       profileAvatar="BTC"
       displayName={displayName}
       displaySub={displaySub}
-      topbarTitleDesktop="BAN TỔ CHỨC SỰ KIỆN KMA HUB"
+      topbarTitleDesktop="Ban Tổ Chức sự kiện · KMA Hub"
       topbarTitleMobile="Ban Tổ Chức"
     />
   );

@@ -210,18 +210,18 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
                   }}
                 />
                 <div style={{ position: 'relative', zIndex: 2, maxWidth: 560 }}>
-                  <div style={{ fontSize: 28, fontWeight: 800, lineHeight: 1.15, marginBottom: 8 }}>
-                    KMA <span style={{ color: 'var(--color-gold)' }}>Hub</span>
+                  <div style={{ fontSize: 12, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'rgba(255,255,255,0.82)', marginBottom: 4 }}>
+                    Học viện Kỹ thuật Mật mã
                   </div>
-                  <div style={{ fontSize: 17, fontWeight: 700, color: 'rgba(255,255,255,0.96)', marginBottom: 8 }}>
-                    Cổng Sự kiện &amp; Điểm danh Sinh viên
+                  <div style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.25, marginBottom: 6 }}>
+                    Sự kiện &amp; Điểm danh sinh viên
                   </div>
-                  <div style={{ fontSize: 13.5, color: 'rgba(255,255,255,0.86)', lineHeight: 1.55, marginBottom: 16 }}>
-                    Theo dõi lịch sự kiện, đăng ký tham gia và điểm danh trực tuyến tại Học viện Kỹ thuật Mật mã.
+                  <div style={{ fontSize: 13, color: 'rgba(255,255,255,0.86)', lineHeight: 1.55, marginBottom: 14 }}>
+                    Đăng ký tham gia hoạt động, điểm danh tại hội trường và theo dõi điểm rèn luyện theo học kỳ.
                   </div>
                   <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                     <span className="btn btn-primary btn-sm" style={{ pointerEvents: 'none' }}>
-                      Xem danh sách sự kiện
+                      Vào điểm danh
                     </span>
                     <span
                       className="btn btn-outline btn-sm"
@@ -230,7 +230,7 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
                         background: '#ffffff',
                       }}
                     >
-                      Vào điểm danh ngay
+                      Sự kiện của tôi
                     </span>
                   </div>
                 </div>
@@ -240,26 +240,26 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
             <div
               style={{
                 position: 'relative',
-                borderRadius: 'var(--radius-xl)',
-                padding: '28px 32px',
-                background: 'var(--color-bg-rose)',
-                border: '1px solid var(--color-border-rose)',
+                borderRadius: 'var(--radius-lg)',
+                padding: '20px 24px',
+                background: '#ffffff',
+                border: '1px solid var(--color-border)',
                 overflow: 'hidden',
               }}
             >
               <div style={{ position: 'relative', zIndex: 2, maxWidth: 560 }}>
-                <div style={{ fontSize: 28, fontWeight: 800, lineHeight: 1.15, color: 'var(--color-primary)', marginBottom: 8 }}>
-                  KMA <span style={{ color: 'var(--color-accent)' }}>Hub</span>
+                <div style={{ fontSize: 12, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--color-primary)', marginBottom: 4 }}>
+                  Học viện Kỹ thuật Mật mã
                 </div>
-                <div style={{ fontSize: 17, fontWeight: 700, color: 'var(--color-text-primary)', marginBottom: 8 }}>
-                  Cổng Sự kiện &amp; Điểm danh Sinh viên
+                <div style={{ fontSize: 20, fontWeight: 700, lineHeight: 1.3, color: 'var(--color-text-primary)', marginBottom: 6 }}>
+                  Sự kiện &amp; Điểm danh sinh viên
                 </div>
-                <div style={{ fontSize: 13.5, color: 'var(--color-text-secondary)', lineHeight: 1.55, marginBottom: 16 }}>
-                  Theo dõi lịch sự kiện, đăng ký tham gia và điểm danh trực tuyến tại Học viện Kỹ thuật Mật mã.
+                <div style={{ fontSize: 13, color: 'var(--color-text-secondary)', lineHeight: 1.55, marginBottom: 14 }}>
+                  Đăng ký tham gia hoạt động, điểm danh tại hội trường và theo dõi điểm rèn luyện theo học kỳ.
                 </div>
                 <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                   <span className="btn btn-primary btn-sm" style={{ pointerEvents: 'none' }}>
-                    Xem danh sách sự kiện
+                    Vào điểm danh
                   </span>
                   <span
                     className="btn btn-outline btn-sm"
@@ -268,7 +268,7 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
                       background: '#ffffff',
                     }}
                   >
-                    Vào điểm danh ngay
+                    Sự kiện của tôi
                   </span>
                 </div>
               </div>

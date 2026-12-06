@@ -224,7 +224,7 @@ export default function AuditLogsPage() {
 
       {((viewMode === 'audit' && logs.length >= 1000) ||
         (viewMode === 'logins' && loginRows.length >= 1000)) && (
-        <div className="notice" style={{ marginBottom: 16, borderLeftColor: 'var(--color-info)' }}>
+        <div className="notice" style={{ marginBottom: 16 }}>
           <div className="notice-title">Giới hạn hiển thị 1.000 bản ghi gần nhất</div>
           <p>
             Hệ thống đang tải tối đa 1.000 bản ghi mới nhất để đảm bảo hiệu năng trình duyệt. Hãy sử dụng bộ lọc hoặc Xuất CSV cho phạm vi hiện tại.

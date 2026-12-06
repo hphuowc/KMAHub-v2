@@ -34,7 +34,7 @@ export default function StudentLayout() {
               className="navbar-brand-logo"
             />
             <div>
-              KMA <span>Hub</span>
+              KMA Hub
               <div className="navbar-brand-sub">Học viện Kỹ thuật Mật mã</div>
             </div>
           </Link>

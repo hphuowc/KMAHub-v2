@@ -197,7 +197,7 @@ export default function UserImportModal({ open, onClose, onImported }) {
                 className="notice"
                 style={{
                   margin: 0,
-                  borderLeftColor: 'var(--color-warning)',
+                  borderColor: '#FDE68A',
                   background: 'var(--color-warning-bg)',
                   display: 'flex',
                   justifyContent: 'space-between',

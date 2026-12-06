@@ -222,12 +222,6 @@ export default function EventDetailPage() {
             : undefined
         }
       >
-        {!safeBanner && (
-          <svg className="banner-bg-shape" viewBox="0 0 800 280" fill="none">
-            <path d="M0 180 C 250 80, 500 260, 800 120" stroke="#FFFFFF" strokeWidth="4" />
-            <path d="M0 220 C 300 140, 600 300, 800 180" stroke="#E08A28" strokeWidth="6" />
-          </svg>
-        )}
         <div className="event-cover-content">
           <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
             <span className="badge badge-warning" style={{ background: 'var(--color-accent)', color: '#FFFFFF' }}>
@@ -243,19 +237,19 @@ export default function EventDetailPage() {
               }`}
             >
               {ev.status === 'ongoing'
-                ? '● Đang diễn ra'
+                ? 'Đang diễn ra'
                 : ev.status === 'ended'
                 ? 'Đã kết thúc'
                 : 'Sắp diễn ra'}
             </span>
             <span
               className="badge"
-              style={{ background: '#FEF3C7', color: '#92400E', fontWeight: 700, fontSize: 13 }}
+              style={{ background: '#FEF3C7', color: '#92400E', fontWeight: 700 }}
             >
-              +{ev.drl_points ?? 0} Điểm Rèn Luyện
+              +{ev.drl_points ?? 0} ĐRL
             </span>
           </div>
-          <h1 style={{ color: '#FFFFFF', fontSize: 30, marginBottom: 8 }}>{ev.title}</h1>
+          <h1 style={{ color: '#FFFFFF', fontSize: 26, marginBottom: 6 }}>{ev.title}</h1>
           <div style={{ fontSize: 14, color: 'rgba(255, 255, 255, 0.88)' }}>
             Đơn vị tổ chức: {ev.organizer_name || 'Ban Tổ Chức Học viện Kỹ thuật Mật mã'}
             {ev.target_audience ? ` | Đối tượng: ${ev.target_audience}` : ''}
@@ -390,7 +384,7 @@ export default function EventDetailPage() {
                 </p>
                 {hasActiveManualPhase && activePhaseText && (
                   <div style={{ marginTop: 8 }}>
-                    <span className="badge badge-success">● BTC đang mở phiên: {activePhaseText}</span>
+                    <span className="badge badge-success">BTC đang mở phiên: {activePhaseText}</span>
                   </div>
                 )}
               </div>
@@ -407,7 +401,7 @@ export default function EventDetailPage() {
                 ) : isRegistered ? (
                   <>
                     <div className="badge badge-success" style={{ justifyContent: 'center', padding: '8px 12px' }}>
-                      ✓ Bạn đã đăng ký sự kiện này
+                      Bạn đã đăng ký sự kiện này
                     </div>
                     {canCancelReg && (
                       <button

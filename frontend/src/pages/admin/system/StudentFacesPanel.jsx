@@ -445,8 +445,6 @@ export default function StudentFacesPanel() {
             3. Quản lý ảnh khuôn mặt sinh viên
           </h3>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            <span className="badge badge-success">Đã có ảnh: {enrolledCount}</span>
-            <span className="badge badge-warning">Chưa có ảnh: {missingCount}</span>
             <button type="button" className="btn btn-primary btn-sm" onClick={openBulkFaceModal}>
               + Nhập ảnh hàng loạt (&lt;MSSV&gt;)
             </button>

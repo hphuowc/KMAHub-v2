@@ -176,29 +176,30 @@ export default function DashboardPage() {
         {activeEvent && (
           <div className="card">
             <div className="card-header">
-              <h3 style={{ fontSize: 16, margin: 0 }}>Sự kiện tâm điểm</h3>
+              <h3 style={{ fontSize: 16, margin: 0 }}>
+                {activeEvent.status === 'ongoing' ? 'Sự kiện đang diễn ra' : 'Sự kiện gần nhất'}
+              </h3>
             </div>
             <div className="card-body">
               <div
                 style={{
-                  background: 'var(--color-sidebar)',
-                  borderBottom: '3px solid var(--color-gold)',
-                  height: 110,
+                  background: 'var(--color-bg-muted)',
+                  border: '1px solid var(--color-border)',
                   borderRadius: 'var(--radius-md)',
                   marginBottom: 14,
-                  padding: 14,
+                  padding: '12px 14px',
                   display: 'flex',
-                  flexDirection: 'column',
+                  alignItems: 'center',
                   justifyContent: 'space-between',
-                  color: '#FFFFFF',
+                  gap: 10,
                 }}
               >
-                <span className="badge badge-warning" style={{ alignSelf: 'flex-start' }}>
-                  +{activeEvent.drl_points ?? 0} ĐRL
-                </span>
-                <div style={{ fontSize: 13, opacity: 0.9 }}>{activeEvent.location_name}</div>
+                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--color-text-secondary)' }}>
+                  {activeEvent.location_name}
+                </div>
+                <span className="badge badge-warning">+{activeEvent.drl_points ?? 0} ĐRL</span>
               </div>
-              <h4 style={{ fontSize: 16, marginBottom: 6 }}>{activeEvent.title}</h4>
+              <h4 style={{ fontSize: 15.5, marginBottom: 6 }}>{activeEvent.title}</h4>
               <div style={{ fontSize: 13, color: 'var(--color-text-muted)', marginBottom: 14 }}>
                 {formatEventTimeRange(activeEvent.start_time, activeEvent.end_time)} |{' '}
                 {activeEvent.current_seats ?? 0}/{activeEvent.max_seats ?? 0} SV đăng ký
@@ -211,7 +212,7 @@ export default function DashboardPage() {
                   Quản lý phiên điểm danh
                 </Link>
                 <Link to="/btc/reports" className="btn btn-outline btn-block btn-sm">
-                  Xem báo cáo chuyên sâu
+                  Xem thống kê &amp; ĐRL
                 </Link>
               </div>
             </div>

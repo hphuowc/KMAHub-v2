@@ -40,9 +40,7 @@ export default function DashboardSidebarLayout({
             className="sidebar-brand-logo"
           />
           <div>
-            <h2>
-              KMA <span>Hub</span>
-            </h2>
+            <h2>KMA Hub</h2>
             <p>Học viện Kỹ thuật Mật mã</p>
           </div>
         </div>
@@ -135,9 +133,8 @@ export default function DashboardSidebarLayout({
             <div
               style={{
                 fontSize: 14,
-                fontWeight: 800,
-                color: 'var(--color-primary)',
-                letterSpacing: '0.4px',
+                fontWeight: 700,
+                color: 'var(--color-text-primary)',
                 display: 'flex',
                 alignItems: 'center',
                 gap: 8,
@@ -147,16 +144,6 @@ export default function DashboardSidebarLayout({
                 textOverflow: 'ellipsis',
               }}
             >
-              <span
-                style={{
-                  display: 'inline-block',
-                  width: 9,
-                  height: 9,
-                  borderRadius: '50%',
-                  background: 'var(--color-accent)',
-                  flexShrink: 0,
-                }}
-              />
               <span className="topbar-title-desktop" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                 {topbarTitleDesktop}
               </span>

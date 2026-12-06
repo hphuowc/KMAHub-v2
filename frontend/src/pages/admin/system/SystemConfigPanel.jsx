@@ -137,7 +137,8 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
               className="notice"
               style={{
                 margin: 0,
-                borderLeftColor: 'var(--color-error)',
+                borderColor: '#FECACA',
+                background: 'var(--color-error-bg)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',

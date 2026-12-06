@@ -270,7 +270,7 @@ export default function AccountInfoPage({ roleOverride }) {
             className="notice"
             style={{
               marginBottom: 20,
-              borderLeftColor: 'var(--color-warning)',
+              borderColor: '#FDE68A',
               background: 'var(--color-warning-bg)',
               display: 'flex',
               justifyContent: 'space-between',
