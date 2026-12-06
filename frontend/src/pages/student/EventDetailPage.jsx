@@ -199,7 +199,7 @@ export default function EventDetailPage() {
   const activePhaseText = phaseLabelVN(ev.manual_phase, '');
 
   return (
-    <div style={{ maxWidth: 1180, margin: '0 auto' }}>
+    <div style={{ width: '100%' }}>
       <div style={{ marginBottom: 12, fontSize: 13, color: 'var(--color-text-muted)' }}>
         <Link to="/student/home">Trang chủ</Link>
         {fromMyEvents && (

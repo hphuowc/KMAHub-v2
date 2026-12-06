@@ -226,24 +226,40 @@
 }
 
 /* ============================================================================
- * 2. Student Home Page
+ * 2. Student Home Page (Option B: Full-Bleed Hero + Docked 3-Stat Strip + Wide 3-Col Grid)
  * ============================================================================ */
+.student-home-hero-band {
+  width: 100vw;
+  margin-left: calc(50% - 50vw);
+  margin-top: -24px;
+  margin-bottom: 28px;
+}
+
 .student-hero {
   background: linear-gradient(130deg, #6E1115 0%, #9B1B1E 100%);
-  border-radius: var(--radius-lg);
-  padding: 56px 48px;
-  margin: 0 0 28px 0;
+  border-radius: 0;
+  padding: 0;
+  margin: 0;
   position: relative;
   overflow: hidden;
-  border: 1px solid #6E1115;
-  box-shadow: var(--shadow-md);
+  border: none;
+  box-shadow: none;
   color: #ffffff;
+}
+
+.student-hero-inner {
+  width: 100%;
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 56px 28px;
+  position: relative;
+  z-index: 2;
 }
 
 .student-hero::after {
   content: '';
   position: absolute;
-  right: 48px;
+  right: max(48px, calc((100vw - 1400px) / 2 + 48px));
   top: 50%;
   transform: translateY(-50%);
   width: 240px;
@@ -263,13 +279,13 @@
 }
 
 .student-hero-content {
-  max-width: 620px;
+  max-width: 660px;
   position: relative;
   z-index: 2;
 }
 
 .student-hero-copy {
-  max-width: 620px;
+  max-width: 660px;
 }
 
 .student-hero-title {
@@ -338,11 +354,11 @@
 
 .student-hero-with-image {
   position: relative;
-  border-radius: var(--radius-lg);
-  padding: 56px 48px;
-  margin: 0 0 28px 0;
+  border-radius: 0;
+  padding: 0;
+  margin: 0;
   overflow: hidden;
-  border: 1px solid var(--color-border);
+  border: none;
   background-color: var(--color-sidebar);
   background-size: cover;
   background-position: center;
@@ -385,12 +401,12 @@
 
 .student-hero-image-only {
   position: relative;
-  border-radius: var(--radius-lg);
-  margin: 0 0 28px 0;
+  border-radius: 0;
+  margin: 0;
   overflow: hidden;
-  border: 1px solid var(--color-border);
+  border: none;
   background-color: var(--color-bg-muted);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
 }
 
 .student-hero-image-only img {
@@ -400,9 +416,100 @@
   display: block;
 }
 
+/* Docked 3-item Quick-Stats Strip directly beneath the Hero Banner */
+.student-quick-bar {
+  background: var(--color-bg-white);
+  border-bottom: 1px solid var(--color-border);
+  box-shadow: var(--shadow-sm);
+}
+
+.student-quick-bar-inner {
+  width: 100%;
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 0 28px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.student-quick-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 15px 22px;
+  border-right: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.student-quick-item:first-child {
+  padding-left: 0;
+}
+
+.student-quick-item:last-child {
+  padding-right: 0;
+  border-right: none;
+}
+
+.student-quick-item-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.student-quick-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+  margin-bottom: 3px;
+}
+
+.student-quick-value {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--color-text-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.student-quick-sub {
+  font-size: 12.5px;
+  color: var(--color-text-secondary);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 960px) {
+  .student-quick-bar-inner {
+    grid-template-columns: 1fr;
+    padding: 0 16px;
+  }
+  .student-quick-item {
+    padding: 12px 0;
+    border-right: none;
+    border-bottom: 1px solid var(--color-border);
+  }
+  .student-quick-item:last-child {
+    border-bottom: none;
+  }
+}
+
 @media (max-width: 768px) {
-  .student-hero-with-image {
-    padding: 32px 24px;
+  .student-home-hero-band {
+    margin-top: -16px;
+    margin-bottom: 22px;
+  }
+  .student-hero-inner {
+    padding: 32px 16px;
+  }
+  .student-hero::after {
+    display: none;
+  }
+  .student-hero-title {
+    font-size: 26px;
   }
 }
 
@@ -430,43 +537,26 @@
 
 .student-events-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
-  gap: 20px;
-}
-
-.student-home-aside {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  position: sticky;
-  top: 76px;
-}
-
-.student-aside-event-item {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 12px 0;
-  border-bottom: 1px solid var(--color-border);
-}
-
-.student-aside-event-item:first-child {
-  padding-top: 0;
-}
-
-.student-aside-event-item:last-child {
-  padding-bottom: 0;
-  border-bottom: none;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 22px;
 }
 
 @media (max-width: 1023px) {
-  .student-home-aside {
-    position: static;
+  .student-events-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+  }
+}
+
+@media (max-width: 640px) {
+  .student-events-grid {
+    grid-template-columns: 1fr;
+    gap: 16px;
   }
 }
 
 .custom-card-header {
-  height: 112px;
+  height: 132px;
   position: relative;
   padding: 14px 16px;
   display: flex;
@@ -486,19 +576,6 @@
 
 .header-maroon {
   background-color: #5E0E12;
-}
-
-@media (max-width: 768px) {
-  .student-hero {
-    padding: 28px 20px;
-    margin: 14px 0 24px 0;
-  }
-  .student-hero::after {
-    display: none;
-  }
-  .student-hero-title {
-    font-size: 26px;
-  }
 }
 
 /* ============================================================================
