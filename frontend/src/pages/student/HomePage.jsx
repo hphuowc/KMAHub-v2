@@ -210,14 +210,10 @@ export default function HomePage() {
         </div>
       </div>
       <div className="hero-actions">
-        <Link to="/student/attendance" className="btn btn-primary">
+        <Link to="/student/attendance" className="btn btn-hero-light">
           Vào điểm danh
         </Link>
-        <Link
-          to="/student/my-events"
-          className="btn btn-outline"
-          style={{ background: '#ffffff' }}
-        >
+        <Link to="/student/my-events" className="btn btn-hero-ghost">
           Sự kiện của tôi
         </Link>
       </div>
@@ -270,33 +266,25 @@ export default function HomePage() {
         </div>
       </div>
 
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          gap: 12,
-          flexWrap: 'wrap',
-          marginBottom: 16,
-        }}
-      >
-        <div className="filter-scroll filter-tabs" id="eventStatusTabs" style={{ marginBottom: 0 }}>
-          {[
-            { key: 'all', label: `Tất cả (${statusCounts.all})` },
-            { key: 'ongoing', label: `Đang diễn ra (${statusCounts.ongoing})` },
-            { key: 'upcoming', label: `Sắp diễn ra (${statusCounts.upcoming})` },
-            { key: 'ended', label: `Đã kết thúc (${statusCounts.ended})` },
-          ].map((st) => (
-            <button
-              key={st.key}
-              type="button"
-              className={`filter-tab${statusFilter === st.key ? ' active' : ''}`}
-              onClick={() => setStatusFilter(st.key)}
-            >
-              {st.label}
-            </button>
-          ))}
-        </div>
+      <div className="kma-status-tabs" id="eventStatusTabs" role="tablist" aria-label="Trạng thái sự kiện">
+        {[
+          { key: 'all', label: 'Tất cả', count: statusCounts.all },
+          { key: 'ongoing', label: 'Đang diễn ra', count: statusCounts.ongoing },
+          { key: 'upcoming', label: 'Sắp diễn ra', count: statusCounts.upcoming },
+          { key: 'ended', label: 'Đã kết thúc', count: statusCounts.ended },
+        ].map((st) => (
+          <button
+            key={st.key}
+            type="button"
+            role="tab"
+            aria-selected={statusFilter === st.key}
+            className={`kma-status-tab${statusFilter === st.key ? ' active' : ''}`}
+            onClick={() => setStatusFilter(st.key)}
+          >
+            {st.label}
+            <span className="kma-status-tab-count">{st.count}</span>
+          </button>
+        ))}
       </div>
 
       <div className="filter-scroll filter-tabs" id="eventFilterTabs">

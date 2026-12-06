@@ -37,7 +37,7 @@
 }
 
 .auth-banner {
-  background: var(--color-sidebar);
+  background: linear-gradient(155deg, #6E1115 0%, #8E181C 100%);
   color: #ffffff;
   padding: 40px 34px;
   display: flex;
@@ -229,14 +229,37 @@
  * 2. Student Home Page
  * ============================================================================ */
 .student-hero {
-  background-color: #ffffff;
+  background: linear-gradient(130deg, #6E1115 0%, #9B1B1E 100%);
   border-radius: var(--radius-lg);
   padding: 56px 48px;
-  margin: 20px 0 36px 0;
+  margin: 20px 0 32px 0;
   position: relative;
   overflow: hidden;
-  border: 1px solid var(--color-border);
-  box-shadow: var(--shadow-sm);
+  border: 1px solid #6E1115;
+  box-shadow: var(--shadow-md);
+  color: #ffffff;
+}
+
+.student-hero::after {
+  content: '';
+  position: absolute;
+  right: 48px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 240px;
+  height: 240px;
+  background-image: url('/images/kma-logo.png');
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: contain;
+  opacity: 0.09;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.student-hero-with-image::after,
+.student-hero-image-only::after {
+  display: none;
 }
 
 .student-hero-content {
@@ -250,11 +273,11 @@
 }
 
 .student-hero-title {
-  font-size: 38px;
-  font-weight: 800;
-  line-height: 1.18;
+  font-size: 36px;
+  font-weight: 700;
+  line-height: 1.2;
   margin-bottom: 10px;
-  color: var(--color-primary);
+  color: #ffffff;
 }
 
 .student-hero-title span {
@@ -262,17 +285,17 @@
 }
 
 .student-hero-headline {
-  font-size: 13px;
-  font-weight: 700;
+  font-size: 12.5px;
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--color-text-muted);
+  color: rgba(255, 255, 255, 0.78);
   margin-bottom: 10px;
 }
 
 .student-hero-desc {
   font-size: 15px;
-  color: var(--color-text-secondary);
+  color: rgba(255, 255, 255, 0.88);
   line-height: 1.6;
   margin-bottom: 24px;
 }
@@ -284,11 +307,40 @@
   flex-wrap: wrap;
 }
 
+.student-hero .btn-hero-light {
+  background-color: #ffffff;
+  color: var(--color-primary);
+  border-color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.14);
+}
+
+.student-hero .btn-hero-light:hover {
+  background-color: #faf8f6;
+  color: var(--color-primary-hover);
+  border-color: #faf8f6;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.22);
+}
+
+.student-hero .btn-hero-ghost {
+  background-color: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.42);
+  box-shadow: none;
+}
+
+.student-hero .btn-hero-ghost:hover {
+  background-color: rgba(255, 255, 255, 0.2);
+  border-color: rgba(255, 255, 255, 0.72);
+  color: #ffffff;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.16);
+}
+
 .student-hero-with-image {
   position: relative;
   border-radius: var(--radius-lg);
   padding: 56px 48px;
-  margin: 20px 0 36px 0;
+  margin: 20px 0 32px 0;
   overflow: hidden;
   border: 1px solid var(--color-border);
   background-color: var(--color-sidebar);
@@ -403,6 +455,9 @@
   .student-hero {
     padding: 28px 20px;
     margin: 14px 0 24px 0;
+  }
+  .student-hero::after {
+    display: none;
   }
   .student-hero-title {
     font-size: 26px;

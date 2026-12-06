@@ -220,14 +220,24 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
                     Đăng ký tham gia hoạt động, điểm danh tại hội trường và theo dõi điểm rèn luyện theo học kỳ.
                   </div>
                   <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                    <span className="btn btn-primary btn-sm" style={{ pointerEvents: 'none' }}>
-                      Vào điểm danh
-                    </span>
                     <span
-                      className="btn btn-outline btn-sm"
+                      className="btn btn-sm"
                       style={{
                         pointerEvents: 'none',
                         background: '#ffffff',
+                        color: 'var(--color-primary)',
+                        borderColor: '#ffffff',
+                      }}
+                    >
+                      Vào điểm danh
+                    </span>
+                    <span
+                      className="btn btn-sm"
+                      style={{
+                        pointerEvents: 'none',
+                        background: 'rgba(255,255,255,0.1)',
+                        color: '#ffffff',
+                        borderColor: 'rgba(255,255,255,0.45)',
                       }}
                     >
                       Sự kiện của tôi
@@ -241,31 +251,42 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
               style={{
                 position: 'relative',
                 borderRadius: 'var(--radius-lg)',
-                padding: '20px 24px',
-                background: '#ffffff',
-                border: '1px solid var(--color-border)',
+                padding: '28px 32px',
+                background: 'linear-gradient(130deg, #6E1115 0%, #9B1B1E 100%)',
+                border: '1px solid #6E1115',
+                color: '#ffffff',
                 overflow: 'hidden',
               }}
             >
               <div style={{ position: 'relative', zIndex: 2, maxWidth: 560 }}>
-                <div style={{ fontSize: 12, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--color-primary)', marginBottom: 4 }}>
+                <div style={{ fontSize: 12, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.06em', color: 'rgba(255,255,255,0.78)', marginBottom: 4 }}>
                   Học viện Kỹ thuật Mật mã
                 </div>
-                <div style={{ fontSize: 20, fontWeight: 700, lineHeight: 1.3, color: 'var(--color-text-primary)', marginBottom: 6 }}>
+                <div style={{ fontSize: 22, fontWeight: 700, lineHeight: 1.25, color: '#ffffff', marginBottom: 6 }}>
                   Sự kiện &amp; Điểm danh sinh viên
                 </div>
-                <div style={{ fontSize: 13, color: 'var(--color-text-secondary)', lineHeight: 1.55, marginBottom: 14 }}>
+                <div style={{ fontSize: 13, color: 'rgba(255,255,255,0.86)', lineHeight: 1.55, marginBottom: 16 }}>
                   Đăng ký tham gia hoạt động, điểm danh tại hội trường và theo dõi điểm rèn luyện theo học kỳ.
                 </div>
                 <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                  <span className="btn btn-primary btn-sm" style={{ pointerEvents: 'none' }}>
-                    Vào điểm danh
-                  </span>
                   <span
-                    className="btn btn-outline btn-sm"
+                    className="btn btn-sm"
                     style={{
                       pointerEvents: 'none',
                       background: '#ffffff',
+                      color: 'var(--color-primary)',
+                      borderColor: '#ffffff',
+                    }}
+                  >
+                    Vào điểm danh
+                  </span>
+                  <span
+                    className="btn btn-sm"
+                    style={{
+                      pointerEvents: 'none',
+                      background: 'rgba(255,255,255,0.1)',
+                      color: '#ffffff',
+                      borderColor: 'rgba(255,255,255,0.45)',
                     }}
                   >
                     Sự kiện của tôi
