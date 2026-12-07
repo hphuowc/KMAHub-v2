@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import {
   formatEventTimeRange,
+  formatShortDate,
   getEventHeaderClass,
   resolvePublicBannerSrc,
   deriveSemester,
@@ -16,6 +17,20 @@ import { useAuth } from '../../context/AuthContext.jsx';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
+
+const INITIAL_VISIBLE_COUNT = 9;
+const SKELETON_PLACEHOLDERS = [0, 1, 2, 3, 4, 5];
+
+function parseStartMs(iso) {
+  const ts = iso ? Date.parse(iso) : NaN;
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+function getEventPriorityRank(ev) {
+  if (ev.status === 'ongoing' || (isManualPhaseActive(ev) && ev.is_registered)) return 0;
+  if (ev.status === 'upcoming') return 1;
+  return 2;
+}
 
 export default function HomePage() {
   const { user } = useAuth();
@@ -34,44 +49,48 @@ export default function HomePage() {
   const [activeCategory, setActiveCategory] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
+  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_COUNT);
   const [modalEventTitle, setModalEventTitle] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
 
-  const loadData = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
-    try {
-      const [evRes, catRes, summaryRes] = await Promise.all([
-        KmaApi.get('/events'),
-        KmaApi.get('/events/meta/catalog').catch(() => null),
-        KmaApi.get('/attendance/my-summary').catch(() => null),
-      ]);
-      if (Array.isArray(evRes)) {
-        setEvents(evRes);
-      }
-      if (Array.isArray(summaryRes)) {
-        setSummaryItems(summaryRes);
-      }
-      if (catRes) {
-        if (Array.isArray(catRes.categories)) {
-          setCategories(catRes.categories);
+  const loadData = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const [evRes, catRes, summaryRes] = await Promise.all([
+          KmaApi.get('/events'),
+          KmaApi.get('/events/meta/catalog').catch(() => null),
+          KmaApi.get('/attendance/my-summary').catch(() => null),
+        ]);
+        if (Array.isArray(evRes)) {
+          setEvents(evRes);
         }
-        if (catRes.hk1_start_month && catRes.hk1_end_month) {
-          setSemesterBounds({
-            hk1Start: Number(catRes.hk1_start_month),
-            hk1End: Number(catRes.hk1_end_month),
-          });
+        if (Array.isArray(summaryRes)) {
+          setSummaryItems(summaryRes);
         }
-        setHomeBannerUrl(catRes.home_banner_url || '');
-        setHomeBannerMode(catRes.home_banner_mode || 'overlay');
+        if (catRes) {
+          if (Array.isArray(catRes.categories)) {
+            setCategories(catRes.categories);
+          }
+          if (catRes.hk1_start_month && catRes.hk1_end_month) {
+            setSemesterBounds({
+              hk1Start: Number(catRes.hk1_start_month),
+              hk1End: Number(catRes.hk1_end_month),
+            });
+          }
+          setHomeBannerUrl(catRes.home_banner_url || '');
+          setHomeBannerMode(catRes.home_banner_mode || 'overlay');
+        }
+      } catch (err) {
+        if (!silent) {
+          toast.error(err.message || 'Không thể tải danh sách sự kiện từ máy chủ.');
+        }
+      } finally {
+        if (!silent) setLoading(false);
       }
-    } catch (err) {
-      if (!silent) {
-        toast.error(err.message || 'Không thể tải danh sách sự kiện từ máy chủ.');
-      }
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, [toast]);
+    },
+    [toast]
+  );
 
   useEffect(() => {
     document.title = 'Trang chủ — KMA Hub';
@@ -104,16 +123,47 @@ export default function HomePage() {
 
   const visibleEvents = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return events.filter((ev) => {
+    const filtered = events.filter((ev) => {
       const catOk = activeCategory === 'all' || String(ev.category_id) === activeCategory;
       const statusOk = statusFilter === 'all' || ev.status === statusFilter;
       const searchOk =
         !q ||
         (ev.title || '').toLowerCase().includes(q) ||
-        (ev.location_name || '').toLowerCase().includes(q);
+        (ev.location_name || '').toLowerCase().includes(q) ||
+        (ev.category_name || '').toLowerCase().includes(q);
       return catOk && statusOk && searchOk;
     });
+    return filtered.sort((a, b) => {
+      const rankDiff = getEventPriorityRank(a) - getEventPriorityRank(b);
+      if (rankDiff !== 0) return rankDiff;
+      const ta = parseStartMs(a.start_time);
+      const tb = parseStartMs(b.start_time);
+      // Ended events show most recent first; ongoing/upcoming show nearest first
+      if (a.status === 'ended' && b.status === 'ended') {
+        return tb - ta;
+      }
+      return ta - tb;
+    });
   }, [events, activeCategory, statusFilter, searchTerm]);
+
+  useEffect(() => {
+    setVisibleCount(INITIAL_VISIBLE_COUNT);
+  }, [activeCategory, statusFilter, searchTerm]);
+
+  const hasActiveFilters =
+    statusFilter !== 'all' || activeCategory !== 'all' || searchTerm.trim().length > 0;
+
+  const handleResetFilters = () => {
+    setStatusFilter('all');
+    setActiveCategory('all');
+    setSearchTerm('');
+  };
+
+  const pagedEvents = useMemo(
+    () => visibleEvents.slice(0, visibleCount),
+    [visibleEvents, visibleCount]
+  );
+  const remainingCount = Math.max(0, visibleEvents.length - pagedEvents.length);
 
   const drlSnapshot = useMemo(() => {
     const currentSem = deriveSemester(
@@ -145,7 +195,11 @@ export default function HomePage() {
   const upcomingRegistered = useMemo(() => {
     return events
       .filter((ev) => ev.is_registered && ev.status !== 'ended')
-      .slice(0, 3);
+      .sort((a, b) => {
+        const rankDiff = getEventPriorityRank(a) - getEventPriorityRank(b);
+        if (rankDiff !== 0) return rankDiff;
+        return parseStartMs(a.start_time) - parseStartMs(b.start_time);
+      });
   }, [events]);
 
   const handleStudentCheckin = (ev) => {
@@ -169,7 +223,8 @@ export default function HomePage() {
             ? {
                 ...item,
                 is_registered: true,
-                current_seats: typeof nextSeats === 'number' ? nextSeats : (item.current_seats ?? 0) + 1,
+                current_seats:
+                  typeof nextSeats === 'number' ? nextSeats : (item.current_seats ?? 0) + 1,
               }
             : item
         )
@@ -209,7 +264,9 @@ export default function HomePage() {
                 ...item,
                 is_registered: false,
                 current_seats:
-                  typeof nextSeats === 'number' ? nextSeats : Math.max(0, (item.current_seats ?? 0) - 1),
+                  typeof nextSeats === 'number'
+                    ? nextSeats
+                    : Math.max(0, (item.current_seats ?? 0) - 1),
               }
             : item
         )
@@ -264,7 +321,7 @@ export default function HomePage() {
           <div className="student-hero-headline">Học viện Kỹ thuật Mật mã</div>
           <h1 className="student-hero-title">Sự kiện &amp; Điểm danh sinh viên</h1>
           <div className="student-hero-desc">
-            Đăng ký tham gia hoạt động, điểm danh tại hội trường và theo dõi điểm rèn luyện theo học kỳ.
+            Đăng ký tham gia hoạt động, điểm danh sự kiện và theo dõi điểm rèn luyện theo học kỳ.
           </div>
         </div>
         <div className="hero-actions">
@@ -304,7 +361,9 @@ export default function HomePage() {
                 <div className="student-quick-label">Điểm rèn luyện · {drlSnapshot.currentSem}</div>
                 <div className="student-quick-value">
                   <span style={{ color: 'var(--color-primary)' }}>+{drlSnapshot.semDrl} ĐRL</span>
-                  <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--color-text-muted)' }}>
+                  <span
+                    style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--color-text-muted)' }}
+                  >
                     ({drlSnapshot.semCompleted} sự kiện · Tổng +{drlSnapshot.totalDrl})
                   </span>
                 </div>
@@ -314,15 +373,19 @@ export default function HomePage() {
               </Link>
             </div>
 
-            <div className="student-quick-item">
+            <div className={`student-quick-item${nearestCanAttend ? ' student-quick-item-live' : ''}`}>
               <div className="student-quick-item-main">
-                <div className="student-quick-label">Sự kiện sắp tham gia</div>
+                <div className="student-quick-label">
+                  {nearestCanAttend ? 'Đang mở điểm danh' : 'Sự kiện sắp tham gia'}
+                </div>
                 <div className="student-quick-value">
-                  {upcomingRegistered.length > 0
+                  {nearestCanAttend
+                    ? nearestEvent.title
+                    : upcomingRegistered.length > 0
                     ? `${upcomingRegistered.length} sự kiện đã đăng ký`
                     : 'Chưa có lịch sắp tới'}
                 </div>
-                {nearestEvent && (
+                {nearestEvent && !nearestCanAttend && (
                   <div className="student-quick-sub" title={nearestEvent.title}>
                     Gần nhất: {nearestEvent.title}
                   </div>
@@ -335,7 +398,7 @@ export default function HomePage() {
                   style={{ flexShrink: 0 }}
                   onClick={() => handleStudentCheckin(nearestEvent)}
                 >
-                  Điểm danh
+                  Điểm danh ngay
                 </button>
               ) : (
                 <Link to="/student/my-events" className="action-link" style={{ flexShrink: 0 }}>
@@ -346,34 +409,58 @@ export default function HomePage() {
 
             <div className="student-quick-item">
               <div className="student-quick-item-main">
-                <div className="student-quick-label">Xác minh khuôn mặt &amp; Hồ sơ</div>
+                <div className="student-quick-label">Xác minh khuôn mặt</div>
                 <div className="student-quick-value">
-                  <span className={`badge ${user.hasFaceProfile ? 'badge-success' : 'badge-warning'}`}>
+                  <span
+                    className={`badge ${user.hasFaceProfile ? 'badge-success' : 'badge-warning'}`}
+                  >
                     {user.hasFaceProfile ? 'Đã xác minh' : 'Chưa cập nhật'}
                   </span>
                 </div>
+                {!user.hasFaceProfile && (
+                  <div className="student-quick-sub">Cần có ảnh xác minh trước khi điểm danh</div>
+                )}
               </div>
-              <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexShrink: 0 }}>
-                <Link to="/student/makeup" className="action-link">
-                  Điểm danh bù
-                </Link>
-                <Link to="/student/account" className="action-link">
-                  Hồ sơ →
-                </Link>
-              </div>
+              <Link to="/student/account" className="action-link" style={{ flexShrink: 0 }}>
+                Hồ sơ →
+              </Link>
             </div>
           </div>
         </div>
       </section>
 
-      <div id="featured-events" className="section-title-wrap">
-        <h2 className="section-title" style={{ margin: 0 }}>Danh sách sự kiện</h2>
+      <div id="featured-events" className="student-events-toolbar">
+        <div
+          className="kma-status-tabs"
+          id="eventStatusTabs"
+          role="tablist"
+          aria-label="Trạng thái sự kiện"
+        >
+          {[
+            { key: 'all', label: 'Tất cả', count: statusCounts.all },
+            { key: 'ongoing', label: 'Đang diễn ra', count: statusCounts.ongoing },
+            { key: 'upcoming', label: 'Sắp diễn ra', count: statusCounts.upcoming },
+            { key: 'ended', label: 'Đã kết thúc', count: statusCounts.ended },
+          ].map((st) => (
+            <button
+              key={st.key}
+              type="button"
+              role="tab"
+              aria-selected={statusFilter === st.key}
+              className={`kma-status-tab${statusFilter === st.key ? ' active' : ''}`}
+              onClick={() => setStatusFilter(st.key)}
+            >
+              {st.label}
+              <span className="kma-status-tab-count">{st.count}</span>
+            </button>
+          ))}
+        </div>
 
-        <div className="search-bar" style={{ minWidth: 0, flex: '1 1 260px', maxWidth: 360 }}>
+        <div className="search-bar">
           <span className="search-icon" aria-hidden="true">
             <svg
-              width="16"
-              height="16"
+              width="15"
+              height="15"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -388,32 +475,11 @@ export default function HomePage() {
           <input
             type="text"
             id="eventSearch"
-            placeholder="Tìm kiếm sự kiện, địa điểm"
+            placeholder="Tìm sự kiện, địa điểm, danh mục..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
           />
         </div>
-      </div>
-
-      <div className="kma-status-tabs" id="eventStatusTabs" role="tablist" aria-label="Trạng thái sự kiện">
-        {[
-          { key: 'all', label: 'Tất cả', count: statusCounts.all },
-          { key: 'ongoing', label: 'Đang diễn ra', count: statusCounts.ongoing },
-          { key: 'upcoming', label: 'Sắp diễn ra', count: statusCounts.upcoming },
-          { key: 'ended', label: 'Đã kết thúc', count: statusCounts.ended },
-        ].map((st) => (
-          <button
-            key={st.key}
-            type="button"
-            role="tab"
-            aria-selected={statusFilter === st.key}
-            className={`kma-status-tab${statusFilter === st.key ? ' active' : ''}`}
-            onClick={() => setStatusFilter(st.key)}
-          >
-            {st.label}
-            <span className="kma-status-tab-count">{st.count}</span>
-          </button>
-        ))}
       </div>
 
       <div className="filter-scroll filter-tabs" id="eventFilterTabs">
@@ -430,174 +496,261 @@ export default function HomePage() {
       </div>
 
       {loading ? (
-        <div className="card">
-          <div className="card-body" style={{ textAlign: 'center', padding: 40, color: 'var(--color-text-muted)' }}>
-            Đang tải danh sách sự kiện từ hệ thống...
-          </div>
+        <div className="student-events-grid" aria-busy="true" aria-label="Đang tải danh sách sự kiện">
+          {SKELETON_PLACEHOLDERS.map((idx) => (
+            <div key={idx} className="event-card event-card-skeleton">
+              <div className="kma-skel-header" />
+              <div className="event-card-body">
+                <div className="kma-skel-block" style={{ height: 18, width: '82%', marginBottom: 10 }} />
+                <div className="kma-skel-block" style={{ height: 14, width: '60%', marginBottom: 14 }} />
+                <div className="kma-skel-block" style={{ height: 13, width: '72%', marginBottom: 8 }} />
+                <div className="kma-skel-block" style={{ height: 13, width: '58%', marginBottom: 12 }} />
+                <div className="kma-skel-block" style={{ height: 5, width: '100%' }} />
+              </div>
+              <div className="event-card-footer" style={{ padding: '12px 16px' }}>
+                <div className="kma-skel-block" style={{ height: 30, width: 72 }} />
+                <div className="kma-skel-block" style={{ height: 30, width: 88 }} />
+              </div>
+            </div>
+          ))}
         </div>
       ) : visibleEvents.length === 0 ? (
         <div className="card">
-          <div className="card-body" style={{ textAlign: 'center', padding: 40, color: 'var(--color-text-muted)' }}>
-            {events.length === 0
-              ? 'Hiện chưa có sự kiện nào đang mở đăng ký.'
-              : 'Không tìm thấy sự kiện nào khớp với bộ lọc hiện tại.'}
+          <div
+            className="card-body"
+            style={{ textAlign: 'center', padding: 40, color: 'var(--color-text-muted)' }}
+          >
+            <div style={{ marginBottom: hasActiveFilters ? 14 : 0 }}>
+              {events.length === 0
+                ? 'Hiện chưa có sự kiện nào đang mở đăng ký.'
+                : 'Không tìm thấy sự kiện nào khớp với bộ lọc hiện tại.'}
+            </div>
+            {hasActiveFilters && (
+              <button type="button" className="btn btn-outline btn-sm" onClick={handleResetFilters}>
+                Đặt lại bộ lọc
+              </button>
+            )}
           </div>
         </div>
       ) : (
-        <div className="student-events-grid" id="eventsGrid">
-          {visibleEvents.map((ev) => {
-            const isRegistered = Boolean(ev.is_registered);
-            const busy = busyEventIds.has(ev.id);
-            const safeBanner = resolvePublicBannerSrc(ev.banner_url);
+        <>
+          <div className="student-events-grid" id="eventsGrid">
+            {pagedEvents.map((ev) => {
+              const isRegistered = Boolean(ev.is_registered);
+              const busy = busyEventIds.has(ev.id);
+              const safeBanner = resolvePublicBannerSrc(ev.banner_url);
+              const curSeats = Number(ev.current_seats) || 0;
+              const maxSeats = Number(ev.max_seats) || 0;
+              const fillPct = maxSeats > 0 ? Math.min(100, Math.round((curSeats / maxSeats) * 100)) : 0;
+              const isFull = maxSeats > 0 && curSeats >= maxSeats;
+              const isAlmostFull = !isFull && maxSeats > 0 && fillPct >= 85;
 
-            return (
-              <div key={ev.id} className="event-card card-hover" data-category={ev.category_slug}>
-                <div
-                  className={`custom-card-header ${getEventHeaderClass(ev)}`}
-                  style={
-                    safeBanner
-                      ? {
-                          backgroundImage: `linear-gradient(180deg, rgba(24,24,27,0.45), rgba(122,20,24,0.75)), url("${safeBanner}")`,
-                          backgroundSize: 'cover',
-                          backgroundPosition: 'center',
-                        }
-                      : undefined
-                  }
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                    {renderStatusBadge(ev)}
-                    <span
-                      className="badge"
+              return (
+                <div key={ev.id} className="event-card card-hover" data-category={ev.category_slug}>
+                  <div
+                    className={`custom-card-header ${getEventHeaderClass(ev)}${
+                      safeBanner ? '' : ' custom-card-header-compact'
+                    }`}
+                    style={
+                      safeBanner
+                        ? {
+                            backgroundImage: `linear-gradient(180deg, rgba(24,24,27,0.45), rgba(122,20,24,0.75)), url("${safeBanner}")`,
+                            backgroundSize: 'cover',
+                            backgroundPosition: 'center',
+                          }
+                        : undefined
+                    }
+                  >
+                    <div
                       style={{
-                        background: '#FEF3C7',
-                        color: '#92400E',
-                        fontWeight: 700,
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'flex-start',
+                        gap: 8,
                       }}
                     >
-                      +{ev.drl_points ?? 0} ĐRL
-                    </span>
-                  </div>
-                </div>
-
-                <div className="event-card-body">
-                  <Link
-                    to={`/student/events/${encodeURIComponent(ev.id)}`}
-                    style={{ textDecoration: 'none', color: 'inherit' }}
-                  >
-                    <h3 className="event-card-title">{ev.title}</h3>
-                  </Link>
-                  <div className="event-card-meta">
-                    <svg
-                      width="14"
-                      height="14"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
-                      <line x1="16" y1="2" x2="16" y2="6" />
-                      <line x1="8" y1="2" x2="8" y2="6" />
-                      <line x1="3" y1="10" x2="21" y2="10" />
-                    </svg>
-                    <span>{formatEventTimeRange(ev.start_time, ev.end_time)}</span>
-                  </div>
-                  <div className="event-card-meta">
-                    <svg
-                      width="14"
-                      height="14"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" />
-                      <circle cx="12" cy="10" r="3" />
-                    </svg>
-                    <span>{ev.location_name || 'Học viện KMA'}</span>
-                  </div>
-                  <div className="event-card-meta">
-                    <svg
-                      width="14"
-                      height="14"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    >
-                      <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-                      <circle cx="9" cy="7" r="4" />
-                    </svg>
-                    <span>
-                      {ev.current_seats ?? 0} / {ev.max_seats ?? 0} đã đăng ký
-                    </span>
-                  </div>
-                </div>
-
-                <div
-                  className="event-card-footer"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    padding: '12px 16px',
-                  }}
-                >
-                  <Link
-                    to={`/student/events/${encodeURIComponent(ev.id)}`}
-                    className="btn btn-outline btn-sm"
-                    style={{ whiteSpace: 'nowrap' }}
-                  >
-                    Chi tiết
-                  </Link>
-
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    {ev.status === 'ongoing' || (isManualPhaseActive(ev) && isRegistered) ? (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => handleStudentCheckin(ev)}
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {renderStatusBadge(ev)}
+                        {isRegistered && ev.status !== 'ended' && (
+                          <span
+                            className="badge"
+                            style={{
+                              background: 'rgba(255, 255, 255, 0.94)',
+                              color: 'var(--color-success)',
+                              fontWeight: 700,
+                            }}
+                          >
+                            Đã đăng ký
+                          </span>
+                        )}
+                      </div>
+                      <span
+                        className="badge"
+                        style={{
+                          background: '#FEF3C7',
+                          color: '#92400E',
+                          fontWeight: 700,
+                        }}
                       >
-                        Điểm danh ngay
-                      </button>
-                    ) : ev.status === 'ended' ? (
-                      <span className="badge badge-neutral">Đã kết thúc</span>
-                    ) : isRegistered ? (
-                      canCancelRegistration(ev) ? (
-                        <button
-                          type="button"
-                          className="btn btn-danger btn-sm"
-                          disabled={busy}
-                          onClick={() => handleCancelRegister(ev)}
-                        >
-                          {busy ? 'Đang xử lý...' : 'Hủy đăng ký'}
-                        </button>
-                      ) : (
-                        <span className="badge badge-success">Đã đăng ký</span>
-                      )
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        disabled={busy || !ev.registration_open}
-                        onClick={() => handleStudentRegister(ev)}
-                      >
-                        {busy ? 'Đang xử lý...' : !ev.registration_open ? 'Đã đóng ĐK' : 'Đăng ký'}
-                      </button>
+                        +{ev.drl_points ?? 0} ĐRL
+                      </span>
+                    </div>
+
+                    {!safeBanner && (
+                      <div className="card-header-submeta">
+                        <span className="card-header-submeta-cat">
+                          {ev.category_name || 'Hoạt động sinh viên'}
+                        </span>
+                        <span style={{ flexShrink: 0 }}>{formatShortDate(ev.start_time)}</span>
+                      </div>
                     )}
                   </div>
+
+                  <div className="event-card-body">
+                    <Link
+                      to={`/student/events/${encodeURIComponent(ev.id)}`}
+                      style={{ textDecoration: 'none', color: 'inherit' }}
+                    >
+                      <h3 className="event-card-title" title={ev.title}>
+                        {ev.title}
+                      </h3>
+                    </Link>
+                    <div className="event-card-meta">
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+                        <line x1="16" y1="2" x2="16" y2="6" />
+                        <line x1="8" y1="2" x2="8" y2="6" />
+                        <line x1="3" y1="10" x2="21" y2="10" />
+                      </svg>
+                      <span>{formatEventTimeRange(ev.start_time, ev.end_time)}</span>
+                    </div>
+                    <div className="event-card-meta">
+                      <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" />
+                        <circle cx="12" cy="10" r="3" />
+                      </svg>
+                      <span>{ev.location_name || 'Học viện KMA'}</span>
+                    </div>
+
+                    <div className="event-seat-progress">
+                      <div className="event-seat-row">
+                        <span>
+                          {curSeats} / {maxSeats} chỗ
+                        </span>
+                        {isFull ? (
+                          <span style={{ color: 'var(--color-error)', fontWeight: 600 }}>Đã đủ chỗ</span>
+                        ) : isAlmostFull ? (
+                          <span style={{ color: 'var(--color-warning)', fontWeight: 600 }}>Sắp hết chỗ</span>
+                        ) : (
+                          <span>{fillPct}%</span>
+                        )}
+                      </div>
+                      <div className="event-seat-bar">
+                        <div
+                          className={`event-seat-fill${
+                            isFull ? ' is-full' : isAlmostFull ? ' is-warn' : ''
+                          }`}
+                          style={{ width: `${fillPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    className="event-card-footer"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      padding: '12px 16px',
+                    }}
+                  >
+                    <Link
+                      to={`/student/events/${encodeURIComponent(ev.id)}`}
+                      className="btn btn-outline btn-sm"
+                      style={{ whiteSpace: 'nowrap' }}
+                    >
+                      Chi tiết
+                    </Link>
+
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      {ev.status === 'ongoing' || (isManualPhaseActive(ev) && isRegistered) ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => handleStudentCheckin(ev)}
+                        >
+                          Điểm danh ngay
+                        </button>
+                      ) : ev.status === 'ended' ? (
+                        <span className="badge badge-neutral">Đã kết thúc</span>
+                      ) : isRegistered ? (
+                        canCancelRegistration(ev) ? (
+                          <button
+                            type="button"
+                            className="btn btn-danger btn-sm"
+                            disabled={busy}
+                            onClick={() => handleCancelRegister(ev)}
+                          >
+                            {busy ? 'Đang xử lý...' : 'Hủy đăng ký'}
+                          </button>
+                        ) : (
+                          <span className="badge badge-success">Đã đăng ký</span>
+                        )
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={busy || !ev.registration_open || isFull}
+                          onClick={() => handleStudentRegister(ev)}
+                        >
+                          {busy
+                            ? 'Đang xử lý...'
+                            : !ev.registration_open
+                            ? 'Đã đóng ĐK'
+                            : isFull
+                            ? 'Hết chỗ'
+                            : 'Đăng ký'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+
+          {remainingCount > 0 && (
+            <div className="student-load-more-wrap">
+              <button
+                type="button"
+                className="btn btn-outline"
+                onClick={() => setVisibleCount((prev) => prev + INITIAL_VISIBLE_COUNT)}
+              >
+                Xem thêm sự kiện (còn {remainingCount})
+              </button>
+            </div>
+          )}
+        </>
       )}
 
       <Modal
@@ -606,7 +759,11 @@ export default function HomePage() {
         title="Chưa đăng ký sự kiện"
         maxWidth={440}
         footer={
-          <button type="button" className="btn btn-primary btn-sm" onClick={() => setModalOpen(false)}>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => setModalOpen(false)}
+          >
             Đã hiểu
           </button>
         }
