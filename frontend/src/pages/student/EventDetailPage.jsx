@@ -28,7 +28,6 @@ export default function EventDetailPage() {
 
   const reqId = eventId || searchParams.get('event') || '';
   const [ev, setEv] = useState(null);
-  const [campusFloor, setCampusFloor] = useState(150);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
   const [busy, setBusy] = useState(false);
@@ -43,14 +42,8 @@ export default function EventDetailPage() {
     setLoading(true);
     setErrorMsg('');
     try {
-      const [data, cfg] = await Promise.all([
-        KmaApi.get(`/events/${encodeURIComponent(reqId)}`),
-        KmaApi.get('/attendance/window-config').catch(() => null),
-      ]);
+      const data = await KmaApi.get(`/events/${encodeURIComponent(reqId)}`);
       setEv(data);
-      if (cfg?.kiosk_campus_gps_radius_meters) {
-        setCampusFloor(Number(cfg.kiosk_campus_gps_radius_meters));
-      }
     } catch (err) {
       setEv(null);
       setErrorMsg(err.message || 'Không tìm thấy sự kiện yêu cầu.');
@@ -192,7 +185,6 @@ export default function EventDetailPage() {
   };
 
   const isKiosk = (ev.attendance_mode || 'kiosk_qr') === 'kiosk_qr';
-  const effectiveRadius = isKiosk ? Math.max(Number(ev.radius_meters || 50), campusFloor) : Number(ev.radius_meters || 50);
   const hasActiveManualPhase = isManualPhaseActive(ev);
   const canAttendNow = ev.status === 'ongoing' || (hasActiveManualPhase && isRegistered);
   const canCancelReg = canCancelRegistration(ev);
@@ -288,11 +280,6 @@ export default function EventDetailPage() {
               <div>
                 <div style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>Địa điểm</div>
                 <div style={{ fontWeight: 700, fontSize: 14 }}>{ev.location_name}</div>
-                <div style={{ fontSize: 12.5, color: 'var(--color-success)', fontWeight: 600 }}>
-                  {isKiosk
-                    ? `Kiosk QR + GPS khuôn viên: ≤ ${effectiveRadius}m`
-                    : `Bán kính GPS hợp lệ: ≤ ${effectiveRadius}m`}
-                </div>
               </div>
             </div>
           </div>
