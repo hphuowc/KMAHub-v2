@@ -685,8 +685,9 @@ async def verify_attendance(
             raw_cos_final = outcome.raw_cosine
             liveness_score_final = outcome.liveness_score
 
-            # AC-04: Hard INVALID rejection on final attempt for blatant spoofing / far GPS / <25% stranger face
-            is_hard_invalid = (not is_valid) and (attempt_num >= 3) and (
+            # AC-04 / SEC-02: Hard INVALID rejection whenever a non-valid submission reaches Final Commit
+            # (never allow far-GPS, strong passive spoof, or <25% stranger face into BTC PENDING_REVIEW on any attempt)
+            is_hard_invalid = (not is_valid) and (
                 (not gps_valid and distance_meters > allowed_radius * 2)
                 or (outcome.fas_score is not None and outcome.fas_score < 0.28)
                 or (

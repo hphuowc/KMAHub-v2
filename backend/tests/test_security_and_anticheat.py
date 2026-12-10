@@ -811,6 +811,62 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
                 },
             )
 
+    # ------------------------------------------------------------------
+    # SEC-01, SEC-03, SEC-04: Persistent JTI denylist, CIDR proxy matching & uniform alias rate limit
+    # ------------------------------------------------------------------
+    def test_sec01_sec03_sec04_persistent_denylist_cidr_and_canonical_enum(self):
+        import time
+        from types import SimpleNamespace
+        from app.core.config import settings
+        from app.models.models import RevokedToken
+        from app.services.login_history_service import extract_client_ip
+        from app.services.rate_limiter import is_jti_revoked, revoke_jti
+
+        # SEC-01: Revocation survives clearing in-memory cache (multi-worker / restart simulation)
+        test_jti = f"sec01_{uuid.uuid4().hex[:16]}"
+        try:
+            revoke_jti(test_jti, time.time() + 300)
+            self.assertTrue(is_jti_revoked(test_jti))
+            token_denylist.clear()
+            self.assertTrue(is_jti_revoked(test_jti))
+        finally:
+            self.db.query(RevokedToken).filter(RevokedToken.jti == test_jti).delete(
+                synchronize_session=False
+            )
+            self.db.commit()
+            token_denylist.clear()
+
+        # SEC-03: CIDR block in TRUSTED_PROXY_IPS matches Docker bridge peer IP
+        orig_proxies = list(settings.TRUSTED_PROXY_IPS)
+        try:
+            settings.TRUSTED_PROXY_IPS = ["172.16.0.0/12", "127.0.0.1"]
+            req_trusted = SimpleNamespace(
+                client=SimpleNamespace(host="172.18.0.5"),
+                headers={"x-forwarded-for": "203.0.113.42, 172.18.0.5"},
+            )
+            self.assertEqual(extract_client_ip(req_trusted), "203.0.113.42")
+
+            req_untrusted = SimpleNamespace(
+                client=SimpleNamespace(host="198.51.100.7"),
+                headers={"x-forwarded-for": "203.0.113.42"},
+            )
+            self.assertEqual(extract_client_ip(req_untrusted), "198.51.100.7")
+        finally:
+            settings.TRUSTED_PROXY_IPS = orig_proxies
+
+        # SEC-04: Non-existent institutional alias triggers same canonical 429 threshold before DB lookup
+        ghost_id = f"ghost_{self.tag}"
+        for _ in range(4):
+            r1 = self.client.post("/api/auth/login", json={"username": ghost_id, "password": "wrong"})
+            self.assertEqual(r1.status_code, 401)
+            r2 = self.client.post(
+                "/api/auth/login",
+                json={"username": f"{ghost_id}@actvn.edu.vn", "password": "wrong"},
+            )
+            self.assertEqual(r2.status_code, 401)
+        r_blocked = self.client.post("/api/auth/login", json={"username": ghost_id, "password": "wrong"})
+        self.assertEqual(r_blocked.status_code, 429)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

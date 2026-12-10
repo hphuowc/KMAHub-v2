@@ -543,7 +543,7 @@ export default function EventsPage() {
                           onChange={() => toggleSelectRow(ev.id)}
                         />
                       </td>
-                      <td style={{ maxWidth: 215, wordBreak: 'break-word' }}>
+                      <td style={{ maxWidth: 210, wordBreak: 'break-word' }}>
                         <div style={{ fontWeight: 700, lineHeight: 1.3 }}>{ev.title}</div>
                         <div style={{ fontSize: 11.5, color: 'var(--color-text-muted)', marginTop: 2 }}>
                           {ev.organizer_name || 'Ban Tổ Chức KMA'} | +{ev.drl_points ?? 0} ĐRL
@@ -554,10 +554,10 @@ export default function EventsPage() {
                           {formatEventTimeRange(ev.start_time, ev.end_time)}
                         </div>
                         <div style={{ fontSize: 11.5, color: 'var(--color-text-muted)', marginTop: 2 }}>
-                          {ev.location_name} (R={ev.radius_meters ?? 50}m)
+                          {ev.location_name}
                         </div>
                       </td>
-                      <td style={{ whiteSpace: 'nowrap', fontSize: 12.5 }}>
+                      <td style={{ whiteSpace: 'nowrap', fontSize: 12 }}>
                         <div>
                           ĐK: <strong>{ev.current_seats ?? 0}</strong>/{ev.max_seats ?? 0}
                         </div>
@@ -565,20 +565,20 @@ export default function EventsPage() {
                           Hợp lệ: {ev.attended_count ?? 0} SV
                         </div>
                       </td>
-                      <td style={{ whiteSpace: 'nowrap', minWidth: 108 }}>
+                      <td style={{ whiteSpace: 'nowrap' }}>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 4, alignItems: 'flex-start' }}>
                           <span className={`badge ${isLocked ? 'badge-error' : 'badge-success'}`}>
-                            {isLocked ? 'Tạm khóa' : 'Đang công khai'}
+                            {isLocked ? 'Tạm khóa' : 'Công khai'}
                           </span>
                           <span className={`badge ${statusBadge}`}>{statusLabel}</span>
                         </div>
                       </td>
-                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      <td style={{ textAlign: 'right' }}>
                         <div
                           style={{
                             display: 'inline-flex',
                             gap: 4,
-                            flexWrap: 'nowrap',
+                            flexWrap: 'wrap',
                             justifyContent: 'flex-end',
                             alignItems: 'center',
                           }}
@@ -588,8 +588,9 @@ export default function EventsPage() {
                               to={`/btc/events/${encodeURIComponent(ev.id)}/kiosk`}
                               className="btn btn-outline btn-sm"
                               style={compactBtn}
+                              title="Mở màn hình chiếu Kiosk QR"
                             >
-                              Màn hình QR
+                              QR
                             </Link>
                           )}
                           <button

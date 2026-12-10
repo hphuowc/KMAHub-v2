@@ -95,22 +95,69 @@ class SlidingWindowLimiter:
 
 class TokenDenylist:
     """
-    Thread-safe bounded in-memory denylist for revoked single-session JWT `jti` identifiers (F-02).
-    Entries auto-expire once past their JWT `exp` Unix timestamp.
+    Multi-worker and restart-safe denylist for revoked single-session JWT `jti` identifiers (F-02 / SEC-01).
+    Uses an in-memory fast cache backed by MySQL `revoked_tokens` so revocations survive worker boundaries and restarts.
     """
 
     def __init__(self, max_entries: int = 20000):
         self.max_entries = max(500, int(max_entries))
         self._lock = Lock()
         self._revoked: Dict[str, float] = {}
+        self._op_counter = 0
 
     def _prune_expired(self, now_unix: float) -> None:
         expired = [k for k, exp_ts in self._revoked.items() if exp_ts <= now_unix]
         for k in expired:
             self._revoked.pop(k, None)
 
+    def _persist_db_revoke(self, jti: str, expiry_unix: float) -> None:
+        from datetime import datetime, timezone
+        from ..core.database import SessionLocal
+        from ..models.models import RevokedToken
+
+        exp_dt = datetime.fromtimestamp(expiry_unix, tz=timezone.utc).replace(tzinfo=None)
+        now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+        db = SessionLocal()
+        try:
+            existing = db.query(RevokedToken).filter(RevokedToken.jti == jti).first()
+            if existing is None:
+                db.add(RevokedToken(jti=jti, expires_at=exp_dt))
+            else:
+                existing.expires_at = exp_dt
+            self._op_counter += 1
+            if self._op_counter % 50 == 0:
+                db.query(RevokedToken).filter(RevokedToken.expires_at <= now_dt).delete(
+                    synchronize_session=False
+                )
+            db.commit()
+        except Exception:
+            db.rollback()
+        finally:
+            db.close()
+
+    def _check_db_revoked(self, jti: str) -> Optional[float]:
+        from datetime import datetime, timezone
+        from ..core.database import SessionLocal
+        from ..models.models import RevokedToken
+
+        now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
+        db = SessionLocal()
+        try:
+            row = (
+                db.query(RevokedToken)
+                .filter(RevokedToken.jti == jti, RevokedToken.expires_at > now_dt)
+                .first()
+            )
+            if row is None:
+                return None
+            return row.expires_at.replace(tzinfo=timezone.utc).timestamp()
+        except Exception:
+            return None
+        finally:
+            db.close()
+
     def revoke(self, jti: Optional[str], exp_ts: Optional[Any]) -> None:
-        cleaned = (jti or "").strip()
+        cleaned = (jti or "").strip()[:64]
         if not cleaned:
             return
         now_unix = time.time()
@@ -130,19 +177,27 @@ class TokenDenylist:
                         self._revoked.pop(k, None)
             self._revoked[cleaned] = expiry
 
+        self._persist_db_revoke(cleaned, expiry)
+
     def is_revoked(self, jti: Optional[str]) -> bool:
-        cleaned = (jti or "").strip()
+        cleaned = (jti or "").strip()[:64]
         if not cleaned:
             return False
         now_unix = time.time()
         with self._lock:
             exp_ts = self._revoked.get(cleaned)
-            if exp_ts is None:
-                return False
-            if exp_ts <= now_unix:
-                self._revoked.pop(cleaned, None)
-                return False
+            if exp_ts is not None:
+                if exp_ts <= now_unix:
+                    self._revoked.pop(cleaned, None)
+                    return False
+                return True
+
+        db_exp = self._check_db_revoked(cleaned)
+        if db_exp is not None and db_exp > now_unix:
+            with self._lock:
+                self._revoked[cleaned] = db_exp
             return True
+        return False
 
     def clear(self) -> None:
         with self._lock:

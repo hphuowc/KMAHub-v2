@@ -59,7 +59,7 @@ export function useTableSelection(
       });
       return changed ? next : prev;
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Reset selection/page when filter key changes
   }, [selectableIdsSignature]);
 
   const selectedOnPageCount = selectablePageIds.filter((id) => selectedIds.has(id)).length;

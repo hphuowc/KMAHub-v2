@@ -84,8 +84,26 @@ class Settings(BaseSettings):
         "http://localhost:4173",
         "http://127.0.0.1:4173",
     ]
-    # SEC-AUD-01: Reverse proxy IPs trusted to supply X-Forwarded-For (empty = never trust XFF)
+    # SEC-AUD-01: Reverse proxy IPs/CIDRs trusted to supply X-Forwarded-For (empty = never trust XFF)
     TRUSTED_PROXY_IPS: List[str] = []
+
+    @field_validator("TRUSTED_PROXY_IPS", "CORS_ORIGINS", mode="before")
+    @classmethod
+    def parse_list_or_csv(cls, value):
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                import json
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, list):
+                        return parsed
+                except ValueError:
+                    pass
+            return [item.strip() for item in raw.split(",") if item.strip()]
+        return value
 
     @field_validator("TRUSTED_PROXY_IPS")
     @classmethod

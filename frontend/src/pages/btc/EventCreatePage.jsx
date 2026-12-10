@@ -473,7 +473,7 @@ export default function EventCreatePage() {
                             {c.name}{' '}
                             {c.min_drl === c.max_drl
                               ? `(+${c.min_drl} ĐRL)`
-                              : `(+${c.min_drl} đến +${c.max_drl} ĐRL)`}
+                              : `(+${c.min_drl}–${c.max_drl} ĐRL)`}
                           </option>
                         ))}
                       </select>

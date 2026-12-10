@@ -26,10 +26,36 @@ def _normalize_ip(raw: str) -> Optional[str]:
     return "127.0.0.1" if normalized == "::1" else normalized[:64]
 
 
+def _parse_trusted_networks(entries) -> list:
+    """Parses IP literals and CIDR blocks (e.g. 172.16.0.0/12, 127.0.0.1) into ip_network objects."""
+    nets = []
+    for raw in (entries or []):
+        cleaned = (raw or "").strip()
+        if not cleaned:
+            continue
+        if cleaned == "::1":
+            cleaned = "127.0.0.1"
+        try:
+            nets.append(ipaddress.ip_network(cleaned, strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _is_ip_in_networks(ip_str: str, nets: list) -> bool:
+    if not ip_str or ip_str == "unknown" or not nets:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return any(addr.version == net.version and addr in net for net in nets)
+
+
 def extract_client_ip(request: Optional[Request]) -> str:
     """
-    SEC-AUD-01: Extracts real client IP without unconditionally trusting client-spoofed
-    X-Forwarded-For headers. Only parses XFF when peer IP is in settings.TRUSTED_PROXY_IPS,
+    SEC-AUD-01 / SEC-03: Extracts real client IP without unconditionally trusting client-spoofed
+    X-Forwarded-For headers. Supports both IP literals and CIDR ranges in settings.TRUSTED_PROXY_IPS,
     selecting the rightmost non-trusted valid IP hop.
     """
     if request is None:
@@ -38,18 +64,14 @@ def extract_client_ip(request: Optional[Request]) -> str:
     peer_raw = request.client.host if request.client else ""
     peer_ip = _normalize_ip(peer_raw) or "unknown"
 
-    trusted_proxies = {
-        norm
-        for ip in (settings.TRUSTED_PROXY_IPS or [])
-        if (norm := _normalize_ip(ip)) is not None
-    }
-    if peer_ip in trusted_proxies:
+    trusted_nets = _parse_trusted_networks(settings.TRUSTED_PROXY_IPS)
+    if _is_ip_in_networks(peer_ip, trusted_nets):
         xff = (request.headers.get("x-forwarded-for") or "").strip()
         if xff:
             hops = [h.strip() for h in xff.split(",") if h.strip()]
             valid_hops = [norm for h in hops if (norm := _normalize_ip(h)) is not None]
             for hop in reversed(valid_hops):
-                if hop not in trusted_proxies:
+                if not _is_ip_in_networks(hop, trusted_nets):
                     return hop
             if valid_hops:
                 return valid_hops[0]

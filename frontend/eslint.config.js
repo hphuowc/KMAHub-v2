@@ -20,6 +20,8 @@ export default [
         FormData: 'readonly',
         Blob: 'readonly',
         URL: 'readonly',
+        URLSearchParams: 'readonly',
+        ResizeObserver: 'readonly',
         FileReader: 'readonly',
         AbortController: 'readonly',
         CustomEvent: 'readonly',

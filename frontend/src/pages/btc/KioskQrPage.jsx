@@ -26,7 +26,7 @@ export default function KioskQrPage() {
   const isAdmin = user?.role === 'admin';
   const backToAttendancePath = isAdmin
     ? '/admin/events'
-    : `/btc/attendance?event=${encodeURIComponent(eventId || '')}`;
+    : `/btc/attendance?eventId=${encodeURIComponent(eventId || '')}`;
   const backToEventsPath = isAdmin ? '/admin/events' : '/btc/events';
 
   const [kiosk, setKiosk] = useState(null);
@@ -79,15 +79,18 @@ export default function KioskQrPage() {
       }
       return { ok: true, expiresIn: data?.expires_in_seconds };
     } catch (err) {
+      const httpStatus = Number(err?.status) || 0;
+      const isClientBlock = httpStatus === 400 || httpStatus === 403 || httpStatus === 404;
       if (mountedRef.current) {
         const msg = err.message || 'Không thể tải mã Kiosk QR cho sự kiện này.';
-        if (kioskRef.current) {
+        if (kioskRef.current && !isClientBlock) {
           setPollWarning(`Mất kết nối tạm thời với máy chủ (${msg}). Hệ thống đang tự động thử lại...`);
         } else {
+          setKiosk(null);
           setError(msg);
         }
       }
-      return { ok: false, expiresIn: 4 };
+      return { ok: false, expiresIn: 4, stopPolling: isClientBlock };
     } finally {
       if (mountedRef.current) setLoading(false);
     }
@@ -115,12 +118,12 @@ export default function KioskQrPage() {
       inFlight = true;
       try {
         const res = await fetchToken();
-        if (!cancelled) {
+        if (!cancelled && !res?.stopPolling) {
           // Align next poll to QR rotation boundary (cap at 3s for live hall stats)
           const exp = res?.expiresIn ?? 3;
           const nextDelay = res?.ok
             ? Math.max(1000, Math.min(3000, Math.max(1, Number(exp)) * 1000))
-            : 4000;
+            : 5000;
           scheduleNext(nextDelay);
         }
       } finally {
@@ -264,10 +267,22 @@ export default function KioskQrPage() {
       ) : !kiosk || error ? (
         <div className="card">
           <div className="card-body" style={{ textAlign: 'center', padding: 48 }}>
-            <div style={{ color: 'var(--color-error)', fontWeight: 700, marginBottom: 12 }}>{error}</div>
-            <Link to={backToEventsPath} className="btn btn-primary btn-sm">
-              Quay lại danh sách sự kiện
-            </Link>
+            <div style={{ color: 'var(--color-error)', fontWeight: 700, marginBottom: 14 }}>{error}</div>
+            <div style={{ display: 'flex', justifyContent: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={() => {
+                  setLoading(true);
+                  fetchToken();
+                }}
+              >
+                Thử tải lại
+              </button>
+              <Link to={backToEventsPath} className="btn btn-primary btn-sm">
+                Quay lại danh sách sự kiện
+              </Link>
+            </div>
           </div>
         </div>
       ) : (

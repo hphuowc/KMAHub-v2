@@ -338,7 +338,7 @@ export default function TrackAsiaMapPicker({
       mapRef.current = null;
       markerRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // Intentional mount-only map initialization
   }, [readOnly]);
 
   // Switch Street (TrackAsia) / Satellite (Esri)

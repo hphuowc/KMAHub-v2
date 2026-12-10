@@ -411,7 +411,6 @@ export default function AttendancePage() {
         const rawAcc = Number(pos.coords.accuracy);
         const accuracy = Number.isFinite(rawAcc) && rawAcc > 0 ? Math.max(1, Math.round(rawAcc)) : null;
         const distance = haversineMeters(lat, lng, evLat, evLng);
-        const accSuffix = accuracy ? `, sai số ±${accuracy}m` : '';
         setGpsState({
           status: accuracy ? 'ready' : 'error',
           lat,
@@ -421,8 +420,8 @@ export default function AttendancePage() {
           message: !accuracy
             ? 'Không xác định được độ chính xác GPS hợp lệ. Hãy bật vị trí chính xác rồi bấm "Làm mới GPS".'
             : distance <= effectiveRadius
-            ? `Vị trí hợp lệ: cách tâm sự kiện ${distance}m (bán kính ≤ ${effectiveRadius}m${accSuffix})`
-            : `Ngoài vùng điểm danh: cách tâm ${distance}m / ≤ ${effectiveRadius}m${accSuffix}`,
+            ? 'Đã xác nhận trong vùng điểm danh hợp lệ.'
+            : 'Bạn đang ở ngoài vùng điểm danh. Vui lòng di chuyển vào khu vực tổ chức sự kiện rồi bấm "Làm mới GPS".',
         });
       },
       (err) => {
@@ -982,7 +981,7 @@ export default function AttendancePage() {
             <strong>
               {isKioskMode ? 'Quét mã QR hội trường + Định vị GPS' : 'Định vị GPS ngoài trời'}
             </strong>{' '}
-            (≤ {effectiveRadius}m) |{' '}
+            |{' '}
             <strong style={{ color: 'var(--color-primary)' }}>+{ev.drl_points ?? 0} ĐRL</strong>
           </div>
         </div>

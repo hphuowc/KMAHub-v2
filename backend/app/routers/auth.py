@@ -47,6 +47,14 @@ _ACCOUNT_BURST_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=2
 _CHANGE_PW_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=5, max_keys=5000)
 
 
+def _canonicalize_login_identifier(raw_user: str) -> str:
+    """SEC-04: Normalizes institutional aliases (e.g. `ct090236@actvn.edu.vn` -> `ct090236`) before DB lookup."""
+    cleaned = (raw_user or "").strip().lower()
+    if cleaned.endswith("@actvn.edu.vn"):
+        return cleaned[: -len("@actvn.edu.vn")].strip()
+    return cleaned
+
+
 def _check_login_rate_limit(client_ip: str, user_key: str) -> None:
     _IP_LOGIN_LIMITER.check(
         client_ip,
@@ -55,6 +63,10 @@ def _check_login_rate_limit(client_ip: str, user_key: str) -> None:
     _USER_IP_LOGIN_LIMITER.check(
         (client_ip, user_key),
         "Bạn đã nhập sai mật khẩu quá nhiều lần từ thiết bị này. Vui lòng chờ 5 phút rồi thử lại.",
+    )
+    _ACCOUNT_BURST_LIMITER.check(
+        user_key,
+        "Bạn đã nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau 5 phút.",
     )
 
 
@@ -65,7 +77,7 @@ def _check_canonical_login_rate_limit(client_ip: str, canonical_key: str) -> Non
     )
     _ACCOUNT_BURST_LIMITER.check(
         canonical_key,
-        "Tài khoản đang có quá nhiều lượt đăng nhập thất bại liên tiếp. Vui lòng thử lại sau 5 phút.",
+        "Bạn đã nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau 5 phút.",
     )
 
 
@@ -73,6 +85,7 @@ def _record_login_failure(client_ip: str, user_key: str, canonical_key: Optional
     _IP_LOGIN_LIMITER.record(client_ip)
     if user_key:
         _USER_IP_LOGIN_LIMITER.record((client_ip, user_key))
+        _ACCOUNT_BURST_LIMITER.record(user_key)
     if canonical_key:
         _USER_IP_LOGIN_LIMITER.record((client_ip, canonical_key))
         _ACCOUNT_BURST_LIMITER.record(canonical_key)
@@ -81,6 +94,7 @@ def _record_login_failure(client_ip: str, user_key: str, canonical_key: Optional
 def _clear_login_failure(client_ip: str, user_key: str, canonical_key: Optional[str] = None) -> None:
     if user_key:
         _USER_IP_LOGIN_LIMITER.clear((client_ip, user_key))
+        _ACCOUNT_BURST_LIMITER.clear(user_key)
     if canonical_key:
         _USER_IP_LOGIN_LIMITER.clear((client_ip, canonical_key))
         _ACCOUNT_BURST_LIMITER.clear(canonical_key)
@@ -123,9 +137,10 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     """
     raw_user = payload.username.strip()
     user_lower = raw_user.lower()
+    pre_lookup_key = _canonicalize_login_identifier(raw_user)
     client_ip = extract_client_ip(request)
 
-    _check_login_rate_limit(client_ip, user_lower)
+    _check_login_rate_limit(client_ip, pre_lookup_key)
 
     user = (
         db.query(User)
@@ -142,7 +157,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     if not user:
         # Constant-time dummy bcrypt check to minimize timing enumeration
         verify_password(payload.password, DUMMY_PASSWORD_HASH)
-        _record_login_failure(client_ip, user_lower)
+        _record_login_failure(client_ip, pre_lookup_key)
         record_login_event(
             db,
             user=None,
@@ -161,7 +176,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     _check_canonical_login_rate_limit(client_ip, canonical_key)
 
     if not verify_password(payload.password, user.password_hash):
-        _record_login_failure(client_ip, user_lower, canonical_key)
+        _record_login_failure(client_ip, pre_lookup_key, canonical_key)
         record_login_event(
             db,
             user=user,
@@ -192,7 +207,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
             detail="Tài khoản của bạn hiện đang bị khóa. Vui lòng liên hệ Quản trị viên.",
         )
 
-    _clear_login_failure(client_ip, user_lower, canonical_key)
+    _clear_login_failure(client_ip, pre_lookup_key, canonical_key)
     token = _issue_user_token(user)
     fp = user.face_profile
 

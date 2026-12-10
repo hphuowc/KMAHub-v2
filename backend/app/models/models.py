@@ -426,3 +426,14 @@ class LoginHistory(Base):
     logged_in_at = Column(DateTime, default=vn_now, nullable=False, index=True)
 
     user = relationship("User", foreign_keys=[user_id])
+
+
+# ----------------------------------------------------------------------------
+# 16. Revoked JWT Token Denylist (Multi-worker & Restart-Safe Single-Session Logout)
+# ----------------------------------------------------------------------------
+class RevokedToken(Base):
+    __tablename__ = "revoked_tokens"
+
+    jti = Column(String(64), primary_key=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    revoked_at = Column(DateTime, default=vn_now, nullable=False)

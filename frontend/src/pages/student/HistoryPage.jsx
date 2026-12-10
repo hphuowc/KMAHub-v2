@@ -143,7 +143,7 @@ export default function HistoryPage() {
   const pendingCount = filtered.filter((r) => r.status !== 'valid').length;
 
   return (
-    <div className="history-page" style={{ maxWidth: 1140, margin: '0 auto' }}>
+    <div className="history-page">
       <div className="section-header" style={{ flexWrap: 'wrap', gap: 12 }}>
         <h1 className="section-title" style={{ margin: 0 }}>Lịch sử điểm danh &amp; Điểm rèn luyện</h1>
         <div style={{ display: 'flex', gap: 10 }}>
