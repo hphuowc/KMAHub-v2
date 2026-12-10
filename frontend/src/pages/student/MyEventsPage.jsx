@@ -187,110 +187,197 @@ export default function MyEventsPage() {
             )}
           </div>
         ) : (
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-            <table>
-              <thead>
-                <tr>
-                  <th>Sự kiện</th>
-                  <th>Thời gian</th>
-                  <th>Điểm RL</th>
-                  <th>Trạng thái</th>
-                  <th style={{ textAlign: 'right' }}>Thao tác</th>
-                </tr>
-              </thead>
-              <tbody>
-                {paged.map((ev) => {
-                  const canCancel = canCancelRegistration(ev);
-                  const deadlineMs = ev.registration_deadline
-                    ? new Date(normalizeVietnamIso(ev.registration_deadline)).getTime()
-                    : Number.NaN;
-                  const isPastDeadline =
-                    ev.registration_deadline &&
-                    !Number.isNaN(deadlineMs) &&
-                    Date.now() > deadlineMs;
-                  const deadlineText = ev.registration_deadline
-                    ? formatDateTimeVN(ev.registration_deadline)
-                    : '';
-                  return (
-                    <tr key={ev.id}>
-                      <td>
-                        <Link
-                          to={`/student/events/${encodeURIComponent(ev.id)}`}
-                          state={{ from: 'my-events' }}
-                          style={{ fontWeight: 700, color: 'var(--color-text-primary)' }}
-                        >
-                          {ev.title}
-                        </Link>
-                        <div
-                          style={{ fontSize: 12.5, color: 'var(--color-text-muted)', marginTop: 2 }}
-                        >
-                          {ev.location_name}
-                        </div>
-                      </td>
-                      <td style={{ whiteSpace: 'nowrap' }}>
-                        <div>{formatEventTimeRange(ev.start_time, ev.end_time)}</div>
-                        {deadlineText && (
-                          <div
-                            style={{
-                              fontSize: 12,
-                              marginTop: 3,
-                              color:
-                                isPastDeadline && ev.status === 'upcoming'
-                                  ? 'var(--color-warning)'
-                                  : 'var(--color-text-muted)',
-                              fontWeight: isPastDeadline && ev.status === 'upcoming' ? 600 : 400,
-                            }}
-                          >
-                            {isPastDeadline
-                              ? `Đã quá hạn hủy (${deadlineText})`
-                              : `Hạn hủy ĐK: ${deadlineText}`}
-                          </div>
-                        )}
-                      </td>
-                      <td>
-                        <span className="badge badge-warning">+{ev.drl_points} ĐRL</span>
-                      </td>
-                      <td>{renderStatusBadge(ev.status)}</td>
-                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        <div style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+          <>
+            <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Sự kiện</th>
+                    <th>Thời gian</th>
+                    <th>Điểm RL</th>
+                    <th>Trạng thái</th>
+                    <th style={{ textAlign: 'right' }}>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {paged.map((ev) => {
+                    const canCancel = canCancelRegistration(ev);
+                    const deadlineMs = ev.registration_deadline
+                      ? new Date(normalizeVietnamIso(ev.registration_deadline)).getTime()
+                      : Number.NaN;
+                    const isPastDeadline =
+                      ev.registration_deadline &&
+                      !Number.isNaN(deadlineMs) &&
+                      Date.now() > deadlineMs;
+                    const deadlineText = ev.registration_deadline
+                      ? formatDateTimeVN(ev.registration_deadline)
+                      : '';
+                    return (
+                      <tr key={ev.id}>
+                        <td>
                           <Link
                             to={`/student/events/${encodeURIComponent(ev.id)}`}
                             state={{ from: 'my-events' }}
-                            className="btn btn-ghost btn-sm"
+                            style={{ fontWeight: 700, color: 'var(--color-text-primary)' }}
                           >
-                            Chi tiết
+                            {ev.title}
                           </Link>
-                          {(ev.status === 'ongoing' || isManualPhaseActive(ev)) && (
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              onClick={() =>
-                                navigate(
-                                  `/student/attendance?event_id=${encodeURIComponent(ev.id)}`
-                                )
-                              }
+                          <div
+                            style={{ fontSize: 12.5, color: 'var(--color-text-muted)', marginTop: 2 }}
+                          >
+                            {ev.location_name}
+                          </div>
+                        </td>
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          <div>{formatEventTimeRange(ev.start_time, ev.end_time)}</div>
+                          {deadlineText && (
+                            <div
+                              style={{
+                                fontSize: 12,
+                                marginTop: 3,
+                                color:
+                                  isPastDeadline && ev.status === 'upcoming'
+                                    ? 'var(--color-warning)'
+                                    : 'var(--color-text-muted)',
+                                fontWeight: isPastDeadline && ev.status === 'upcoming' ? 600 : 400,
+                              }}
                             >
-                              Điểm danh
-                            </button>
+                              {isPastDeadline
+                                ? `Đã quá hạn hủy (${deadlineText})`
+                                : `Hạn hủy ĐK: ${deadlineText}`}
+                            </div>
                           )}
-                          {canCancel && (
-                            <button
-                              type="button"
-                              className="btn btn-danger btn-sm"
-                              disabled={busyEventIds.has(ev.id)}
-                              onClick={() => handleCancelRegistration(ev)}
+                        </td>
+                        <td>
+                          <span className="badge badge-warning">+{ev.drl_points} ĐRL</span>
+                        </td>
+                        <td>{renderStatusBadge(ev.status)}</td>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
+                            <Link
+                              to={`/student/events/${encodeURIComponent(ev.id)}`}
+                              state={{ from: 'my-events' }}
+                              className="btn btn-ghost btn-sm"
                             >
-                              {busyEventIds.has(ev.id) ? 'Đang xử lý...' : 'Hủy đăng ký'}
-                            </button>
-                          )}
+                              Chi tiết
+                            </Link>
+                            {(ev.status === 'ongoing' || isManualPhaseActive(ev)) && (
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                onClick={() =>
+                                  navigate(
+                                    `/student/attendance?event_id=${encodeURIComponent(ev.id)}`
+                                  )
+                                }
+                              >
+                                Điểm danh
+                              </button>
+                            )}
+                            {canCancel && (
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                disabled={busyEventIds.has(ev.id)}
+                                onClick={() => handleCancelRegistration(ev)}
+                              >
+                                {busyEventIds.has(ev.id) ? 'Đang xử lý...' : 'Hủy đăng ký'}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="kma-mobile-card-list">
+              {paged.map((ev) => {
+                const canCancel = canCancelRegistration(ev);
+                const deadlineMs = ev.registration_deadline
+                  ? new Date(normalizeVietnamIso(ev.registration_deadline)).getTime()
+                  : Number.NaN;
+                const isPastDeadline =
+                  ev.registration_deadline &&
+                  !Number.isNaN(deadlineMs) &&
+                  Date.now() > deadlineMs;
+                const deadlineText = ev.registration_deadline
+                  ? formatDateTimeVN(ev.registration_deadline)
+                  : '';
+                return (
+                  <article key={ev.id} className="kma-mobile-card">
+                    <div className="kma-mobile-card-head">
+                      <Link
+                        to={`/student/events/${encodeURIComponent(ev.id)}`}
+                        state={{ from: 'my-events' }}
+                        className="kma-mobile-card-title"
+                      >
+                        {ev.title}
+                      </Link>
+                      {renderStatusBadge(ev.status)}
+                    </div>
+
+                    <div className="kma-mobile-card-meta">
+                      <div>{ev.location_name}</div>
+                      <div>{formatEventTimeRange(ev.start_time, ev.end_time)}</div>
+                      {deadlineText && (
+                        <div
+                          style={{
+                            color:
+                              isPastDeadline && ev.status === 'upcoming'
+                                ? 'var(--color-warning)'
+                                : 'var(--color-text-muted)',
+                            fontWeight: isPastDeadline && ev.status === 'upcoming' ? 600 : 400,
+                          }}
+                        >
+                          {isPastDeadline
+                            ? `Đã quá hạn hủy (${deadlineText})`
+                            : `Hạn hủy ĐK: ${deadlineText}`}
                         </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                      )}
+                    </div>
+
+                    <div className="kma-mobile-card-badges">
+                      <span className="badge badge-warning">+{ev.drl_points} ĐRL</span>
+                    </div>
+
+                    <div className="kma-mobile-card-actions">
+                      <Link
+                        to={`/student/events/${encodeURIComponent(ev.id)}`}
+                        state={{ from: 'my-events' }}
+                        className="btn btn-outline btn-sm"
+                      >
+                        Chi tiết
+                      </Link>
+                      {(ev.status === 'ongoing' || isManualPhaseActive(ev)) && (
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() =>
+                            navigate(`/student/attendance?event_id=${encodeURIComponent(ev.id)}`)
+                          }
+                        >
+                          Điểm danh
+                        </button>
+                      )}
+                      {canCancel && (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={busyEventIds.has(ev.id)}
+                          onClick={() => handleCancelRegistration(ev)}
+                        >
+                          {busyEventIds.has(ev.id) ? 'Đang xử lý...' : 'Hủy đăng ký'}
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </>
         )}
         <Pagination
           page={page}

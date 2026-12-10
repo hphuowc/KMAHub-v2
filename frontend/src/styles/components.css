@@ -1821,3 +1821,138 @@ tr.kma-row-selected {
   color: var(--color-text-muted);
   margin-bottom: 2px;
 }
+
+/* ============================================================================
+ * Mobile Adaptive Card Lists & Touch Target Enhancements (<= 768px)
+ * ============================================================================ */
+.kma-mobile-card-list {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  .kma-desktop-table {
+    display: none !important;
+  }
+
+  .kma-mobile-card-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px;
+  }
+
+  .kma-mobile-card {
+    background: var(--color-bg-white);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: 0 1px 3px rgba(28, 25, 23, 0.04);
+  }
+
+  .kma-mobile-card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .kma-mobile-card-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--color-text-primary);
+    line-height: 1.35;
+    text-decoration: none;
+    word-break: break-word;
+  }
+
+  .kma-mobile-card-sub {
+    font-size: 12.5px;
+    color: var(--color-text-muted);
+    margin-top: 2px;
+  }
+
+  .kma-mobile-card-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 13px;
+    color: var(--color-text-secondary);
+    line-height: 1.45;
+  }
+
+  .kma-mobile-card-kv-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    padding: 10px;
+    background: var(--color-bg-muted);
+    border-radius: var(--radius-md);
+    font-size: 12.5px;
+  }
+
+  .kma-mobile-kv-label {
+    display: block;
+    font-size: 11px;
+    color: var(--color-text-muted);
+    margin-bottom: 2px;
+  }
+
+  .kma-mobile-card-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .kma-mobile-card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--color-border);
+  }
+
+  .kma-mobile-card-actions > .btn,
+  .kma-mobile-card-actions > a.btn {
+    flex: 1 1 auto;
+    min-height: 38px;
+    justify-content: center;
+  }
+
+  /* Prevent clipped status tabs on mobile */
+  .kma-status-tabs {
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    overflow-x: visible;
+  }
+
+  .kma-status-tab {
+    min-height: 38px;
+    padding: 8px 2px;
+    font-size: 13px;
+  }
+
+  /* Comfortable touch targets on mobile */
+  .btn-sm {
+    min-height: 36px;
+    padding: 7px 12px;
+  }
+
+  .kma-notif-btn {
+    width: 40px;
+    height: 40px;
+  }
+
+  .kma-pagination-btn {
+    min-width: 36px;
+    min-height: 36px;
+  }
+
+  table .btn-sm {
+    min-height: 34px !important;
+    padding: 6px 10px !important;
+    font-size: 12.5px !important;
+  }
+}

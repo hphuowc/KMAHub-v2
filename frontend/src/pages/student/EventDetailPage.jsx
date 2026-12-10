@@ -191,7 +191,7 @@ export default function EventDetailPage() {
   const activePhaseText = phaseLabelVN(ev.manual_phase, '');
 
   return (
-    <div style={{ width: '100%' }}>
+    <div className="event-detail-page" style={{ width: '100%' }}>
       <div style={{ marginBottom: 12, fontSize: 13, color: 'var(--color-text-muted)' }}>
         <Link to="/student/home">Trang chủ</Link>
         {fromMyEvents && (
@@ -418,6 +418,39 @@ export default function EventDetailPage() {
               </div>
             </div>
           </div>
+        </div>
+      </div>
+
+      <div className="event-mobile-sticky-cta" aria-label="Thao tác nhanh sự kiện">
+        <div className="event-mobile-sticky-meta">
+          <span className="event-mobile-sticky-drl">+{ev.drl_points ?? 0} ĐRL</span>
+          <span className="event-mobile-sticky-seats">
+            {currentSeats}/{maxSeats} chỗ
+          </span>
+        </div>
+        <div className="event-mobile-sticky-action">
+          {canAttendNow ? (
+            <button type="button" className="btn btn-primary btn-block" onClick={handleCheckin}>
+              Điểm danh ngay
+            </button>
+          ) : ev.status === 'ended' ? (
+            <button type="button" className="btn btn-outline btn-block" disabled>
+              Đã kết thúc
+            </button>
+          ) : isRegistered ? (
+            <div className="badge badge-success event-mobile-sticky-registered">
+              Đã đăng ký
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary btn-block"
+              disabled={busy || !ev.registration_open}
+              onClick={handleRegister}
+            >
+              {busy ? 'Đang xử lý...' : !ev.registration_open ? 'Đã đóng ĐK' : 'Đăng ký ngay'}
+            </button>
+          )}
         </div>
       </div>
 

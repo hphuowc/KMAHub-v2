@@ -476,7 +476,7 @@
   inset: 0;
   background-color: rgba(17, 24, 39, 0.6);
   backdrop-filter: blur(3px);
-  z-index: 95;
+  z-index: 350;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -709,12 +709,35 @@
 }
 
 @media (max-width: 768px) {
-  /* Hamburger button shown on mobile */
+  /* Hamburger button shown on mobile (BTC & Admin sidebar only; Student uses Bottom Nav) */
   .mobile-menu-btn {
+    display: inline-flex;
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  .navbar .mobile-menu-btn,
+  .navbar .navbar-nav {
+    display: none !important;
+  }
+
+  .student-topbar-logout {
+    display: none !important;
+  }
+
+  .student-mobile-logout-icon {
     display: inline-flex;
   }
 
-  /* Sidebar off-canvas for BTC & Admin */
+  .student-bottom-nav {
+    display: grid;
+  }
+
+  .student-shell .page-content {
+    padding-bottom: calc(88px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* Sidebar off-canvas for BTC & Admin (above btc-topbar z-index 300) */
   .sidebar {
     position: fixed;
     top: 0;
@@ -722,7 +745,7 @@
     bottom: 0;
     width: 280px;
     min-height: 100vh;
-    z-index: 100;
+    z-index: 400;
     transform: translateX(-100%);
     box-shadow: none;
   }
@@ -779,20 +802,22 @@
     font-size: 22px;
   }
 
-  /* Filter Tabs horizontal scroll with no wrapping */
+  /* Filter Tabs wrap cleanly on mobile so rightmost tabs are never clipped */
   .filter-tabs {
     max-width: 100%;
-    overflow-x: auto;
-    flex-wrap: nowrap;
-    -webkit-overflow-scrolling: touch;
-    padding-bottom: 6px;
+    overflow-x: visible;
+    flex-wrap: wrap;
+    padding-bottom: 0;
     gap: 6px;
   }
 
   .filter-tab {
     flex-shrink: 0;
     padding: 7px 12px;
+    min-height: 36px;
     font-size: 12.5px;
+    display: inline-flex;
+    align-items: center;
   }
 
   .section-header {
@@ -813,6 +838,100 @@
 
 .student-drawer-logout {
   display: none;
+}
+
+/* ---- Student Mobile Bottom Navigation Bar & Compact Logout Icon ---- */
+.student-mobile-logout-icon {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border);
+  background: var(--color-bg-white);
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.student-mobile-logout-icon:hover,
+.student-mobile-logout-icon:active {
+  background-color: var(--color-error-bg);
+  border-color: #fecaca;
+  color: var(--color-error);
+}
+
+.student-bottom-nav {
+  display: none;
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 260;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  align-items: end;
+  background: rgba(255, 255, 255, 0.98);
+  backdrop-filter: blur(10px);
+  border-top: 1px solid var(--color-border);
+  box-shadow: 0 -4px 16px rgba(28, 25, 23, 0.08);
+  padding: 6px 4px calc(8px + env(safe-area-inset-bottom, 0px));
+}
+
+.student-bottom-nav-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 48px;
+  padding: 4px 2px;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.15;
+  text-decoration: none;
+  text-align: center;
+  transition: color 0.16s ease;
+}
+
+.student-bottom-nav-item.active {
+  color: var(--color-primary);
+}
+
+.student-bottom-nav-center {
+  position: relative;
+  margin-top: -16px;
+}
+
+.student-bottom-nav-center-btn {
+  width: 46px;
+  height: 46px;
+  border-radius: 999px;
+  background: var(--color-primary);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 6px 14px rgba(155, 27, 30, 0.32);
+  border: 3px solid #ffffff;
+  transition: transform 0.16s ease, background-color 0.16s ease;
+}
+
+.student-bottom-nav-center.active .student-bottom-nav-center-btn {
+  background: var(--color-primary-hover);
+  transform: scale(1.04);
+}
+
+@media (max-width: 768px) {
+  .student-mobile-logout-icon {
+    display: inline-flex;
+  }
+
+  .student-bottom-nav {
+    display: grid;
+  }
 }
 
 @media (max-width: 640px) {

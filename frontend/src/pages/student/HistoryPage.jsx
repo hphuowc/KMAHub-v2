@@ -156,7 +156,7 @@ export default function HistoryPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-3 gap-6" style={{ marginBottom: 24 }}>
+      <div className="grid grid-cols-3 gap-6 history-kpi-grid" style={{ marginBottom: 24 }}>
         <div className="stat-card">
           <div className="stat-label">Tổng ĐRL tích lũy</div>
           <div className="stat-value text-primary">+{totalDrl}</div>
@@ -219,9 +219,9 @@ export default function HistoryPage() {
             />
           </div>
 
-          <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+          <div className="history-filter-row" style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
             <select
-              className="form-select"
+              className="form-select history-semester-select"
               style={{ width: 190 }}
               aria-label="Lọc theo học kỳ"
               value={semesterFilter}
@@ -265,43 +265,142 @@ export default function HistoryPage() {
               : 'Chưa có dữ liệu điểm danh nào phù hợp bộ lọc.'}
           </div>
         ) : (
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-            <table>
-              <thead>
-                <tr>
-                  <th>Sự kiện</th>
-                  <th>Học kỳ / Ngày</th>
-                  <th>Check-in</th>
-                  <th>Check-out</th>
-                  <th>GPS &amp; Khuôn mặt</th>
-                  <th>ĐRL</th>
-                  <th>Trạng thái</th>
-                </tr>
-              </thead>
-              <tbody>
-                {paged.map((r) => (
-                  <tr key={r.id}>
-                    <td>
-                      <div style={{ fontWeight: 700 }}>{r.title}</div>
-                      <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>{r.location}</div>
-                      {r.hasMidcheck && (
-                        <div style={{ marginTop: 4 }}>
-                          <span
-                            className={`badge ${
-                              r.midcheckAt !== '—' ? 'badge-success' : 'badge-warning'
-                            }`}
-                            style={{ fontSize: 11 }}
-                          >
-                            Mid-check (3 lượt): {r.midcheckAt !== '—' ? `✓ ${r.midcheckAt}` : 'Chưa điểm danh'}
-                          </span>
+          <>
+            <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Sự kiện</th>
+                    <th>Học kỳ / Ngày</th>
+                    <th>Check-in</th>
+                    <th>Check-out</th>
+                    <th>GPS &amp; Khuôn mặt</th>
+                    <th>ĐRL</th>
+                    <th>Trạng thái</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {paged.map((r) => (
+                    <tr key={r.id}>
+                      <td>
+                        <div style={{ fontWeight: 700 }}>{r.title}</div>
+                        <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>{r.location}</div>
+                        {r.hasMidcheck && (
+                          <div style={{ marginTop: 4 }}>
+                            <span
+                              className={`badge ${
+                                r.midcheckAt !== '—' ? 'badge-success' : 'badge-warning'
+                              }`}
+                              style={{ fontSize: 11 }}
+                            >
+                              Mid-check (3 lượt): {r.midcheckAt !== '—' ? `✓ ${r.midcheckAt}` : 'Chưa điểm danh'}
+                            </span>
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <div>{r.date}</div>
+                        <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>{r.semester}</div>
+                      </td>
+                      <td>
+                        <strong
+                          style={{
+                            color: r.checkinAt === '—' ? 'var(--color-error)' : 'var(--color-text-primary)',
+                          }}
+                        >
+                          {r.checkinAt}
+                        </strong>
+                      </td>
+                      <td>
+                        <strong
+                          style={{
+                            color: r.checkoutAt === '—' ? 'var(--color-text-muted)' : 'var(--color-text-primary)',
+                          }}
+                        >
+                          {r.checkoutAt}
+                        </strong>
+                      </td>
+                      <td>
+                        <div
+                          style={{
+                            fontSize: 13,
+                            fontWeight: 600,
+                            color:
+                              r.gpsKind === 'success'
+                                ? 'var(--color-success)'
+                                : r.gpsKind === 'muted'
+                                ? 'var(--color-text-muted)'
+                                : 'var(--color-warning)',
+                          }}
+                        >
+                          GPS: {r.gps}
                         </div>
-                      )}
-                    </td>
-                    <td>
-                      <div>{r.date}</div>
-                      <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>{r.semester}</div>
-                    </td>
-                    <td>
+                        <div
+                          style={{
+                            fontSize: 12.5,
+                            color:
+                              r.faceKind === 'success'
+                                ? 'var(--color-success)'
+                                : r.faceKind === 'muted'
+                                ? 'var(--color-text-muted)'
+                                : 'var(--color-error)',
+                          }}
+                        >
+                          Khuôn mặt: {r.face}
+                        </div>
+                      </td>
+                      <td>
+                        <span className={`badge ${r.drl > 0 ? 'badge-success' : 'badge-neutral'}`}>
+                          {r.drl > 0 ? `+${r.drl} ĐRL` : '0 ĐRL'}
+                        </span>
+                      </td>
+                      <td>
+                        <span
+                          className={`badge ${
+                            r.status === 'valid'
+                              ? 'badge-success'
+                              : r.status === 'pending'
+                              ? 'badge-warning'
+                              : 'badge-error'
+                          }`}
+                        >
+                          {r.statusLabel}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="kma-mobile-card-list">
+              {paged.map((r) => (
+                <article key={r.id} className="kma-mobile-card">
+                  <div className="kma-mobile-card-head">
+                    <div className="kma-mobile-card-title">{r.title}</div>
+                    <span
+                      className={`badge ${
+                        r.status === 'valid'
+                          ? 'badge-success'
+                          : r.status === 'pending'
+                          ? 'badge-warning'
+                          : 'badge-error'
+                      }`}
+                    >
+                      {r.statusLabel}
+                    </span>
+                  </div>
+
+                  <div className="kma-mobile-card-meta">
+                    <div>
+                      {r.date} · {r.semester}
+                    </div>
+                    <div>{r.location}</div>
+                  </div>
+
+                  <div className="kma-mobile-card-kv-grid">
+                    <div>
+                      <span className="kma-mobile-kv-label">Check-in</span>
                       <strong
                         style={{
                           color: r.checkinAt === '—' ? 'var(--color-error)' : 'var(--color-text-primary)',
@@ -309,8 +408,9 @@ export default function HistoryPage() {
                       >
                         {r.checkinAt}
                       </strong>
-                    </td>
-                    <td>
+                    </div>
+                    <div>
+                      <span className="kma-mobile-kv-label">Check-out</span>
                       <strong
                         style={{
                           color: r.checkoutAt === '—' ? 'var(--color-text-muted)' : 'var(--color-text-primary)',
@@ -318,59 +418,58 @@ export default function HistoryPage() {
                       >
                         {r.checkoutAt}
                       </strong>
-                    </td>
-                    <td>
-                      <div
-                        style={{
-                          fontSize: 13,
-                          fontWeight: 600,
-                          color:
-                            r.gpsKind === 'success'
-                              ? 'var(--color-success)'
-                              : r.gpsKind === 'muted'
-                              ? 'var(--color-text-muted)'
-                              : 'var(--color-warning)',
-                        }}
-                      >
-                        GPS: {r.gps}
+                    </div>
+                    {r.hasMidcheck && (
+                      <div>
+                        <span className="kma-mobile-kv-label">Giữa giờ</span>
+                        <strong
+                          style={{
+                            color: r.midcheckAt !== '—' ? 'var(--color-success)' : 'var(--color-warning)',
+                          }}
+                        >
+                          {r.midcheckAt !== '—' ? `✓ ${r.midcheckAt}` : 'Chưa điểm danh'}
+                        </strong>
                       </div>
-                      <div
-                        style={{
-                          fontSize: 12.5,
-                          color:
-                            r.faceKind === 'success'
-                              ? 'var(--color-success)'
-                              : r.faceKind === 'muted'
-                              ? 'var(--color-text-muted)'
-                              : 'var(--color-error)',
-                        }}
-                      >
-                        Khuôn mặt: {r.face}
-                      </div>
-                    </td>
-                    <td>
-                      <span className={`badge ${r.drl > 0 ? 'badge-success' : 'badge-neutral'}`}>
-                        {r.drl > 0 ? `+${r.drl} ĐRL` : '0 ĐRL'}
-                      </span>
-                    </td>
-                    <td>
-                      <span
-                        className={`badge ${
-                          r.status === 'valid'
-                            ? 'badge-success'
-                            : r.status === 'pending'
-                            ? 'badge-warning'
-                            : 'badge-error'
-                        }`}
-                      >
-                        {r.statusLabel}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                    )}
+                  </div>
+
+                  <div className="kma-mobile-card-meta" style={{ gap: 3 }}>
+                    <div
+                      style={{
+                        fontWeight: 600,
+                        color:
+                          r.gpsKind === 'success'
+                            ? 'var(--color-success)'
+                            : r.gpsKind === 'muted'
+                            ? 'var(--color-text-muted)'
+                            : 'var(--color-warning)',
+                      }}
+                    >
+                      GPS: {r.gps}
+                    </div>
+                    <div
+                      style={{
+                        color:
+                          r.faceKind === 'success'
+                            ? 'var(--color-success)'
+                            : r.faceKind === 'muted'
+                            ? 'var(--color-text-muted)'
+                            : 'var(--color-error)',
+                      }}
+                    >
+                      Khuôn mặt: {r.face}
+                    </div>
+                  </div>
+
+                  <div className="kma-mobile-card-badges">
+                    <span className={`badge ${r.drl > 0 ? 'badge-success' : 'badge-neutral'}`}>
+                      {r.drl > 0 ? `+${r.drl} ĐRL` : '0 ĐRL'}
+                    </span>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </>
         )}
         <Pagination
           page={page}

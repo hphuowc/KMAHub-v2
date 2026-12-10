@@ -991,7 +991,8 @@ export default function AttendancePage() {
               : 'Không có đơn điểm danh bù nào phù hợp bộ lọc.'}
           </div>
         ) : (
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <>
+            <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
             {viewMode === 'logs' ? (
               <table>
                 <thead>
@@ -1284,7 +1285,231 @@ export default function AttendancePage() {
                 </tbody>
               </table>
             )}
-          </div>
+            </div>
+
+            <div className="kma-mobile-card-list">
+              {viewMode === 'logs'
+                ? pagedRows.map((row) => {
+                    const isReview =
+                      row.validation_status === 'PENDING_REVIEW' || row.validation_status === 'INVALID';
+                    const isValid =
+                      row.validation_status === 'VALID' || row.validation_status === 'MANUAL_APPROVED';
+                    const selectable = isLogSelectable(row);
+                    const checked = selectedIds.has(row.id);
+                    return (
+                      <article
+                        key={row.id}
+                        className={`kma-mobile-card${checked ? ' kma-row-selected' : ''}`}
+                      >
+                        <div className="kma-mobile-card-head">
+                          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0 }}>
+                            <input
+                              type="checkbox"
+                              aria-label={`Chọn lượt điểm danh của ${row.student_name}`}
+                              checked={checked}
+                              disabled={!selectable}
+                              onChange={() => toggleSelectRow(row.id)}
+                              style={{
+                                width: 18,
+                                height: 18,
+                                marginTop: 2,
+                                flexShrink: 0,
+                                accentColor: 'var(--color-primary)',
+                              }}
+                            />
+                            <div style={{ minWidth: 0 }}>
+                              <div className="kma-mobile-card-title">{row.student_name}</div>
+                              <div className="kma-mobile-card-sub">
+                                {row.student_code} · {row.class_name || '—'}
+                              </div>
+                            </div>
+                          </div>
+                          <span
+                            className={`badge ${
+                              isValid ? 'badge-success' : isReview ? 'badge-warning' : 'badge-error'
+                            }`}
+                          >
+                            {row.validation_status === 'VALID'
+                              ? 'Hợp lệ'
+                              : row.validation_status === 'MANUAL_APPROVED'
+                              ? 'Đã duyệt bù'
+                              : isReview
+                              ? 'Chờ duyệt'
+                              : 'Đã từ chối'}
+                          </span>
+                        </div>
+
+                        <div className="kma-mobile-card-kv-grid">
+                          <div>
+                            <span className="kma-mobile-kv-label">Lượt / Giờ</span>
+                            <strong>
+                              {formatPhaseLabel(row.check_type)} · {formatTimeOnly(row.checked_at)}
+                            </strong>
+                          </div>
+                          <div>
+                            <span className="kma-mobile-kv-label">GPS</span>
+                            <strong
+                              style={{
+                                color:
+                                  row.distance_meters == null
+                                    ? 'var(--color-text-muted)'
+                                    : row.gps_valid
+                                    ? 'var(--color-success)'
+                                    : 'var(--color-warning)',
+                              }}
+                            >
+                              {row.distance_meters == null
+                                ? row.validation_status === 'MANUAL_APPROVED'
+                                  ? 'Thủ công'
+                                  : '—'
+                                : row.gps_valid
+                                ? `Trong ${row.distance_meters}m`
+                                : `Lệch ${row.distance_meters}m`}
+                            </strong>
+                          </div>
+                          <div>
+                            <span className="kma-mobile-kv-label">Khuôn mặt</span>
+                            <strong
+                              style={{
+                                color:
+                                  row.face_match_percent == null
+                                    ? 'var(--color-text-muted)'
+                                    : row.face_valid
+                                    ? 'var(--color-success)'
+                                    : 'var(--color-error)',
+                              }}
+                            >
+                              {row.face_match_percent != null
+                                ? `${row.face_match_percent}%`
+                                : row.validation_status === 'MANUAL_APPROVED'
+                                ? 'Thủ công'
+                                : '—'}
+                            </strong>
+                          </div>
+                        </div>
+
+                        <div className="kma-mobile-card-actions">
+                          <button
+                            type="button"
+                            className="btn btn-outline btn-sm"
+                            onClick={() => setModalItem({ kind: 'log', data: row })}
+                          >
+                            Chi tiết
+                          </button>
+                          {isReview && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={isEventLocked || reviewBusy}
+                                onClick={() => handleApproveLog(row)}
+                              >
+                                Duyệt
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                disabled={isEventLocked || reviewBusy}
+                                onClick={() => handleRejectLog(row)}
+                              >
+                                Từ chối
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })
+                : pagedRows.map((mk) => {
+                    const selectable = isMakeupSelectable(mk);
+                    const checked = selectedIds.has(mk.id);
+                    return (
+                      <article
+                        key={mk.id}
+                        className={`kma-mobile-card${checked ? ' kma-row-selected' : ''}`}
+                      >
+                        <div className="kma-mobile-card-head">
+                          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0 }}>
+                            <input
+                              type="checkbox"
+                              aria-label={`Chọn đơn điểm danh bù của ${mk.student_name}`}
+                              checked={checked}
+                              disabled={!selectable}
+                              onChange={() => toggleSelectRow(mk.id)}
+                              style={{
+                                width: 18,
+                                height: 18,
+                                marginTop: 2,
+                                flexShrink: 0,
+                                accentColor: 'var(--color-primary)',
+                              }}
+                            />
+                            <div style={{ minWidth: 0 }}>
+                              <div className="kma-mobile-card-title">{mk.student_name}</div>
+                              <div className="kma-mobile-card-sub">
+                                {mk.student_code} · {mk.class_name || '—'}
+                              </div>
+                            </div>
+                          </div>
+                          <span
+                            className={`badge ${
+                              mk.status === 'APPROVED'
+                                ? 'badge-success'
+                                : mk.status === 'PENDING_REVIEW'
+                                ? 'badge-warning'
+                                : 'badge-error'
+                            }`}
+                          >
+                            {mk.status === 'APPROVED'
+                              ? 'Đã duyệt'
+                              : mk.status === 'PENDING_REVIEW'
+                              ? 'Chờ duyệt'
+                              : 'Từ chối'}
+                          </span>
+                        </div>
+
+                        <div className="kma-mobile-card-meta">
+                          <div>
+                            Lượt xin bù: <strong>{formatPhaseLabel(mk.check_type)}</strong> ·{' '}
+                            {mk.evidences?.length || 0} ảnh minh chứng
+                          </div>
+                          <div>Gửi lúc: {formatDateTimeVN(mk.submitted_at)}</div>
+                        </div>
+
+                        <div className="kma-mobile-card-actions">
+                          <button
+                            type="button"
+                            className="btn btn-outline btn-sm"
+                            onClick={() => setModalItem({ kind: 'makeup', data: mk })}
+                          >
+                            Xem đơn
+                          </button>
+                          {mk.status === 'PENDING_REVIEW' && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={isEventLocked || reviewBusy}
+                                onClick={() => handleReviewMakeup(mk, 'APPROVED')}
+                              >
+                                Duyệt
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                disabled={isEventLocked || reviewBusy}
+                                onClick={() => handleReviewMakeup(mk, 'REJECTED')}
+                              >
+                                Từ chối
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+            </div>
+          </>
         )}
         <Pagination
           page={page}
