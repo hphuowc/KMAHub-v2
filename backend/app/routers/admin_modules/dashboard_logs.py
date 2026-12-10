@@ -6,11 +6,12 @@ File: backend/app/routers/admin_modules/dashboard_logs.py
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import extract, or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from ...core.database import get_db
 from ...core.dependencies import require_role
+from ...core.time_utils import apply_year_month_filter
 from ...models.models import (
     AuditLog,
     Category,
@@ -33,12 +34,28 @@ def get_admin_dashboard(
 ):
     """Returns real-time school-wide statistics and recent audit logs from MySQL."""
     _ = current_user
-    total_users = db.query(User).count()
-    locked_users = db.query(User).filter(User.is_active == False).count()  # noqa: E712
-    total_students = db.query(User).filter(User.role == "student").count()
-    total_btc = db.query(User).filter(User.role == "btc").count()
-    total_events = db.query(Event).count()
-    locked_events = db.query(Event).filter(Event.moderation_status == "locked").count()
+    user_stats = (
+        db.query(
+            func.count(User.id).label("total_users"),
+            func.coalesce(func.sum(case((User.is_active == False, 1), else_=0)), 0).label("locked_users"),  # noqa: E712
+            func.coalesce(func.sum(case((User.role == "student", 1), else_=0)), 0).label("total_students"),
+            func.coalesce(func.sum(case((User.role == "btc", 1), else_=0)), 0).label("total_btc"),
+        )
+        .one()
+    )
+    event_stats = (
+        db.query(
+            func.count(Event.id).label("total_events"),
+            func.coalesce(func.sum(case((Event.moderation_status == "locked", 1), else_=0)), 0).label("locked_events"),
+        )
+        .one()
+    )
+    total_users = int(user_stats.total_users or 0)
+    locked_users = int(user_stats.locked_users or 0)
+    total_students = int(user_stats.total_students or 0)
+    total_btc = int(user_stats.total_btc or 0)
+    total_events = int(event_stats.total_events or 0)
+    locked_events = int(event_stats.locked_events or 0)
     total_categories = db.query(Category).count()
     total_locations = db.query(Location).count()
     total_audit_logs = db.query(AuditLog).count()
@@ -79,10 +96,7 @@ def list_audit_logs(
     if role and role != "all":
         query = query.filter(AuditLog.actor_role == role)
     query = apply_audit_action_group_filter(query, action_group)
-    if year:
-        query = query.filter(extract("year", AuditLog.created_at) == year)
-    if month:
-        query = query.filter(extract("month", AuditLog.created_at) == month)
+    query = apply_year_month_filter(query, AuditLog.created_at, year, month)
     if search and search.strip():
         s = f"%{escape_like(search.strip())}%"
         query = query.filter(
@@ -116,10 +130,7 @@ def list_all_login_history(
         query = query.filter(LoginHistory.actor_role == role)
     if status_filter and status_filter != "all":
         query = query.filter(LoginHistory.status == status_filter.upper())
-    if year:
-        query = query.filter(extract("year", LoginHistory.logged_in_at) == year)
-    if month:
-        query = query.filter(extract("month", LoginHistory.logged_in_at) == month)
+    query = apply_year_month_filter(query, LoginHistory.logged_in_at, year, month)
     if search and search.strip():
         s = f"%{escape_like(search.strip())}%"
         query = query.filter(

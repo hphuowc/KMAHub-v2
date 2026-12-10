@@ -27,7 +27,11 @@ from ...schemas.schemas import (
     SystemConfigUpdate,
 )
 from ...services.event_helpers import safe_delete_event_banner
-from ...services.system_config_service import get_runtime_config, record_audit_log
+from ...services.system_config_service import (
+    get_runtime_config,
+    invalidate_runtime_config_cache,
+    record_audit_log,
+)
 from ...services.uploads import delete_uploaded_file, save_uploaded_image
 from .common import upsert_system_config_key
 
@@ -116,7 +120,11 @@ def create_category(
         target=f"{cat.code} — {cat.name}",
         detail=f"Khung ĐRL: +{cat.min_drl} đến +{cat.max_drl}",
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Mã danh mục đã tồn tại.")
     db.refresh(cat)
     return CategoryResponse(
         id=cat.id,
@@ -189,7 +197,11 @@ def update_category(
         target=f"{cat.code} — {cat.name}",
         detail=f"Khung ĐRL: +{cat.min_drl} đến +{cat.max_drl}",
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Mã danh mục đã tồn tại.")
     db.refresh(cat)
     count = db.query(Event).filter(Event.category_id == cat.id).count()
     return CategoryResponse(
@@ -413,6 +425,7 @@ def _persist_system_config(payload: SystemConfigUpdate, current_user: User, db: 
         ),
     )
     db.commit()
+    invalidate_runtime_config_cache()
     return MessageResponse(message="Đã lưu cấu hình hệ thống thành công.")
 
 
@@ -456,6 +469,7 @@ async def upload_home_banner(
             detail=f"Tệp: {orig_name} | Chế độ: {mode_label}",
         )
         db.commit()
+        invalidate_runtime_config_cache()
     except Exception:
         db.rollback()
         delete_uploaded_file(new_url)
@@ -489,6 +503,7 @@ def update_home_banner_mode(
         detail=f"Chế độ hiển thị: {mode_label}",
     )
     db.commit()
+    invalidate_runtime_config_cache()
 
     current_url = get_runtime_config(db).get("home_banner_url") or None
     return {
@@ -516,6 +531,7 @@ def delete_home_banner(
         detail="Đã gỡ ảnh bìa tùy chỉnh | Khôi phục giao diện mặc định.",
     )
     db.commit()
+    invalidate_runtime_config_cache()
 
     if old_url:
         safe_delete_event_banner(db, old_url)

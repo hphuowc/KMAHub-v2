@@ -219,6 +219,7 @@ class EventRegistration(Base):
 # ----------------------------------------------------------------------------
 class Attendance(Base):
     __tablename__ = "attendances"
+    __table_args__ = (UniqueConstraint("event_id", "user_id", "check_type", name="uk_att_event_user_phase"),)
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     event_id = Column(String(50), ForeignKey("events.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -229,7 +230,7 @@ class Attendance(Base):
     # GPS metrics (nullable for manual makeup approvals without GPS)
     user_latitude = Column(Numeric(10, 8), nullable=True)
     user_longitude = Column(Numeric(11, 8), nullable=True)
-    distance_meters = Column(Numeric(8, 2), nullable=True)
+    distance_meters = Column(Numeric(10, 2), nullable=True)
     gps_accuracy = Column(Numeric(8, 2), nullable=True)
     gps_valid = Column(Boolean, default=True, nullable=False)
 
@@ -241,6 +242,8 @@ class Attendance(Base):
     frame2_image_url = Column(String(255), nullable=True, index=True)
     frame1_sha256 = Column(String(64), nullable=True, index=True)
     frame1_phash = Column(String(32), nullable=True, index=True)
+    frame2_sha256 = Column(String(64), nullable=True, index=True)
+    frame2_phash = Column(String(16), nullable=True)
     liveness_passed = Column(Boolean, default=False, nullable=False)
     liveness_score = Column(Numeric(5, 2), nullable=True)
     liveness_challenge = Column(String(30), nullable=True)

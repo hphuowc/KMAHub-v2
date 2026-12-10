@@ -5,6 +5,7 @@ File: backend/app/routers/notifications.py
 
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, and_
@@ -18,15 +19,104 @@ from ..schemas.schemas import NotificationResponse, MessageResponse
 router = APIRouter(prefix="/notifications", tags=["Notifications"])
 
 
+def _direct_allowed_roles(current_user: User) -> List[str]:
+    """Admins also manage events as organizers, so they receive direct 'btc' organizer notifications."""
+    roles = [current_user.role, "all"]
+    if current_user.role == "admin":
+        roles.append("btc")
+    return roles
+
+
 def _user_notif_scope(current_user: User):
+    broadcast_roles = [current_user.role, "all"]
+    direct_roles = _direct_allowed_roles(current_user)
     broadcast_base = Notification.user_id.is_(None)
     if current_user.created_at is not None:
         broadcast_base = and_(broadcast_base, Notification.created_at >= current_user.created_at)
     return or_(
-        Notification.user_id == current_user.id,
-        and_(broadcast_base, Notification.target_role == current_user.role),
-        and_(broadcast_base, Notification.target_role == "all"),
+        and_(
+            Notification.user_id == current_user.id,
+            Notification.target_role.in_(direct_roles),
+        ),
+        and_(
+            broadcast_base,
+            Notification.target_role.in_(broadcast_roles),
+        ),
     )
+
+
+def _visible_broadcast_ids(db: Session, current_user: User) -> List[int]:
+    """Returns IDs of all broadcast notifications visible to `current_user` (matching `_user_notif_scope`)."""
+    broadcast_q = db.query(Notification.id).filter(
+        Notification.user_id.is_(None),
+        Notification.target_role.in_([current_user.role, "all"]),
+    )
+    if current_user.created_at is not None:
+        broadcast_q = broadcast_q.filter(Notification.created_at >= current_user.created_at)
+    return [row[0] for row in broadcast_q.all()]
+
+
+def _upsert_broadcast_reads(
+    db: Session,
+    user_id: str,
+    ids: List[int],
+    is_deleted: bool,
+) -> None:
+    """Bulk upserts per-user `notification_reads` rows for broadcasts (MySQL native + safe fallback)."""
+    if not ids:
+        return
+    now = vn_now()
+    rows = [
+        {
+            "notification_id": nid,
+            "user_id": user_id,
+            "read_at": now,
+            "is_deleted": is_deleted,
+        }
+        for nid in ids
+    ]
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "mysql":
+        for i in range(0, len(rows), 500):
+            chunk = rows[i : i + 500]
+            if is_deleted:
+                stmt = mysql_insert(NotificationRead).values(chunk).on_duplicate_key_update(is_deleted=True)
+            else:
+                stmt = mysql_insert(NotificationRead).values(chunk).prefix_with("IGNORE")
+            db.execute(stmt)
+        return
+
+    existing_ids = {
+        row[0]
+        for row in db.query(NotificationRead.notification_id)
+        .filter(
+            NotificationRead.user_id == user_id,
+            NotificationRead.notification_id.in_(ids),
+        )
+        .all()
+    }
+    if is_deleted and existing_ids:
+        db.query(NotificationRead).filter(
+            NotificationRead.user_id == user_id,
+            NotificationRead.notification_id.in_(existing_ids),
+        ).update({"is_deleted": True}, synchronize_session=False)
+    missing = [r for r in rows if r["notification_id"] not in existing_ids]
+    if missing:
+        try:
+            with db.begin_nested():
+                db.bulk_insert_mappings(NotificationRead, missing)
+        except IntegrityError:
+            for row in missing:
+                try:
+                    with db.begin_nested():
+                        db.add(NotificationRead(**row))
+                        db.flush()
+                except IntegrityError:
+                    if is_deleted:
+                        db.query(NotificationRead).filter(
+                            NotificationRead.user_id == user_id,
+                            NotificationRead.notification_id == row["notification_id"],
+                        ).update({"is_deleted": True}, synchronize_session=False)
 
 
 @router.get("", response_model=List[NotificationResponse])
@@ -36,42 +126,30 @@ def get_notifications(
 ):
     """
     Returns recent non-deleted notifications targeting the user or broadcast to their role / all users.
-    SEC-08: Broadcast notifications resolve `is_read` and `is_deleted` strictly per-user via `notification_reads`.
+    SEC-08: Broadcast notifications resolve `is_read` and `is_deleted` strictly per-user via
+    a single LEFT OUTER JOIN against `notification_reads`.
     """
-    deleted_broadcast_ids = [
-        row[0]
-        for row in db.query(NotificationRead.notification_id)
-        .filter(
-            NotificationRead.user_id == current_user.id,
-            NotificationRead.is_deleted == True,  # noqa: E712
+    rows = (
+        db.query(Notification, NotificationRead.notification_id, NotificationRead.is_deleted)
+        .outerjoin(
+            NotificationRead,
+            and_(
+                NotificationRead.notification_id == Notification.id,
+                NotificationRead.user_id == current_user.id,
+            ),
         )
-        .all()
-    ]
-
-    q = db.query(Notification).filter(_user_notif_scope(current_user))
-    if deleted_broadcast_ids:
-        q = q.filter(
+        .filter(
+            _user_notif_scope(current_user),
             or_(
                 Notification.user_id == current_user.id,
-                ~Notification.id.in_(deleted_broadcast_ids),
-            )
-        )
-
-    notifs = q.order_by(Notification.created_at.desc()).limit(30).all()
-
-    broadcast_ids = [n.id for n in notifs if n.user_id is None]
-    read_broadcast_ids = set()
-    if broadcast_ids:
-        read_broadcast_ids = {
-            row[0]
-            for row in db.query(NotificationRead.notification_id)
-            .filter(
-                NotificationRead.user_id == current_user.id,
-                NotificationRead.notification_id.in_(broadcast_ids),
+                NotificationRead.notification_id.is_(None),
                 NotificationRead.is_deleted == False,  # noqa: E712
-            )
-            .all()
-        }
+            ),
+        )
+        .order_by(Notification.created_at.desc(), Notification.id.desc())
+        .limit(30)
+        .all()
+    )
 
     return [
         NotificationResponse(
@@ -80,10 +158,14 @@ def get_notifications(
             content=n.content,
             type=n.type,
             link=n.link,
-            is_read=bool(n.is_read) if n.user_id == current_user.id else (n.id in read_broadcast_ids),
+            is_read=(
+                bool(n.is_read)
+                if n.user_id == current_user.id
+                else (read_nid is not None and not bool(read_is_deleted))
+            ),
             created_at=n.created_at,
         )
-        for n in notifs
+        for n, read_nid, read_is_deleted in rows
     ]
 
 
@@ -139,48 +221,16 @@ def mark_all_read(
     db: Session = Depends(get_db),
 ):
     """Marks all notifications visible to the current user as read (per-user for broadcasts — SEC-08)."""
-    # 1. Direct notifications owned by this user
+    # 1. Direct notifications owned by this user in their active role
     db.query(Notification).filter(
         Notification.user_id == current_user.id,
+        Notification.target_role.in_(_direct_allowed_roles(current_user)),
         Notification.is_read == False,  # noqa: E712
     ).update({"is_read": True}, synchronize_session=False)
 
-    # 2. Broadcast notifications visible to this user's role
-    broadcast_ids = [
-        row[0]
-        for row in db.query(Notification.id)
-        .filter(
-            Notification.user_id.is_(None),
-            Notification.target_role.in_([current_user.role, "all"]),
-        )
-        .all()
-    ]
-    if broadcast_ids:
-        already_recorded = {
-            row[0]
-            for row in db.query(NotificationRead.notification_id)
-            .filter(
-                NotificationRead.user_id == current_user.id,
-                NotificationRead.notification_id.in_(broadcast_ids),
-            )
-            .all()
-        }
-        now = vn_now()
-        for nid in broadcast_ids:
-            if nid not in already_recorded:
-                try:
-                    with db.begin_nested():
-                        db.add(
-                            NotificationRead(
-                                notification_id=nid,
-                                user_id=current_user.id,
-                                read_at=now,
-                                is_deleted=False,
-                            )
-                        )
-                        db.flush()
-                except IntegrityError:
-                    pass
+    # 2. Broadcast notifications visible to this user's role (matching get_notifications scope)
+    broadcast_ids = _visible_broadcast_ids(db, current_user)
+    _upsert_broadcast_reads(db, current_user.id, broadcast_ids, is_deleted=False)
 
     db.commit()
     return MessageResponse(message="Đã đánh dấu tất cả đã đọc.")
@@ -256,53 +306,17 @@ def delete_all_notifications(
     - Personal notifications are hard-deleted.
     - Broadcast notifications are marked `is_deleted = True` strictly for `current_user.id`.
     """
-    # 1. Remove personal notifications owned by this user
-    db.query(Notification).filter(Notification.user_id == current_user.id).delete(
+    # 1. Remove personal notifications owned by this user in their active role
+    db.query(Notification).filter(
+        Notification.user_id == current_user.id,
+        Notification.target_role.in_(_direct_allowed_roles(current_user)),
+    ).delete(
         synchronize_session=False
     )
 
-    # 2. Mark all visible broadcast notifications deleted strictly for this user
-    broadcast_ids = [
-        row[0]
-        for row in db.query(Notification.id)
-        .filter(
-            Notification.user_id.is_(None),
-            Notification.target_role.in_([current_user.role, "all"]),
-        )
-        .all()
-    ]
-    if broadcast_ids:
-        existing_rows = (
-            db.query(NotificationRead.notification_id)
-            .filter(
-                NotificationRead.user_id == current_user.id,
-                NotificationRead.notification_id.in_(broadcast_ids),
-            )
-            .all()
-        )
-        existing_ids = {row[0] for row in existing_rows}
-        if existing_ids:
-            db.query(NotificationRead).filter(
-                NotificationRead.user_id == current_user.id,
-                NotificationRead.notification_id.in_(existing_ids),
-            ).update({"is_deleted": True}, synchronize_session=False)
-
-        now = vn_now()
-        for nid in broadcast_ids:
-            if nid not in existing_ids:
-                try:
-                    with db.begin_nested():
-                        db.add(
-                            NotificationRead(
-                                notification_id=nid,
-                                user_id=current_user.id,
-                                read_at=now,
-                                is_deleted=True,
-                            )
-                        )
-                        db.flush()
-                except IntegrityError:
-                    pass
+    # 2. Mark all visible broadcast notifications deleted strictly for this user (matching get_notifications scope)
+    broadcast_ids = _visible_broadcast_ids(db, current_user)
+    _upsert_broadcast_reads(db, current_user.id, broadcast_ids, is_deleted=True)
 
     db.commit()
     return MessageResponse(message="Đã xóa toàn bộ thông báo.")

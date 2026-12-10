@@ -1,104 +1,21 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { KmaTimeRules } from '../../core/config.js';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { haversineMeters, formatDateTimeVN } from '../../core/dataStore.js';
 import { phaseLabelVN } from '../../core/listUtils.js';
+import {
+  detectInAppBrowser,
+  isCameraSecureContext,
+  describeCameraError,
+  openFrontCameraStream,
+  extractQrPayload,
+  captureCompressedFrame,
+} from '../../core/cameraQrUtils.js';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
-
-const IN_APP_BROWSER_RE = /(zalo|fban|fbav|fb_iab|messenger|instagram|bytedance|tiktok|line\/)/i;
-
-function detectInAppBrowser() {
-  if (typeof navigator === 'undefined') return '';
-  const ua = navigator.userAgent || '';
-  const m = ua.match(IN_APP_BROWSER_RE);
-  return m ? m[0] : '';
-}
-
-function isCameraSecureContext() {
-  if (typeof window === 'undefined') return true;
-  if (window.isSecureContext) return true;
-  const host = window.location?.hostname || '';
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
-}
-
-function describeCameraError(err, secure) {
-  if (!secure || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    return 'Trình duyệt di động khóa quyền Camera trên địa chỉ HTTP (http://...). Hãy mở trang bằng HTTPS (https://...) để hệ thống hỏi quyền Camera.';
-  }
-  const name = err?.name || '';
-  const msg = String(err?.message || err || '');
-  if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || /denied|permission/i.test(msg)) {
-    return 'Quyền Camera đang bị từ chối. Hãy bấm vào biểu tượng khóa/cài đặt trên thanh địa chỉ trình duyệt → Camera → Cho phép rồi thử lại.';
-  }
-  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-    return 'Không tìm thấy thiết bị Camera khả dụng trên máy.';
-  }
-  if (name === 'NotReadableError' || name === 'TrackStartError') {
-    return 'Camera đang được ứng dụng hoặc tab khác sử dụng. Hãy đóng ứng dụng camera khác rồi bấm thử lại.';
-  }
-  if (name === 'OverconstrainedError') {
-    return 'Không tương thích độ phân giải camera. Vui lòng thử bấm lại nút bật Camera.';
-  }
-  return `Không mở được Camera (${msg || 'lỗi không xác định'}). Vui lòng kiểm tra quyền Camera trên trình duyệt.`;
-}
-
-async function openFrontCameraStream() {
-  const attempts = [
-    { video: { facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
-    { video: { facingMode: 'user' }, audio: false },
-    { video: true, audio: false },
-  ];
-  let lastErr = null;
-  for (const constraints of attempts) {
-    try {
-      return await navigator.mediaDevices.getUserMedia(constraints);
-    } catch (err) {
-      lastErr = err;
-      const name = err?.name || '';
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
-        throw err;
-      }
-    }
-  }
-  throw lastErr || new Error('Không thể khởi tạo luồng camera.');
-}
-
-function extractQrPayload(raw) {
-  const text = String(raw || '').trim();
-  if (!text) return '';
-  try {
-    if (/^https?:\/\//i.test(text)) {
-      const url = new URL(text);
-      const qParam =
-        url.searchParams.get('qr') ||
-        url.searchParams.get('qr_payload') ||
-        url.searchParams.get('code') ||
-        url.searchParams.get('token');
-      if (qParam && qParam.trim()) return qParam.trim();
-    }
-  } catch {
-    // Raw event:slot:hmac payload
-  }
-  return text;
-}
-
-async function captureCompressedFrame(videoEl, maxDim = 480, quality = 0.82) {
-  if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) return null;
-  const vw = videoEl.videoWidth;
-  const vh = videoEl.videoHeight;
-  const scale = Math.min(1, maxDim / Math.max(vw, vh));
-  const w = Math.max(160, Math.round(vw * scale));
-  const h = Math.max(160, Math.round(vh * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  ctx.drawImage(videoEl, 0, 0, w, h);
-  return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
-}
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 
 export default function AttendancePage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -106,11 +23,16 @@ export default function AttendancePage() {
   const initialQueryEventIdRef = useRef(queryEventId);
   const gpsReqSeqRef = useRef(0);
   const cameraReqSeqRef = useRef(0);
+  const qrReqSeqRef = useRef(0);
+  const eventSeqRef = useRef(0);
+  const contextReqSeqRef = useRef(0);
+  const beginSessionRef = useRef(null);
   const startingQrRef = useRef(false);
   const mountedRef = useRef(true);
   const cameraStartTimerRef = useRef(null);
   const videoAttachTimerRef = useRef(null);
   const qrHandlingRef = useRef(false);
+  const startingSessionRef = useRef(false);
   const verifyingRef = useRef(false);
   const frame1Ref = useRef(null);
   const frame2Ref = useRef(null);
@@ -130,6 +52,7 @@ export default function AttendancePage() {
   const [events, setEvents] = useState([]);
   const [runtimeCfg, setRuntimeCfg] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [currentAttEventId, setCurrentAttEventId] = useState(queryEventId);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -187,6 +110,7 @@ export default function AttendancePage() {
   }, []);
 
   const stopQrScanner = useCallback(async () => {
+    qrReqSeqRef.current += 1;
     try {
       if (qrScannerRef.current) {
         const scanner = qrScannerRef.current;
@@ -223,13 +147,15 @@ export default function AttendancePage() {
   }, []);
 
   const loadAttendanceContext = useCallback(async () => {
+    const reqId = ++contextReqSeqRef.current;
     setLoading(true);
+    setLoadError('');
     try {
       const [evRes, cfgRes] = await Promise.all([
         KmaApi.get('/events?registered_only=true'),
         KmaApi.get('/attendance/window-config').catch(() => null),
       ]);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || contextReqSeqRef.current !== reqId) return;
       const list = Array.isArray(evRes) ? evRes : [];
       setEvents(list);
       if (cfgRes) setRuntimeCfg(cfgRes);
@@ -242,16 +168,20 @@ export default function AttendancePage() {
         return ongoing?.id || list[0]?.id || '';
       });
     } catch (err) {
+      if (isAbortError(err) || contextReqSeqRef.current !== reqId) return;
       if (mountedRef.current) {
-        toast.error(err.message || 'Không thể tải danh sách sự kiện điểm danh.');
+        const msg = err.message || 'Không thể tải danh sách sự kiện điểm danh.';
+        setLoadError(msg);
+        toast.error(msg);
       }
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (mountedRef.current && contextReqSeqRef.current === reqId) setLoading(false);
     }
   }, [toast]);
 
   useEffect(() => {
     if (queryEventId && events.some((e) => e.id === queryEventId) && queryEventId !== currentAttEventId) {
+      eventSeqRef.current += 1;
       setCurrentAttEventId(queryEventId);
       setSession(null);
       setQrError('');
@@ -319,7 +249,7 @@ export default function AttendancePage() {
         stopCamera();
         setSession(null);
         clearCapturedFrames();
-        setDoneState(null);
+        setDoneState((prev) => (prev?.action === 'RETRY' || prev?.kind === 'RETRY' ? prev : null));
         toast.warning(
           `Phiên xác thực ${ttlLabel} giây đã hết hạn. Vui lòng quét lại mã QR hoặc bắt đầu phiên mới.`
         );
@@ -352,6 +282,21 @@ export default function AttendancePage() {
       stopQrScanner();
     }
   }, [qrScanning, currentActivePhase, stopQrScanner]);
+
+  // Cleanly close Step 2 if attendance window closes while session is open
+  useEffect(() => {
+    if (session && currentActivePhase === 'CLOSED' && !verifyingRef.current) {
+      stopCamera();
+      setSession(null);
+      clearCapturedFrames();
+      setDoneState({
+        kind: 'INVALID',
+        title: 'Khung giờ điểm danh đã đóng',
+        desc: 'Thời gian mở điểm danh của sự kiện đã kết thúc. Phiên xác thực khuôn mặt đã được đóng tự động.',
+      });
+      toast.warning('Khung giờ điểm danh của sự kiện đã đóng. Phiên xác thực đã kết thúc.');
+    }
+  }, [session, currentActivePhase, stopCamera, clearCapturedFrames, toast]);
 
   const requestGps = useCallback(() => {
     if (!evId || !Number.isFinite(evLat) || !Number.isFinite(evLng)) return;
@@ -429,13 +374,21 @@ export default function AttendancePage() {
         settled = true;
         clearTimeout(fallbackTimer);
         if (!mountedRef.current || gpsReqSeqRef.current !== reqSeq) return;
+        let msg = 'Không lấy được tọa độ GPS. Hãy bật quyền Vị trí trên trình duyệt rồi bấm "Làm mới GPS".';
+        if (err?.code === 1) {
+          msg = 'Quyền truy cập vị trí (GPS) bị từ chối. Hãy cấp quyền Vị trí trong cài đặt trình duyệt rồi bấm "Làm mới GPS".';
+        } else if (err?.code === 2) {
+          msg = 'Không thể xác định vị trí GPS hiện tại (tín hiệu yếu hoặc dịch vụ vị trí đang tắt). Hãy bật GPS thiết bị rồi bấm "Làm mới GPS".';
+        } else if (err?.code === 3) {
+          msg = 'Hết thời gian chờ định vị GPS. Hãy di chuyển ra nơi thoáng sóng và bấm "Làm mới GPS" để thử lại.';
+        }
         setGpsState({
           status: 'error',
           lat: null,
           lng: null,
           accuracy: null,
           distance: null,
-          message: `Không lấy được GPS (${err.message || 'bị từ chối quyền'}). Hãy bật quyền Vị trí trên trình duyệt.`,
+          message: msg,
         });
       },
       { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
@@ -512,9 +465,9 @@ export default function AttendancePage() {
       });
       return;
     }
+    stopCamera();
+    const camSeq = ++cameraReqSeqRef.current;
     try {
-      stopCamera();
-      const camSeq = ++cameraReqSeqRef.current;
       const stream = await openFrontCameraStream();
       if (!mountedRef.current || cameraReqSeqRef.current !== camSeq) {
         stream.getTracks().forEach((t) => t.stop());
@@ -542,7 +495,7 @@ export default function AttendancePage() {
         attachAndPlay();
       }, 80);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || cameraReqSeqRef.current !== camSeq) return;
       if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
         setCameraPerm('denied');
       }
@@ -555,12 +508,23 @@ export default function AttendancePage() {
 
   const beginAttendanceSession = useCallback(
     async (qrPayload = null) => {
-      if (!ev || inAppBrowser) return;
+      if (startingSessionRef.current || !ev || inAppBrowser) return;
+      if (gpsState.status !== 'ready') {
+        const msg =
+          gpsState.status === 'error'
+            ? 'Chưa có tọa độ GPS hợp lệ. Vui lòng bật quyền Vị trí và bấm "Làm mới GPS" trước khi bắt đầu điểm danh.'
+            : 'Hệ thống đang định vị GPS của bạn. Vui lòng đợi giây lát hoặc bấm "Làm mới GPS" rồi thử lại.';
+        setQrError(msg);
+        toast.warning(msg);
+        return;
+      }
       const curWin = KmaTimeRules.evaluateAttendanceWindow(ev, Date.now(), runtimeCfg);
       if (curWin.activePhase === 'CLOSED') {
         toast.warning('Hiện đang ngoài khung thời gian mở điểm danh của sự kiện.');
         return;
       }
+      const startEventSeq = eventSeqRef.current;
+      startingSessionRef.current = true;
       setStartingSession(true);
       setQrError('');
       try {
@@ -569,8 +533,9 @@ export default function AttendancePage() {
           check_type: curWin.activePhase,
           qr_payload: qrPayload,
         });
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || eventSeqRef.current !== startEventSeq) return;
         await stopQrScanner();
+        if (!mountedRef.current || eventSeqRef.current !== startEventSeq) return;
         clearCapturedFrames();
         setShowManualQr(false);
         setRemainingAttempts(typeof res.remaining_attempts === 'number' ? res.remaining_attempts : 3);
@@ -593,19 +558,22 @@ export default function AttendancePage() {
         }
         cameraStartTimerRef.current = setTimeout(() => {
           cameraStartTimerRef.current = null;
-          if (mountedRef.current) startCamera();
+          if (mountedRef.current && eventSeqRef.current === startEventSeq) startCamera();
         }, 260);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || eventSeqRef.current !== startEventSeq) return;
         const msg = err.message || 'Không thể khởi tạo phiên điểm danh.';
         setQrError(msg);
         toast.error(msg);
       } finally {
+        startingSessionRef.current = false;
         if (mountedRef.current) setStartingSession(false);
       }
     },
-    [ev, inAppBrowser, runtimeCfg, stopQrScanner, clearCapturedFrames, startCamera, toast]
+    [ev, inAppBrowser, gpsState.status, runtimeCfg, stopQrScanner, clearCapturedFrames, startCamera, toast]
   );
+
+  beginSessionRef.current = beginAttendanceSession;
 
   const startQrScanner = async () => {
     if (!ev || startingQrRef.current || inAppBrowser) return;
@@ -614,6 +582,7 @@ export default function AttendancePage() {
       const msg = describeCameraError(null, secureContext);
       setCameraPerm('insecure');
       setQrError(msg);
+      setShowManualQr(true);
       toast.error(msg);
       return;
     }
@@ -627,6 +596,7 @@ export default function AttendancePage() {
       startingQrRef.current = false;
       return;
     }
+    const qrSeq = ++qrReqSeqRef.current;
 
     // Synchronously show container before starting Html5Qrcode so clientWidth > 0 and iOS Safari permits playback inside user gesture
     if (qrReaderRef.current) {
@@ -634,6 +604,28 @@ export default function AttendancePage() {
     }
     setQrScanning(true);
     qrHandlingRef.current = false;
+
+    const cleanupStaleScanner = async (instance) => {
+      if (!instance) return;
+      try {
+        if (instance.isScanning) {
+          await instance.stop();
+        }
+      } catch {
+        // ignore stop race
+      }
+      try {
+        await instance.clear();
+      } catch {
+        // ignore clear race
+      }
+      if (qrScannerRef.current === instance) {
+        qrScannerRef.current = null;
+      }
+      if (qrReaderRef.current) {
+        qrReaderRef.current.style.display = 'none';
+      }
+    };
 
     const onDecode = async (decodedText) => {
       if (qrHandlingRef.current) return;
@@ -644,14 +636,17 @@ export default function AttendancePage() {
       await stopQrScanner();
       if (!mountedRef.current) return;
       toast.info('Đã đọc mã QR, đang tự động xác thực phiên điểm danh...');
-      await beginAttendanceSession(cleanCode);
+      await beginSessionRef.current?.(cleanCode);
     };
 
     try {
       const { Html5Qrcode } = await import('html5-qrcode');
-      if (!mountedRef.current) return;
-      const scanner = new Html5Qrcode('kma-qr-reader');
-      qrScannerRef.current = scanner;
+      if (!mountedRef.current || qrReqSeqRef.current !== qrSeq) {
+        if (qrReaderRef.current) qrReaderRef.current.style.display = 'none';
+        return;
+      }
+      let activeScanner = new Html5Qrcode('kma-qr-reader');
+      qrScannerRef.current = activeScanner;
       const scanConfig = {
         fps: 12,
         aspectRatio: 1.0,
@@ -662,40 +657,51 @@ export default function AttendancePage() {
       };
 
       try {
-        await scanner.start({ facingMode: 'environment' }, scanConfig, onDecode, () => {});
+        await activeScanner.start({ facingMode: 'environment' }, scanConfig, onDecode, () => {});
+        if (!mountedRef.current || qrReqSeqRef.current !== qrSeq) {
+          await cleanupStaleScanner(activeScanner);
+          return;
+        }
       } catch (firstErr) {
+        if (!mountedRef.current || qrReqSeqRef.current !== qrSeq) {
+          await cleanupStaleScanner(activeScanner);
+          return;
+        }
         const name = firstErr?.name || '';
         if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
           throw firstErr;
         }
-        try {
-          if (scanner.isScanning) await scanner.stop();
-        } catch {
-          // ignore
-        }
-        try {
-          await scanner.clear();
-        } catch {
-          // ignore
-        }
+        await cleanupStaleScanner(activeScanner);
         const cams = await Html5Qrcode.getCameras();
+        if (!mountedRef.current || qrReqSeqRef.current !== qrSeq) {
+          if (qrReaderRef.current) qrReaderRef.current.style.display = 'none';
+          return;
+        }
         if (!cams || cams.length === 0) throw firstErr;
         const rear = cams.find((c) => /back|rear|environment/i.test(c.label || '')) || cams[cams.length - 1];
+        if (qrReaderRef.current) {
+          qrReaderRef.current.style.display = 'block';
+        }
         const fallbackScanner = new Html5Qrcode('kma-qr-reader');
+        activeScanner = fallbackScanner;
         qrScannerRef.current = fallbackScanner;
         await fallbackScanner.start(rear.id, scanConfig, onDecode, () => {});
+        if (!mountedRef.current || qrReqSeqRef.current !== qrSeq) {
+          await cleanupStaleScanner(fallbackScanner);
+          return;
+        }
       }
 
-      if (mountedRef.current) {
+      if (mountedRef.current && qrReqSeqRef.current === qrSeq) {
         setCameraPerm('granted');
       } else {
-        await stopQrScanner();
+        await cleanupStaleScanner(activeScanner);
       }
     } catch (err) {
       if (qrReaderRef.current) {
         qrReaderRef.current.style.display = 'none';
       }
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || qrReqSeqRef.current !== qrSeq) return;
       qrScannerRef.current = null;
       setQrScanning(false);
       if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
@@ -703,6 +709,7 @@ export default function AttendancePage() {
       }
       const msg = `${describeCameraError(err, secureContext)} Bạn có thể dùng mục nhập mã thủ công dự phòng bên dưới.`;
       setQrError(msg);
+      setShowManualQr(true);
       toast.error(describeCameraError(err, secureContext));
     } finally {
       startingQrRef.current = false;
@@ -745,10 +752,12 @@ export default function AttendancePage() {
       return;
     }
 
+    const verifyEventSeq = eventSeqRef.current;
     verifyingRef.current = true;
     setVerifying(true);
     try {
       const blob2 = await captureCompressedFrame(videoRef.current, 480, 0.82);
+      if (!mountedRef.current || eventSeqRef.current !== verifyEventSeq) return;
       if (!blob2) {
         toast.error('Không chụp được ảnh Bước 2, hãy thử lại.');
         return;
@@ -769,7 +778,7 @@ export default function AttendancePage() {
       formData.append('face_image_2', blob2, 'frame2_liveness.jpg');
 
       const res = await KmaApi.uploadForm('/attendance/verify', formData);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || eventSeqRef.current !== verifyEventSeq) return;
       const checkedTime = formatDateTimeVN(res.checked_at);
 
       if (res.action === 'RETRY') {
@@ -778,10 +787,24 @@ export default function AttendancePage() {
             ? Math.max(0, res.remaining_attempts)
             : Math.max(0, remainingAttempts - 1);
         setRemainingAttempts(nextRem);
-        const nextAttempt = Math.min(3, Math.max(1, 3 - nextRem + 1));
         clearCapturedFrames();
+        if (nextRem === 0) {
+          stopCamera();
+          setSession(null);
+          setDoneState({
+            kind: 'INVALID',
+            title: 'Đã hết lượt thử trong phiên này',
+            desc:
+              res.message ||
+              'Bạn đã sử dụng hết lượt thử chụp khuôn mặt trong phiên hiện tại. Vui lòng quét lại mã QR hoặc bắt đầu phiên mới.',
+          });
+          toast.error(res.message || 'Đã hết lượt thử trong phiên này. Vui lòng bắt đầu phiên mới.');
+          return;
+        }
+        const nextAttempt = Math.min(3, Math.max(1, 3 - nextRem + 1));
         setDoneState({
           kind: 'RETRY',
+          action: 'RETRY',
           title: `Chưa đạt: vui lòng thử chụp lại (Lần ${nextAttempt}/3, còn ${nextRem} lượt)`,
           desc: res.message,
         });
@@ -821,7 +844,16 @@ export default function AttendancePage() {
       }
       refreshNotifications();
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && eventSeqRef.current === verifyEventSeq) {
+        setFrame2((prev) => {
+          if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+          return null;
+        });
+        if (session?.expiresAtMs && Date.now() >= session.expiresAtMs - 500) {
+          stopCamera();
+          setSession(null);
+          clearCapturedFrames();
+        }
         toast.error(err.message || 'Điểm danh thất bại. Vui lòng thử lại.');
       }
     } finally {
@@ -840,6 +872,19 @@ export default function AttendancePage() {
             Đang tải dữ liệu phiên điểm danh...
           </div>
         </div>
+      </div>
+    );
+  }
+
+  if (loadError && !ev) {
+    return (
+      <div style={{ maxWidth: 720, margin: '32px auto' }}>
+        <LoadErrorState
+          variant="card"
+          title="Không thể tải dữ liệu điểm danh"
+          message={loadError}
+          onRetry={loadAttendanceContext}
+        />
       </div>
     );
   }
@@ -906,20 +951,49 @@ export default function AttendancePage() {
             Trình duyệt trong Zalo / Messenger / Facebook thường chặn quyền Camera hoặc GPS. Vui lòng bấm biểu tượng{' '}
             <strong>⋮ / Chia sẻ → Mở bằng Safari (iPhone) hoặc Chrome (Android)</strong> để điểm danh nhanh chóng.
           </p>
+          <input
+            type="text"
+            className="form-input"
+            readOnly
+            value={typeof window !== 'undefined' ? window.location.href : ''}
+            onFocus={(e) => e.target.select()}
+            onClick={(e) => e.target.select()}
+            aria-label="Đường dẫn trang điểm danh"
+            style={{ marginBottom: 10, fontSize: 12.5, background: '#ffffff' }}
+          />
           <button
             type="button"
             className="btn btn-primary btn-sm"
             onClick={async () => {
-              if (!navigator.clipboard?.writeText) {
-                toast.error('Trình duyệt không hỗ trợ sao chép tự động, hãy sao chép URL trên thanh địa chỉ.');
-                return;
+              const href = window.location.href;
+              try {
+                if (navigator.clipboard?.writeText) {
+                  await navigator.clipboard.writeText(href);
+                  toast.info('Đã sao chép đường dẫn, hãy dán vào Safari hoặc Chrome.');
+                  return;
+                }
+              } catch {
+                // Fall back to execCommand below
               }
               try {
-                await navigator.clipboard.writeText(window.location.href);
-                toast.info('Đã sao chép đường dẫn, hãy dán vào Safari hoặc Chrome.');
+                const ta = document.createElement('textarea');
+                ta.value = href;
+                ta.setAttribute('readonly', '');
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                ta.setSelectionRange(0, href.length);
+                const ok = document.execCommand('copy');
+                document.body.removeChild(ta);
+                if (ok) {
+                  toast.info('Đã sao chép đường dẫn, hãy dán vào Safari hoặc Chrome.');
+                  return;
+                }
               } catch {
-                toast.error('Không thể truy cập bộ nhớ tạm, hãy sao chép URL trên thanh địa chỉ.');
+                // ignore fallback error
               }
+              toast.error('Không thể sao chép tự động, hãy chạm vào ô đường dẫn phía trên để sao chép thủ công.');
             }}
           >
             Sao chép link để mở bằng Chrome / Safari
@@ -948,8 +1022,10 @@ export default function AttendancePage() {
           style={{ maxWidth: 340 }}
           aria-label="Chọn sự kiện điểm danh"
           value={currentAttEventId}
+          disabled={startingSession || verifying}
           onChange={(e) => {
             const nextId = e.target.value;
+            eventSeqRef.current += 1;
             setCurrentAttEventId(nextId);
             setSearchParams({ event_id: nextId }, { replace: true });
             setSession(null);
@@ -1037,8 +1113,13 @@ export default function AttendancePage() {
           )}
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button type="button" className="btn btn-outline btn-sm" onClick={requestGps}>
-            Làm mới GPS
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            onClick={requestGps}
+            disabled={gpsState.status === 'loading'}
+          >
+            {gpsState.status === 'loading' ? 'Đang định vị...' : 'Làm mới GPS'}
           </button>
           {cameraPerm === 'granted' ? (
             <span className="badge badge-success" style={{ padding: '6px 12px', fontSize: 13 }}>
@@ -1049,7 +1130,7 @@ export default function AttendancePage() {
               type="button"
               className="btn btn-sm btn-outline"
               onClick={requestCameraPermission}
-              disabled={checkingCameraPerm}
+              disabled={checkingCameraPerm || Boolean(inAppBrowser)}
             >
               {checkingCameraPerm
                 ? 'Đang hỏi quyền Camera...'
@@ -1129,7 +1210,8 @@ export default function AttendancePage() {
                     </button>
                   )}
                   <span style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
-                    Mã QR đổi mỗi 5 giây trên màn chiếu. Quét xong hệ thống tự điền mã và mở phiên chụp mặt 25 giây.
+                    Mã QR đổi mỗi 5 giây trên màn chiếu. Quét xong hệ thống tự điền mã và mở phiên chụp mặt{' '}
+                    {runtimeCfg?.session_nonce_ttl_seconds || 25} giây.
                   </span>
                 </div>
 

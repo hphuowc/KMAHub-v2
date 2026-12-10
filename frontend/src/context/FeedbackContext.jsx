@@ -1,5 +1,10 @@
 import { createContext, useContext, useState, useCallback, useEffect, useRef, useMemo } from 'react';
-import { acquireBodyScrollLock, releaseBodyScrollLock } from '../components/Modal.jsx';
+import { createPortal } from 'react-dom';
+import {
+  acquireBodyScrollLock,
+  releaseBodyScrollLock,
+  trapFocusOnTab,
+} from '../components/Modal.jsx';
 
 const FeedbackContext = createContext(null);
 
@@ -10,6 +15,8 @@ export function FeedbackProvider({ children }) {
   const [dialog, setDialog] = useState(null);
   const [promptValue, setPromptValue] = useState('');
   const resolverRef = useRef(null);
+  const dialogBoxRef = useRef(null);
+  const confirmPrimaryBtnRef = useRef(null);
 
   const dismissToast = useCallback((id) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -106,16 +113,49 @@ export function FeedbackProvider({ children }) {
 
   useEffect(() => {
     if (!dialog) return undefined;
+    const prevActive = document.activeElement;
+    if (dialog.kind === 'confirm') {
+      window.requestAnimationFrame(() => {
+        if (confirmPrimaryBtnRef.current) {
+          confirmPrimaryBtnRef.current.focus({ preventScroll: true });
+        } else if (dialogBoxRef.current) {
+          dialogBoxRef.current.focus({ preventScroll: true });
+        }
+      });
+    }
+
     const onKeyDown = (e) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
         closeDialog(dialog.kind === 'confirm' ? false : null);
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.stopImmediatePropagation();
+        trapFocusOnTab(e, dialogBoxRef.current);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      if (prevActive && typeof prevActive.focus === 'function' && document.contains(prevActive)) {
+        prevActive.focus({ preventScroll: true });
+      }
+    };
   }, [dialog, closeDialog]);
+
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      const pending = resolverRef.current;
+      if (!pending) return;
+      closeDialog(pending.kind === 'confirm' ? false : null);
+    };
+    window.addEventListener('kma:unauthorized', handleUnauthorized);
+    return () => {
+      window.removeEventListener('kma:unauthorized', handleUnauthorized);
+    };
+  }, [closeDialog]);
 
   const handlePromptSubmit = (e) => {
     e.preventDefault();
@@ -151,98 +191,107 @@ export function FeedbackProvider({ children }) {
         ))}
       </div>
 
-      {/* Confirm / Prompt Dialog */}
-      {dialog && (
-        <div
-          className="kma-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="kma-dialog-title"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) {
-              closeDialog(dialog.kind === 'confirm' ? false : null);
-            }
-          }}
-        >
-          <div className="kma-modal-dialog" style={{ maxWidth: 460 }}>
-            <div className="kma-modal-header">
-              <h3 id="kma-dialog-title">{dialog.title}</h3>
-              <button
-                type="button"
-                className="kma-modal-close"
-                aria-label="Đóng hộp thoại"
-                onClick={() => closeDialog(dialog.kind === 'confirm' ? false : null)}
-              >
-                ×
-              </button>
-            </div>
+      {/* Confirm / Prompt Dialog (portaled above any open <Modal>) */}
+      {dialog &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="kma-modal-backdrop kma-feedback-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="kma-dialog-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                closeDialog(dialog.kind === 'confirm' ? false : null);
+              }
+            }}
+          >
+            <div
+              ref={dialogBoxRef}
+              tabIndex={-1}
+              className="kma-modal-dialog"
+              style={{ maxWidth: 460, outline: 'none' }}
+            >
+              <div className="kma-modal-header">
+                <h3 id="kma-dialog-title">{dialog.title}</h3>
+                <button
+                  type="button"
+                  className="kma-modal-close"
+                  aria-label="Đóng hộp thoại"
+                  onClick={() => closeDialog(dialog.kind === 'confirm' ? false : null)}
+                >
+                  ×
+                </button>
+              </div>
 
-            {dialog.kind === 'confirm' ? (
-              <>
-                <div className="kma-modal-body">
-                  <p style={{ fontSize: 14, color: 'var(--color-text-secondary)', lineHeight: 1.6 }}>
-                    {dialog.message}
-                  </p>
-                </div>
-                <div className="kma-modal-footer">
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => closeDialog(false)}
-                  >
-                    {dialog.cancelText}
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${dialog.danger ? 'btn-danger' : 'btn-primary'}`}
-                    onClick={() => closeDialog(true)}
-                  >
-                    {dialog.confirmText}
-                  </button>
-                </div>
-              </>
-            ) : (
-              <form onSubmit={handlePromptSubmit}>
-                <div className="kma-modal-body">
-                  {dialog.message && (
-                    <p
-                      style={{
-                        fontSize: 14,
-                        color: 'var(--color-text-secondary)',
-                        marginBottom: 12,
-                        lineHeight: 1.55,
-                      }}
-                    >
+              {dialog.kind === 'confirm' ? (
+                <>
+                  <div className="kma-modal-body">
+                    <p style={{ fontSize: 14, color: 'var(--color-text-secondary)', lineHeight: 1.6 }}>
                       {dialog.message}
                     </p>
-                  )}
-                  <input
-                    type="text"
-                    className="form-input"
-                    placeholder={dialog.placeholder}
-                    value={promptValue}
-                    onChange={(e) => setPromptValue(e.target.value)}
-                    autoFocus
-                    required={dialog.required}
-                  />
-                </div>
-                <div className="kma-modal-footer">
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    onClick={() => closeDialog(null)}
-                  >
-                    {dialog.cancelText}
-                  </button>
-                  <button type="submit" className="btn btn-primary btn-sm">
-                    {dialog.confirmText}
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
-        </div>
-      )}
+                  </div>
+                  <div className="kma-modal-footer">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => closeDialog(false)}
+                    >
+                      {dialog.cancelText}
+                    </button>
+                    <button
+                      ref={confirmPrimaryBtnRef}
+                      type="button"
+                      className={`btn btn-sm ${dialog.danger ? 'btn-danger' : 'btn-primary'}`}
+                      onClick={() => closeDialog(true)}
+                    >
+                      {dialog.confirmText}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <form onSubmit={handlePromptSubmit}>
+                  <div className="kma-modal-body">
+                    {dialog.message && (
+                      <p
+                        style={{
+                          fontSize: 14,
+                          color: 'var(--color-text-secondary)',
+                          marginBottom: 12,
+                          lineHeight: 1.55,
+                        }}
+                      >
+                        {dialog.message}
+                      </p>
+                    )}
+                    <input
+                      type="text"
+                      className="form-input"
+                      placeholder={dialog.placeholder}
+                      value={promptValue}
+                      onChange={(e) => setPromptValue(e.target.value)}
+                      autoFocus
+                      required={dialog.required}
+                    />
+                  </div>
+                  <div className="kma-modal-footer">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => closeDialog(null)}
+                    >
+                      {dialog.cancelText}
+                    </button>
+                    <button type="submit" className="btn btn-primary btn-sm">
+                      {dialog.confirmText}
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
     </FeedbackContext.Provider>
   );
 }

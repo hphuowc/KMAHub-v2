@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { formatEventTimeRange } from '../../core/dataStore.js';
 import {
   broadcastEventsChanged,
@@ -11,20 +11,8 @@ import { useTableSelection } from '../../hooks/useTableSelection.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
-
-function getStatusBadge(ev) {
-  const st = (ev.status || '').toLowerCase();
-  if (ev.moderation_status === 'locked') {
-    return <span className="badge badge-error">Admin tạm khóa</span>;
-  }
-  if (st === 'ongoing') {
-    return <span className="badge badge-success">Đang diễn ra</span>;
-  }
-  if (st === 'ended') {
-    return <span className="badge badge-neutral">Đã kết thúc</span>;
-  }
-  return <span className="badge badge-primary">Sắp diễn ra</span>;
-}
+import LoadErrorState from '../../components/LoadErrorState.jsx';
+import EventStatusBadge from '../../components/EventStatusBadge.jsx';
 
 function isEventSelectable(ev) {
   return ev?.moderation_status !== 'locked';
@@ -35,26 +23,37 @@ export default function EventsPage() {
 
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [filterStatus, setFilterStatus] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
   const [busyEventIds, setBusyEventIds] = useState(() => new Set());
 
   const selectAllRef = useRef(null);
+  const reqSeqRef = useRef(0);
 
   const loadEvents = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
+    const reqId = ++reqSeqRef.current;
+    if (!silent) {
+      setLoading(true);
+      setLoadError('');
+    }
     try {
       const res = await KmaApi.get('/btc/events');
+      if (reqSeqRef.current !== reqId) return;
       if (Array.isArray(res)) {
         setEvents(res);
       }
+      setLoadError('');
     } catch (err) {
+      if (isAbortError(err) || reqSeqRef.current !== reqId) return;
       if (!silent) {
-        toast.error(err.message || 'Không thể tải danh sách sự kiện.');
+        const msg = err.message || 'Không thể tải danh sách sự kiện.';
+        setLoadError(msg);
+        toast.error(msg);
       }
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && reqSeqRef.current === reqId) setLoading(false);
     }
   }, [toast]);
 
@@ -121,7 +120,7 @@ export default function EventsPage() {
     try {
       const res = await KmaApi.post(`/btc/events/${encodeURIComponent(ev.id)}/duplicate`);
       toast.success(res?.message || 'Đã nhân bản sự kiện thành công.');
-      await loadEvents();
+      await loadEvents(true);
       broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể nhân bản sự kiện.');
@@ -142,7 +141,7 @@ export default function EventsPage() {
         `/btc/events/${encodeURIComponent(ev.id)}/registration-toggle`
       );
       toast.info(res?.message || 'Đã cập nhật trạng thái đăng ký.');
-      await loadEvents();
+      await loadEvents(true);
       broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể thay đổi trạng thái đăng ký.');
@@ -263,7 +262,7 @@ export default function EventsPage() {
         toast.success(combinedText);
       }
       setSelectedIds(new Set());
-      await loadEvents();
+      await loadEvents(true);
       broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || `Không thể thực hiện ${meta.actionLabel} hàng loạt.`);
@@ -380,6 +379,8 @@ export default function EventsPage() {
       <div className="card">
         {loading ? (
           <div className="kma-table-empty">Đang tải dữ liệu sự kiện...</div>
+        ) : loadError && events.length === 0 ? (
+          <LoadErrorState message={loadError} onRetry={() => loadEvents(false)} />
         ) : pagedEvents.length === 0 ? (
           <div className="kma-table-empty">
             {events.length === 0 ? (
@@ -461,7 +462,13 @@ export default function EventsPage() {
                           <div style={{ fontSize: 11.5, color: 'var(--color-warning)' }}>Đã đóng ĐK</div>
                         )}
                       </td>
-                      <td>{getStatusBadge(ev)}</td>
+                      <td>
+                        <EventStatusBadge
+                          status={ev.status}
+                          moderationStatus={ev.moderation_status}
+                          showLocked
+                        />
+                      </td>
                       <td style={{ textAlign: 'right', minWidth: 205 }}>
                         <div
                           style={{
@@ -566,10 +573,7 @@ export default function EventsPage() {
           totalItems={filteredEvents.length}
           pageSize={pageSize}
           onPageChange={setPage}
-          onPageSizeChange={(nextSize) => {
-            setPageSize(nextSize);
-            setPage(1);
-          }}
+          onPageSizeChange={setPageSize}
           itemLabel="sự kiện"
         />
       </div>

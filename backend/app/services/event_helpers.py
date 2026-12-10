@@ -4,6 +4,7 @@ File: backend/app/services/event_helpers.py
 """
 
 from collections import defaultdict
+from datetime import timedelta
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from fastapi import HTTPException
 from sqlalchemy import func, or_
@@ -24,7 +25,7 @@ from ..models.models import (
     User,
 )
 from ..schemas.schemas import EventResponse, AgendaItemSchema, UserResponse
-from .system_config_service import record_audit_log
+from .system_config_service import get_runtime_config, record_audit_log
 from .uploads import delete_uploaded_file
 
 
@@ -60,6 +61,43 @@ def compute_effective_status(ev: Event, now=None) -> str:
     return "ended"
 
 
+def _get_live_window_delete_block_reason(
+    ev: Event,
+    ref_now,
+    cfg: Dict[str, Any],
+) -> Optional[str]:
+    """
+    Blocks deleting an active (non-cancelled, non-locked) event while students can still
+    attend: inside `[start_time - checkin_window_before, end_time + checkout_window_after]`
+    OR while an unexpired `manual_phase` is active.
+    """
+    if ev.status == "cancelled" or ev.moderation_status == "locked":
+        return None
+
+    effective_status = compute_effective_status(ev, ref_now)
+    if effective_status == "ongoing":
+        return "Không thể xóa sự kiện đang diễn ra (hãy dùng Tạm khóa nếu phát hiện vi phạm)."
+
+    checkin_before = int(cfg.get("checkin_window_before", 30))
+    checkout_after = int(cfg.get("checkout_window_after", 30))
+    if ev.start_time is not None and ev.end_time is not None:
+        window_open = ev.start_time - timedelta(minutes=checkin_before)
+        window_close = ev.end_time + timedelta(minutes=checkout_after)
+        if window_open <= ref_now <= window_close:
+            return "Không thể xóa sự kiện đang trong khung thời gian điểm danh (hãy dùng Tạm khóa nếu phát hiện vi phạm)."
+
+    raw_manual = getattr(ev, "manual_phase", None)
+    raw_manual_exp = getattr(ev, "manual_phase_expires_at", None)
+    if (
+        raw_manual in ("CHECKIN", "MIDCHECK", "CHECKOUT")
+        and raw_manual_exp is not None
+        and ref_now <= raw_manual_exp
+    ):
+        return "Không thể xóa sự kiện đang mở phiên điểm danh thủ công (hãy đóng phiên hoặc dùng Tạm khóa trước)."
+
+    return None
+
+
 def evaluate_admin_event_deletable(
     db: Session,
     ev: Event,
@@ -68,15 +106,19 @@ def evaluate_admin_event_deletable(
 ) -> Tuple[bool, Optional[str]]:
     """
     Event deletion guard (shared across Admin & BTC):
-    - Blocks ongoing events (Admin must lock violating live events instead of deleting).
+    - Blocks ongoing events, events inside the live attendance window
+      `[start_time - checkin_window_before, end_time + checkout_window_after]`,
+      or events with an unexpired `manual_phase` (unless cancelled or Admin-locked).
     - Blocks any event that already has attendance logs or makeup requests (preserves DRL history).
-    - Allows deleting unpublished/upcoming events and empty/locked events with zero attendance/makeup.
+    - Allows deleting unpublished/upcoming events and empty/locked/cancelled events with zero attendance/makeup.
     - LOW-04: When `for_update=True` (after locking Event FOR UPDATE), uses locking reads on
       Attendance and MakeupRequest so REPEATABLE READ cannot miss newly committed rows.
     """
-    effective_status = compute_effective_status(ev, now or vn_now())
-    if effective_status == "ongoing":
-        return False, "Không thể xóa sự kiện đang diễn ra (hãy dùng Tạm khóa nếu phát hiện vi phạm)."
+    ref_now = now or vn_now()
+    runtime_cfg = get_runtime_config(db)
+    window_block_reason = _get_live_window_delete_block_reason(ev, ref_now, runtime_cfg)
+    if window_block_reason:
+        return False, window_block_reason
 
     att_q = db.query(Attendance.id).filter(Attendance.event_id == ev.id)
     mk_q = db.query(MakeupRequest.id).filter(MakeupRequest.event_id == ev.id)
@@ -181,7 +223,7 @@ def perform_event_deletion(
         db.add(
             Notification(
                 user_id=organizer_id,
-                target_role="btc",
+                target_role="all",
                 title="Sự kiện đã bị Quản trị viên xóa",
                 content=f"Sự kiện \"{title}\" đã được Quản trị viên xóa khỏi hệ thống.{reason_suffix}",
                 type="danger",
@@ -235,8 +277,23 @@ def perform_event_deletion(
     }
 
 
-def count_active_registrations(db: Session, event_id: str) -> int:
-    """Single source of truth for current_seats: COUNT(*) active rows in event_registrations."""
+def count_active_registrations(
+    db: Session,
+    event_id: str,
+    for_update: bool = False,
+) -> int:
+    """Single source of truth for current_seats: active rows in event_registrations."""
+    if for_update:
+        rows = (
+            db.query(EventRegistration.id)
+            .filter(
+                EventRegistration.event_id == event_id,
+                EventRegistration.status == "registered",
+            )
+            .with_for_update(read=True)
+            .all()
+        )
+        return len(rows)
     return (
         db.query(func.count(EventRegistration.id))
         .filter(
@@ -287,29 +344,9 @@ def evaluate_student_event_drl(
     }
 
 
-def count_valid_attendees(db: Session, event_id: str, midcheck_enabled: bool = False) -> int:
-    """
-    LOGIC-02 / R2-DEC-04: Counts distinct students who completed BOTH valid CHECKIN
-    AND valid CHECKOUT (plus MIDCHECK if event has `midcheck_enabled=True`).
-    """
-    required_phases = ["CHECKIN", "MIDCHECK", "CHECKOUT"] if midcheck_enabled else ["CHECKIN", "CHECKOUT"]
-    subq = (
-        db.query(Attendance.user_id)
-        .filter(
-            Attendance.event_id == event_id,
-            Attendance.is_valid == True,  # noqa: E712
-            Attendance.check_type.in_(required_phases),
-        )
-        .group_by(Attendance.user_id)
-        .having(func.count(func.distinct(Attendance.check_type)) == len(required_phases))
-        .subquery()
-    )
-    return db.query(func.count()).select_from(subq).scalar() or 0
-
-
-def sync_event_seats(db: Session, ev: Event) -> int:
-    """Keeps events.current_seats column strictly equal to COUNT(*) active registrations."""
-    live = count_active_registrations(db, ev.id)
+def sync_event_seats(db: Session, ev: Event, for_update: bool = True) -> int:
+    """Keeps events.current_seats column strictly equal to active registrations."""
+    live = count_active_registrations(db, ev.id, for_update=for_update)
     ev.current_seats = live
     return live
 
@@ -321,96 +358,13 @@ def serialize_event(
     include_agendas: bool = True,
     include_delete_meta: bool = False,
 ) -> EventResponse:
-    now = vn_now()
-    effective_status = compute_effective_status(ev, now)
-    live_seats = count_active_registrations(db, ev.id)
-    ev_disqualified = (ev.moderation_status == "locked") or (effective_status == "cancelled")
-    attended = (
-        0
-        if ev_disqualified
-        else count_valid_attendees(db, ev.id, bool(getattr(ev, "midcheck_enabled", False)))
-    )
-
-    can_delete_val = None
-    delete_block_reason_val = None
-    if include_delete_meta:
-        can_delete_val, delete_block_reason_val = evaluate_admin_event_deletable(db, ev, now)
-
-    is_reg = False
-    if current_user_id:
-        is_reg = (
-            db.query(EventRegistration.id)
-            .filter(
-                EventRegistration.event_id == ev.id,
-                EventRegistration.user_id == current_user_id,
-                EventRegistration.status == "registered",
-            )
-            .first()
-            is not None
-        )
-
-    agendas = []
-    if include_agendas:
-        agendas = [
-            AgendaItemSchema(
-                time_slot=a.time_slot,
-                title=a.title,
-                description=a.description,
-                order_index=a.order_index,
-            )
-            for a in ev.agendas
-        ]
-
-    reg_open = (
-        bool(ev.registration_open)
-        and (ev.moderation_status != "locked")
-        and (effective_status != "ended")
-        and (effective_status != "cancelled")
-    )
-    if ev.registration_deadline and now > ev.registration_deadline:
-        reg_open = False
-
-    raw_manual = getattr(ev, "manual_phase", None)
-    raw_manual_exp = getattr(ev, "manual_phase_expires_at", None)
-    if raw_manual and raw_manual_exp and raw_manual_exp < now:
-        raw_manual = None
-        raw_manual_exp = None
-
-    return EventResponse(
-        id=ev.id,
-        title=ev.title,
-        category_id=ev.category_id,
-        category_slug=ev.category.slug if ev.category and ev.category.slug else "hoithao",
-        category_name=ev.category.name if ev.category else "Sự kiện KMA",
-        organizer_id=ev.organizer_id,
-        organizer_name=ev.organizer_name,
-        target_audience=ev.target_audience,
-        location_id=ev.location_id,
-        location_name=ev.location_name,
-        latitude=float(ev.latitude),
-        longitude=float(ev.longitude),
-        radius_meters=ev.radius_meters,
-        start_time=ev.start_time,
-        end_time=ev.end_time,
-        registration_deadline=ev.registration_deadline,
-        drl_points=ev.drl_points,
-        max_seats=ev.max_seats,
-        current_seats=live_seats,
-        attended_count=attended,
-        description=ev.description,
-        banner_url=ev.banner_url,
-        status=effective_status,
-        moderation_status=ev.moderation_status or "approved",
-        registration_open=reg_open,
-        attendance_mode=getattr(ev, "attendance_mode", None) or "kiosk_qr",
-        midcheck_enabled=bool(getattr(ev, "midcheck_enabled", False)),
-        manual_phase=raw_manual,
-        manual_phase_expires_at=raw_manual_exp,
-        is_registered=is_reg,
-        can_delete=can_delete_val,
-        delete_block_reason=delete_block_reason_val,
-        agendas=agendas,
-    )
+    return serialize_events_batch(
+        db,
+        [ev],
+        current_user_id=current_user_id,
+        include_agendas=include_agendas,
+        include_delete_meta=include_delete_meta,
+    )[0]
 
 
 def serialize_events_batch(
@@ -497,7 +451,9 @@ def serialize_events_batch(
     # 6. Optional batch delete eligibility checks
     has_att_eids: set[str] = set()
     has_mk_eids: set[str] = set()
+    runtime_cfg: Optional[Dict[str, Any]] = None
     if include_delete_meta:
+        runtime_cfg = get_runtime_config(db)
         has_att_eids = {
             row[0]
             for row in db.query(Attendance.event_id)
@@ -534,11 +490,10 @@ def serialize_events_batch(
         can_delete_val = None
         delete_block_reason_val = None
         if include_delete_meta:
-            if effective_status == "ongoing":
+            window_block_reason = _get_live_window_delete_block_reason(ev, now, runtime_cfg or {})
+            if window_block_reason:
                 can_delete_val = False
-                delete_block_reason_val = (
-                    "Không thể xóa sự kiện đang diễn ra (hãy dùng Tạm khóa nếu phát hiện vi phạm)."
-                )
+                delete_block_reason_val = window_block_reason
             elif ev.id in has_att_eids or ev.id in has_mk_eids:
                 can_delete_val = False
                 delete_block_reason_val = (

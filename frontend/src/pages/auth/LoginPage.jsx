@@ -1,8 +1,20 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { useAuth, getHomePathForRole, getAccountPathForRole } from '../../context/AuthContext.jsx';
+import {
+  useAuth,
+  getHomePathForRole,
+  getAccountPathForRole,
+  SESSION_EXPIRED_NOTICE_KEY,
+} from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
+
+function isAllowedReturnPath(from, role) {
+  if (typeof from !== 'string' || !from.startsWith('/')) return false;
+  if (from.startsWith(`/${role}/`)) return true;
+  if (role === 'admin' && /^\/btc\/events\/[^/]+\/kiosk(\?.*)?$/.test(from)) return true;
+  return false;
+}
 
 export default function LoginPage() {
   const [username, setUsername] = useState('');
@@ -11,6 +23,13 @@ export default function LoginPage() {
   const [rememberMe, setRememberMe] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [sessionNotice, setSessionNotice] = useState(() => {
+    try {
+      return sessionStorage.getItem(SESSION_EXPIRED_NOTICE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   const [forgotOpen, setForgotOpen] = useState(false);
 
   const { user, login } = useAuth();
@@ -21,6 +40,13 @@ export default function LoginPage() {
 
   useEffect(() => {
     document.title = 'Đăng nhập Hệ thống — KMA Hub';
+    try {
+      if (sessionStorage.getItem(SESSION_EXPIRED_NOTICE_KEY)) {
+        sessionStorage.removeItem(SESSION_EXPIRED_NOTICE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
   }, []);
 
   useEffect(() => {
@@ -30,7 +56,7 @@ export default function LoginPage() {
         return;
       }
       const from = location.state?.from;
-      if (typeof from === 'string' && from.startsWith(`/${user.role}/`)) {
+      if (isAllowedReturnPath(from, user.role)) {
         navigate(from, { replace: true });
       } else {
         navigate(getHomePathForRole(user.role), { replace: true });
@@ -50,17 +76,19 @@ export default function LoginPage() {
       return;
     }
     setErrorMsg('');
+    setSessionNotice('');
     setSubmitting(true);
     loginInFlightRef.current = true;
     try {
       const loggedUser = await login(username.trim(), password, rememberMe);
+      if (!loggedUser) return;
       toast.success(`Chào mừng ${loggedUser.userName || loggedUser.userId} quay trở lại!`);
       if (loggedUser.mustChangePassword) {
         navigate(getAccountPathForRole(loggedUser.role), { replace: true });
         return;
       }
       const from = location.state?.from;
-      if (typeof from === 'string' && from.startsWith(`/${loggedUser.role}/`)) {
+      if (isAllowedReturnPath(from, loggedUser.role)) {
         navigate(from, { replace: true });
       } else {
         navigate(getHomePathForRole(loggedUser.role), { replace: true });
@@ -78,7 +106,7 @@ export default function LoginPage() {
       <div className="auth-container">
         <div className="auth-banner">
           <div className="auth-crest-wrap">
-            <img src="/images/kma-logo.png" alt="Logo Học viện Kỹ thuật Mật mã" />
+            <img src="/images/kma-logo.webp" alt="Logo Học viện Kỹ thuật Mật mã" />
           </div>
           <div className="auth-academy-name">Học viện Kỹ thuật Mật mã</div>
           <div className="auth-brand-title">KMA Hub</div>
@@ -91,6 +119,25 @@ export default function LoginPage() {
             <h1>Đăng nhập</h1>
             <p>Sử dụng tài khoản Học viện để truy cập hệ thống</p>
           </div>
+
+          {sessionNotice && !errorMsg && (
+            <div
+              role="status"
+              style={{
+                padding: '10px 14px',
+                borderRadius: 'var(--radius-md)',
+                background: 'var(--color-warning-bg)',
+                border: '1px solid #FDE68A',
+                color: 'var(--color-warning)',
+                fontSize: 13,
+                fontWeight: 500,
+                marginBottom: 16,
+                lineHeight: 1.5,
+              }}
+            >
+              {sessionNotice}
+            </div>
+          )}
 
           {errorMsg && (
             <div className="kma-inline-error" role="alert">
@@ -108,9 +155,13 @@ export default function LoginPage() {
                 id="usernameInput"
                 className="form-input"
                 autoComplete="username"
+                autoFocus
                 placeholder="Email hoặc mã sinh viên"
                 value={username}
-                onChange={(e) => setUsername(e.target.value)}
+                onChange={(e) => {
+                  setUsername(e.target.value);
+                  if (errorMsg) setErrorMsg('');
+                }}
                 disabled={submitting}
                 required
               />
@@ -128,7 +179,10 @@ export default function LoginPage() {
                   autoComplete="current-password"
                   placeholder="Mật khẩu"
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (errorMsg) setErrorMsg('');
+                  }}
                   disabled={submitting}
                   required
                 />

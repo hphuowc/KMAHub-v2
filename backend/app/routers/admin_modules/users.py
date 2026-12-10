@@ -9,11 +9,11 @@ import os
 import re
 import secrets
 import zipfile
-from typing import List, Optional
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session, joinedload
 from starlette.concurrency import run_in_threadpool
@@ -21,9 +21,12 @@ from starlette.concurrency import run_in_threadpool
 from ...core.database import get_db
 from ...core.dependencies import require_role
 from ...core.security import get_password_hash
+from ...core.time_utils import vn_now
 from ...models.models import (
+    Attendance,
     Event,
     EventRegistration,
+    MakeupRequest,
     StudentFaceProfile,
     User,
 )
@@ -39,7 +42,7 @@ from ...schemas.schemas import (
     UserResponse,
     UserUpdate,
 )
-from ...services.event_helpers import serialize_user, sync_event_seats
+from ...services.event_helpers import compute_effective_status, serialize_user, sync_event_seats
 from ...services.face_ai import invalidate_embedding_cache
 from ...services.system_config_service import escape_like, record_audit_log
 from ...services.uploads import delete_uploaded_file
@@ -105,11 +108,16 @@ def create_user(
     if payload.role not in ("student", "btc", "admin"):
         raise HTTPException(status_code=400, detail="Vai trò không hợp lệ.")
 
-    dup_filters = (User.username == username_lower) | (User.email == email_lower)
+    dup_conditions = [
+        func.lower(User.username) == username_lower,
+        func.lower(User.email) == email_lower,
+        func.lower(User.student_code) == username_lower,
+    ]
     if student_code_upper:
-        dup_filters = dup_filters | (User.student_code == student_code_upper)
+        dup_conditions.append(func.upper(User.student_code) == student_code_upper)
+        dup_conditions.append(func.lower(User.username) == student_code_upper.lower())
 
-    if db.query(User).filter(dup_filters).first():
+    if db.query(User.id).filter(or_(*dup_conditions)).first():
         raise HTTPException(status_code=409, detail="Tên đăng nhập, Mã sinh viên hoặc Email đã tồn tại.")
 
     generated_staff_pw: Optional[str] = None
@@ -174,24 +182,151 @@ def _normalize_bulk_role(raw_role: Optional[str]) -> str:
     return ""
 
 
+def _assert_locked_admin_actor(actor: Optional[User]) -> User:
+    """Re-verifies the acting admin after snapshot refresh + FOR UPDATE lock."""
+    if not actor or not bool(actor.is_active):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+        )
+    if actor.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không có quyền thực hiện thao tác quản trị này.",
+        )
+    return actor
+
+
+def _lock_active_admins_or_fail(
+    db: Session,
+    target_user_ids: Iterable[str],
+    *,
+    actor_id: Optional[str] = None,
+    enforce_remaining_for: Optional[Set[str]] = None,
+) -> Tuple[Dict[str, User], Set[str], Optional[User]]:
+    """
+    Acquires a single deterministic `ORDER BY User.id FOR UPDATE` lock (with `.populate_existing()`
+    to bypass stale identity-map rows) covering target users, the acting admin, and all active admins.
+    Re-verifies the acting admin is still active + admin, and if `enforce_remaining_for` is provided,
+    raises HTTP 400 when removing/locking/demoting those IDs would leave zero active admins.
+    """
+    target_set = {uid for uid in target_user_ids if uid}
+    query_ids = sorted(target_set | ({actor_id} if actor_id else set()))
+    locked_users = (
+        db.query(User)
+        .filter(
+            or_(
+                User.id.in_(query_ids),
+                and_(User.role == "admin", User.is_active == True),  # noqa: E712
+            )
+        )
+        .order_by(User.id)
+        .populate_existing()
+        .with_for_update()
+        .all()
+    )
+    locked_by_id = {u.id: u for u in locked_users}
+    locked_actor: Optional[User] = None
+    if actor_id is not None:
+        locked_actor = _assert_locked_admin_actor(locked_by_id.get(actor_id))
+
+    active_admin_ids = {
+        u.id for u in locked_users if u.role == "admin" and bool(u.is_active)
+    }
+    users_map = {uid: locked_by_id[uid] for uid in target_set if uid in locked_by_id}
+    if enforce_remaining_for:
+        losing_admins = active_admin_ids & set(enforce_remaining_for)
+        if losing_admins and len(active_admin_ids - losing_admins) < 1:
+            raise HTTPException(
+                status_code=400,
+                detail="Không thể khóa/xóa/hạ quyền Quản trị viên hoạt động cuối cùng của hệ thống.",
+            )
+    return users_map, active_admin_ids, locked_actor
+
+
+def _lock_affected_events(db: Session, event_ids: Iterable[str]) -> List[Event]:
+    """Locks affected Event rows in ascending `ORDER BY Event.id FOR UPDATE` order before child locks/deletes."""
+    sorted_ids = sorted({eid for eid in event_ids if eid})
+    if not sorted_ids:
+        return []
+    return (
+        db.query(Event)
+        .filter(Event.id.in_(sorted_ids))
+        .order_by(Event.id)
+        .with_for_update()
+        .all()
+    )
+
+
+def _sync_locked_events(db: Session, locked_events: Iterable[Event]) -> None:
+    """Synchronizes `current_seats` on pre-locked Event rows using locking seat counts."""
+    for ev in locked_events:
+        sync_event_seats(db, ev, for_update=True)
+
+
+def _collect_parsed_rows(raw_iter, file_label: str) -> List[tuple]:
+    rows: List[tuple] = []
+    for idx, raw_vals in enumerate(raw_iter, start=1):
+        if idx > MAX_BULK_IMPORT_ITER_ROWS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Tệp {file_label} vượt quá giới hạn tối đa {MAX_BULK_IMPORT_ITER_ROWS} dòng dữ liệu.",
+            )
+        if idx == 1:
+            continue  # skip header row
+        cells = [("" if v is None else str(v).strip()) for v in raw_vals]
+        if not any(cells):
+            continue
+        if len(rows) >= MAX_BULK_IMPORT_ROWS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"File vượt quá giới hạn tối đa {MAX_BULK_IMPORT_ROWS} dòng mỗi lần nhập.",
+            )
+        rows.append(
+            (
+                idx,
+                cells[0] if len(cells) > 0 else "",
+                cells[1] if len(cells) > 1 else "",
+                cells[2] if len(cells) > 2 else "",
+                cells[3] if len(cells) > 3 else "",
+                cells[4] if len(cells) > 4 else "",
+            )
+        )
+    return rows
+
+
 def _parse_user_rows_from_file(filename: str, raw_bytes: bytes) -> List[tuple]:
     """Parses user rows from Excel (.xlsx) or CSV (.csv) into tuples of (row_num, code, name, class_name, faculty, role)."""
     ext = os.path.splitext((filename or "").lower())[1]
-    rows: List[tuple] = []
 
     if ext == ".xlsx":
+        max_actual_uncompressed = max(50 * 1024 * 1024, MAX_XLSX_UNCOMPRESSED_BYTES)
         try:
             with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
                 infos = zf.infolist()
                 if len(infos) > MAX_XLSX_ENTRIES:
                     raise HTTPException(status_code=400, detail="Tệp Excel .xlsx có cấu trúc bất thường (quá nhiều mục nén).")
                 total_uncompressed = 0
+                total_actual_uncompressed = 0
                 for info in infos:
                     total_uncompressed += max(0, int(info.file_size or 0))
                     if info.compress_size and info.file_size and (info.file_size / info.compress_size) > MAX_XLSX_COMPRESSION_RATIO:
                         raise HTTPException(status_code=413, detail="Tệp Excel .xlsx có tỷ lệ nén bất thường (bị từ chối để bảo vệ máy chủ).")
-                if total_uncompressed > MAX_XLSX_UNCOMPRESSED_BYTES:
-                    raise HTTPException(status_code=413, detail="Tổng dung lượng giải nén tệp .xlsx vượt quá giới hạn 25MB.")
+                    if total_uncompressed > MAX_XLSX_UNCOMPRESSED_BYTES:
+                        raise HTTPException(status_code=413, detail="Tổng dung lượng giải nén tệp .xlsx vượt quá giới hạn 25MB.")
+                    if info.is_dir():
+                        continue
+                    with zf.open(info, "r") as member_stream:
+                        while True:
+                            chunk = member_stream.read(262144)
+                            if not chunk:
+                                break
+                            total_actual_uncompressed += len(chunk)
+                            if total_actual_uncompressed > max_actual_uncompressed:
+                                raise HTTPException(
+                                    status_code=413,
+                                    detail="Tổng dung lượng giải nén thực tế tệp .xlsx vượt quá giới hạn 50MB.",
+                                )
         except HTTPException:
             raise
         except zipfile.BadZipFile as exc:
@@ -208,28 +343,7 @@ def _parse_user_rows_from_file(filename: str, raw_bytes: bytes) -> List[tuple]:
         try:
             wb = load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
             ws = wb.active
-            for idx, row_vals in enumerate(ws.iter_rows(values_only=True), start=1):
-                if idx > MAX_BULK_IMPORT_ITER_ROWS:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Tệp Excel vượt quá giới hạn tối đa {MAX_BULK_IMPORT_ITER_ROWS} dòng dữ liệu.",
-                    )
-                if idx == 1:
-                    continue  # skip header row
-                cells = [("" if v is None else str(v).strip()) for v in row_vals]
-                if not any(cells):
-                    continue
-                if len(rows) >= MAX_BULK_IMPORT_ROWS:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"File vượt quá giới hạn tối đa {MAX_BULK_IMPORT_ROWS} dòng mỗi lần nhập.",
-                    )
-                code = cells[0] if len(cells) > 0 else ""
-                name = cells[1] if len(cells) > 1 else ""
-                cls_name = cells[2] if len(cells) > 2 else ""
-                faculty = cells[3] if len(cells) > 3 else ""
-                role_raw = cells[4] if len(cells) > 4 else ""
-                rows.append((idx, code, name, cls_name, faculty, role_raw))
+            return _collect_parsed_rows(ws.iter_rows(values_only=True), "Excel")
         except HTTPException:
             raise
         except Exception as exc:
@@ -248,31 +362,12 @@ def _parse_user_rows_from_file(filename: str, raw_bytes: bytes) -> List[tuple]:
                 text_data = raw_bytes.decode("cp1258", errors="replace")
             except Exception:
                 text_data = raw_bytes.decode("latin-1", errors="replace")
-        reader = csv.reader(io.StringIO(text_data))
-        for idx, cols in enumerate(reader, start=1):
-            if idx == 1:
-                continue
-            cleaned = [c.strip() for c in cols]
-            if not any(cleaned):
-                continue
-            if len(rows) >= MAX_BULK_IMPORT_ROWS:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"File vượt quá giới hạn tối đa {MAX_BULK_IMPORT_ROWS} dòng mỗi lần nhập.",
-                )
-            code = cleaned[0] if len(cleaned) > 0 else ""
-            name = cleaned[1] if len(cleaned) > 1 else ""
-            cls_name = cleaned[2] if len(cleaned) > 2 else ""
-            faculty = cleaned[3] if len(cleaned) > 3 else ""
-            role_raw = cleaned[4] if len(cleaned) > 4 else ""
-            rows.append((idx, code, name, cls_name, faculty, role_raw))
+        return _collect_parsed_rows(csv.reader(io.StringIO(text_data)), "CSV")
     else:
         raise HTTPException(
             status_code=400,
             detail="Chỉ hỗ trợ file Excel (.xlsx) hoặc CSV (.csv). Nếu đang dùng .xls cũ, hãy lưu lại thành .xlsx trong Excel.",
         )
-
-    return rows
 
 
 @router.get("/users/import-template")
@@ -474,8 +569,15 @@ async def bulk_import_users(
 
         if (
             username_lower in seen_usernames
+            or username_lower.upper() in seen_codes
             or email_lower in seen_emails
-            or (student_code_upper and student_code_upper in seen_codes)
+            or (
+                student_code_upper
+                and (
+                    student_code_upper in seen_codes
+                    or student_code_upper.lower() in seen_usernames
+                )
+            )
         ):
             skipped_count += 1
             items.append(
@@ -602,37 +704,35 @@ def bulk_action_users(
     db: Session = Depends(get_db),
 ):
     """Performs bulk delete / lock / unlock on user accounts (sorted FOR UPDATE, max 500 IDs)."""
+    actor_id = current_user.id
     unique_ids = sorted(set(payload.user_ids))
+    # Reset REPEATABLE READ snapshot before acquiring User FOR UPDATE locks
+    db.rollback()
     active_admin_ids: set[str] = set()
     if payload.action in ("delete", "lock"):
-        # INFO-01 & LOW-03: Lock target users and all active admins in a single sorted order
-        locked_users = (
-            db.query(User)
-            .filter(
-                or_(
-                    User.id.in_(unique_ids),
-                    and_(User.role == "admin", User.is_active == True),  # noqa: E712
-                )
-            )
-            .order_by(User.id)
-            .with_for_update()
-            .all()
+        # Global lock order Step 1: User (ORDER BY id) covering targets + actor + all active admins
+        users_map, active_admin_ids, locked_actor = _lock_active_admins_or_fail(
+            db,
+            unique_ids,
+            actor_id=actor_id,
         )
-        active_admin_ids = {
-            u.id for u in locked_users if u.role == "admin" and bool(u.is_active)
-        }
-        users_map = {u.id: u for u in locked_users if u.id in unique_ids}
+        current_user = locked_actor
     else:
+        lock_ids = sorted(set(unique_ids) | {actor_id})
         locked_users = (
             db.query(User)
-            .filter(User.id.in_(unique_ids))
+            .filter(User.id.in_(lock_ids))
             .order_by(User.id)
+            .populate_existing()
             .with_for_update()
             .all()
         )
-        users_map = {u.id: u for u in locked_users}
+        locked_by_id = {u.id: u for u in locked_users}
+        current_user = _assert_locked_admin_actor(locked_by_id.get(actor_id))
+        users_map = {uid: locked_by_id[uid] for uid in unique_ids if uid in locked_by_id}
 
     fp_map: dict[str, StudentFaceProfile] = {}
+    organizer_ids_with_events: set[str] = set()
     if payload.action == "delete" and unique_ids:
         fp_map = {
             fp.user_id: fp
@@ -640,10 +740,19 @@ def bulk_action_users(
             .filter(StudentFaceProfile.user_id.in_(unique_ids))
             .all()
         }
+        organizer_ids_with_events = {
+            row[0]
+            for row in db.query(Event.organizer_id)
+            .filter(Event.organizer_id.in_(unique_ids))
+            .distinct()
+            .all()
+        }
 
     succeeded_ids: List[str] = []
     skipped: List[BulkActionSkippedItem] = []
-    affected_event_ids: set[str] = set()
+    deletable_users: List[User] = []
+    affected_event_ids: List[str] = []
+    locked_events: List[Event] = []
     files_to_cleanup: List[str] = []
     cache_invalidate_ids: List[str] = []
 
@@ -682,10 +791,7 @@ def bulk_action_users(
                 )
                 continue
 
-            owns_event = (
-                db.query(Event.id).filter(Event.organizer_id == user.id).first() is not None
-            )
-            if owns_event:
+            if user.id in organizer_ids_with_events:
                 skipped.append(
                     BulkActionSkippedItem(
                         id=user.id,
@@ -695,26 +801,8 @@ def bulk_action_users(
                 )
                 continue
 
-            for (ev_id,) in (
-                db.query(EventRegistration.event_id)
-                .filter(
-                    EventRegistration.user_id == user.id,
-                    EventRegistration.status == "registered",
-                )
-                .distinct()
-                .all()
-            ):
-                affected_event_ids.add(ev_id)
-
-            files_to_cleanup.extend(
-                collect_user_files_for_cleanup(db, user.id, fp_map.get(user.id))
-            )
-            clear_user_reviewer_refs(db, user.id)
-
-            db.delete(user)
             active_admin_ids.discard(user.id)
-            cache_invalidate_ids.append(user.id)
-            succeeded_ids.append(user.id)
+            deletable_users.append(user)
         elif payload.action == "lock":
             if not user.is_active:
                 skipped.append(
@@ -751,6 +839,32 @@ def bulk_action_users(
             user.is_active = True
             succeeded_ids.append(user.id)
 
+    if payload.action == "delete" and deletable_users:
+        deletable_ids = [u.id for u in deletable_users]
+        # Query affected events non-locking, then acquire Event (ORDER BY id) FOR UPDATE
+        # BEFORE touching Attendance/MakeupRequest/EventRegistration or deleting User rows.
+        affected_event_ids = sorted(
+            {
+                row[0]
+                for row in db.query(EventRegistration.event_id)
+                .filter(
+                    EventRegistration.user_id.in_(deletable_ids),
+                    EventRegistration.status == "registered",
+                )
+                .distinct()
+                .all()
+            }
+        )
+        locked_events = _lock_affected_events(db, affected_event_ids)
+        for user in deletable_users:
+            files_to_cleanup.extend(
+                collect_user_files_for_cleanup(db, user.id, fp_map.get(user.id))
+            )
+            clear_user_reviewer_refs(db, user.id)
+            db.delete(user)
+            cache_invalidate_ids.append(user.id)
+            succeeded_ids.append(user.id)
+
     action_meta = {
         "delete": ("Xóa tài khoản hàng loạt", "xóa"),
         "lock": ("Khóa tài khoản hàng loạt", "khóa"),
@@ -758,19 +872,25 @@ def bulk_action_users(
     }
     audit_action, verb = action_meta[payload.action]
 
-    if succeeded_ids:
-        if payload.action == "delete" and affected_event_ids:
-            db.flush()
-            for ev in db.query(Event).filter(Event.id.in_(list(affected_event_ids))).all():
-                sync_event_seats(db, ev)
-        record_audit_log(
-            db,
-            current_user,
-            action=audit_action,
-            target=f"{len(succeeded_ids)} tài khoản",
-            detail=f"Thành công: {len(succeeded_ids)} | Bỏ qua: {len(skipped)}",
+    try:
+        if succeeded_ids:
+            if payload.action == "delete" and locked_events:
+                db.flush()
+                _sync_locked_events(db, locked_events)
+            record_audit_log(
+                db,
+                current_user,
+                action=audit_action,
+                target=f"{len(succeeded_ids)} tài khoản",
+                detail=f"Thành công: {len(succeeded_ids)} | Bỏ qua: {len(skipped)}",
+            )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Không thể hoàn tất thao tác hàng loạt vì còn dữ liệu liên quan đang tham chiếu.",
         )
-    db.commit()
 
     if payload.action == "delete":
         for uid in cache_invalidate_ids:
@@ -796,10 +916,6 @@ def update_user(
     db: Session = Depends(get_db),
 ):
     """Updates an existing user account."""
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
-
     update_data = payload.model_dump(exclude_unset=True)
     for non_null_field in ("is_active", "role", "full_name", "email"):
         if non_null_field in update_data and update_data[non_null_field] is None:
@@ -811,37 +927,51 @@ def update_user(
     if "role" in update_data and update_data["role"] not in ("student", "btc", "admin"):
         raise HTTPException(status_code=400, detail="Vai trò không hợp lệ.")
 
-    # LOGIC-04: Block Admin from locking or demoting themselves
-    if user.id == current_user.id:
+    actor_id = current_user.id
+    # LOGIC-04: Block Admin from locking, demoting, or changing password of themselves via admin panel
+    if user_id == actor_id:
+        if new_password:
+            raise HTTPException(
+                status_code=400,
+                detail="Không thể tự đổi mật khẩu qua trang quản trị. Vui lòng sử dụng /auth/change-password.",
+            )
         if update_data.get("is_active") is False:
             raise HTTPException(status_code=400, detail="Không thể tự khóa tài khoản đang đăng nhập.")
         if "role" in update_data and update_data["role"] != "admin":
             raise HTTPException(status_code=400, detail="Không thể tự hạ quyền quản trị của chính mình.")
 
-    # INFO-01: Prevent locking or demoting the last remaining active admin under concurrency
-    will_lose_active_admin = (
-        user.role == "admin"
-        and bool(user.is_active)
-        and (
-            update_data.get("is_active") is False
-            or ("role" in update_data and update_data["role"] != "admin")
-        )
+    # Reset REPEATABLE READ snapshot before acquiring User FOR UPDATE locks
+    db.rollback()
+    # Global lock order Step 1: User (ORDER BY id) — ONE sorted query prevents User self-deadlock
+    may_lose_active_admin = (
+        update_data.get("is_active") is False
+        or ("role" in update_data and update_data["role"] != "admin")
     )
-    if will_lose_active_admin:
-        active_admin_ids = [
-            r[0]
-            for r in db.query(User.id)
-            .filter(User.role == "admin", User.is_active == True)  # noqa: E712
+    if may_lose_active_admin:
+        users_map, _, locked_actor = _lock_active_admins_or_fail(
+            db,
+            [user_id],
+            actor_id=actor_id,
+            enforce_remaining_for={user_id},
+        )
+        current_user = locked_actor
+        user = users_map.get(user_id)
+    else:
+        lock_ids = sorted({user_id, actor_id})
+        locked_users = (
+            db.query(User)
+            .filter(User.id.in_(lock_ids))
             .order_by(User.id)
+            .populate_existing()
             .with_for_update()
             .all()
-        ]
-        remaining_active_admins = sum(1 for aid in active_admin_ids if aid != user.id)
-        if remaining_active_admins < 1:
-            raise HTTPException(
-                status_code=400,
-                detail="Không thể khóa/xóa/hạ quyền Quản trị viên hoạt động cuối cùng của hệ thống.",
-            )
+        )
+        locked_by_id = {u.id: u for u in locked_users}
+        current_user = _assert_locked_admin_actor(locked_by_id.get(actor_id))
+        user = locked_by_id.get(user_id)
+
+    if not user:
+        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
 
     if "full_name" in update_data:
         cleaned_name = (update_data["full_name"] or "").strip()
@@ -859,15 +989,31 @@ def update_user(
             raise HTTPException(status_code=409, detail="Email học viện này đã được sử dụng bởi tài khoản khác.")
         update_data["email"] = cleaned_email
 
+    effective_role = update_data.get("role", user.role)
     if "student_code" in update_data:
-        raw_sc = update_data["student_code"]
-        cleaned_sc = raw_sc.strip().upper() if raw_sc and raw_sc.strip() else None
-        if cleaned_sc:
-            dup_sc = db.query(User).filter(User.student_code == cleaned_sc, User.id != user.id).first()
-            if dup_sc:
-                raise HTTPException(status_code=409, detail="Mã sinh viên này đã thuộc về tài khoản khác.")
-        update_data["student_code"] = cleaned_sc
+        if effective_role != "student":
+            update_data["student_code"] = None
+        else:
+            raw_sc = update_data["student_code"]
+            cleaned_sc = raw_sc.strip().upper() if raw_sc and raw_sc.strip() else None
+            if cleaned_sc:
+                dup_sc = (
+                    db.query(User.id)
+                    .filter(
+                        or_(
+                            func.upper(User.student_code) == cleaned_sc,
+                            func.lower(User.username) == cleaned_sc.lower(),
+                        ),
+                        User.id != user.id,
+                    )
+                    .first()
+                )
+                if dup_sc:
+                    raise HTTPException(status_code=409, detail="Mã sinh viên này đã thuộc về tài khoản khác.")
+            update_data["student_code"] = cleaned_sc
 
+    old_role = user.role
+    old_full_name = user.full_name
     revoke_sessions = False
     removed_face_url: Optional[str] = None
     if new_password:
@@ -877,12 +1023,112 @@ def update_user(
     if update_data.get("is_active") is False and user.is_active:
         revoke_sessions = True
     if "role" in update_data and update_data["role"] != user.role:
+        new_role = update_data["role"]
+        # Prevent demoting BTC/Admin to student while they still own events
+        if new_role == "student":
+            owned_event_rows = (
+                db.query(Event.id)
+                .filter(Event.organizer_id == user.id)
+                .with_for_update(read=True)
+                .all()
+            )
+            owned_events_count = len(owned_event_rows)
+            if owned_events_count > 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Không thể chuyển tài khoản sang vai trò Sinh viên vì đang quản lý {owned_events_count} sự kiện. "
+                        "Vui lòng chuyển quyền hoặc xóa sự kiện liên quan trước."
+                    ),
+                )
+
         revoke_sessions = True
-        if update_data["role"] != "student":
-            if "student_code" not in update_data:
-                update_data["student_code"] = None
+        if new_role != "student":
+            update_data["student_code"] = None
+            if old_role == "student":
+                now_vn = vn_now()
+                # Global lock order: Event (ORDER BY id) -> EventRegistration -> Attendance -> MakeupRequest
+                affected_event_ids = sorted(
+                    {
+                        row[0]
+                        for row in db.query(EventRegistration.event_id)
+                        .filter(
+                            EventRegistration.user_id == user.id,
+                            EventRegistration.status == "registered",
+                        )
+                        .distinct()
+                        .all()
+                    }
+                )
+                if affected_event_ids:
+                    locked_events = _lock_affected_events(db, affected_event_ids)
+                    event_by_id = {ev.id: ev for ev in locked_events}
+                    active_regs = (
+                        db.query(EventRegistration)
+                        .filter(
+                            EventRegistration.user_id == user.id,
+                            EventRegistration.event_id.in_(affected_event_ids),
+                            EventRegistration.status == "registered",
+                        )
+                        .order_by(EventRegistration.event_id, EventRegistration.id)
+                        .with_for_update()
+                        .all()
+                    )
+                    if active_regs:
+                        attended_event_ids = {
+                            row[0]
+                            for row in db.query(Attendance.event_id)
+                            .filter(
+                                Attendance.user_id == user.id,
+                                Attendance.event_id.in_([r.event_id for r in active_regs]),
+                            )
+                            .with_for_update()
+                            .all()
+                        }
+                        touched_events: List[Event] = []
+                        touched_ids: Set[str] = set()
+                        for reg in active_regs:
+                            ev = event_by_id.get(reg.event_id)
+                            if not ev:
+                                continue
+                            if compute_effective_status(ev, now_vn) in ("ended", "cancelled") or reg.event_id in attended_event_ids:
+                                continue
+                            db.delete(reg)
+                            if ev.id not in touched_ids:
+                                touched_ids.add(ev.id)
+                                touched_events.append(ev)
+                        if touched_events:
+                            db.flush()
+                            _sync_locked_events(db, touched_events)
+
+                # Close any pending makeup requests so BTC queues never retain orphaned requests
+                pending_makeups = (
+                    db.query(MakeupRequest)
+                    .filter(
+                        MakeupRequest.user_id == user.id,
+                        MakeupRequest.status == "PENDING_REVIEW",
+                    )
+                    .with_for_update()
+                    .all()
+                )
+                for mk in pending_makeups:
+                    mk.status = "REJECTED"
+                    mk.reviewer_id = current_user.id
+                    mk.reviewed_at = now_vn
+                    mk.review_note = "Tự động đóng do tài khoản đã chuyển đổi vai trò."
+
+                update_data["class_name"] = None
+                update_data["cohort"] = None
+                update_data["faculty"] = None
+
             # Cleanly remove student face profile when promoting/changing student -> btc/admin
-            fp = db.query(StudentFaceProfile).filter(StudentFaceProfile.user_id == user.id).first()
+            fp = (
+                db.query(StudentFaceProfile)
+                .filter(StudentFaceProfile.user_id == user.id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
             if fp:
                 removed_face_url = fp.image_url
                 db.delete(fp)
@@ -890,13 +1136,34 @@ def update_user(
             user.face_registered_at = None
             if removed_face_url and user.avatar_url == removed_face_url:
                 user.avatar_url = None
-        elif update_data["role"] == "student" and not user.student_code and "student_code" not in update_data:
-            candidate_sc = user.username.upper()
-            if not db.query(User).filter(User.student_code == candidate_sc, User.id != user.id).first():
+        elif new_role == "student" and not user.student_code and "student_code" not in update_data:
+            candidate_sc = (user.username or "").strip().upper()
+            if (
+                candidate_sc
+                and len(candidate_sc) <= 20
+                and not db.query(User.id)
+                .filter(
+                    or_(
+                        func.upper(User.student_code) == candidate_sc,
+                        func.lower(User.username) == candidate_sc.lower(),
+                    ),
+                    User.id != user.id,
+                )
+                .first()
+            ):
                 update_data["student_code"] = candidate_sc
 
     for field, val in update_data.items():
         setattr(user, field, val)
+
+    # Sync denormalized Event.organizer_name when a BTC or Admin organizer's full_name changes
+    if "full_name" in update_data and user.full_name != old_full_name and (
+        old_role in ("btc", "admin") or user.role in ("btc", "admin")
+    ):
+        db.query(Event).filter(Event.organizer_id == user.id).update(
+            {Event.organizer_name: user.full_name},
+            synchronize_session=False,
+        )
 
     # SEC-05: Increment token_version to invalidate existing tokens immediately
     if revoke_sessions:
@@ -937,7 +1204,7 @@ def reset_user_password(
     db: Session = Depends(get_db),
 ):
     """SEC-01: Resets password (student_code for student; random one-time password for admin/btc)."""
-    user = db.query(User).filter(User.id == user_id).first()
+    user = db.query(User).filter(User.id == user_id).with_for_update().first()
     if not user:
         raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
     if user.id == current_user.id:
@@ -981,29 +1248,23 @@ def delete_user(
     `student_face_profiles` row (ON DELETE CASCADE), re-syncs event seat counts,
     AND removes the physical image files on disk.
     """
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
-
-    if user.id == current_user.id:
+    actor_id = current_user.id
+    if user_id == actor_id:
         raise HTTPException(status_code=400, detail="Không thể tự xóa tài khoản đang đăng nhập.")
 
-    # INFO-01: Prevent deleting the last remaining active admin under concurrency
-    if user.role == "admin" and bool(user.is_active):
-        active_admin_ids = [
-            r[0]
-            for r in db.query(User.id)
-            .filter(User.role == "admin", User.is_active == True)  # noqa: E712
-            .order_by(User.id)
-            .with_for_update()
-            .all()
-        ]
-        remaining_active_admins = sum(1 for aid in active_admin_ids if aid != user.id)
-        if remaining_active_admins < 1:
-            raise HTTPException(
-                status_code=400,
-                detail="Không thể khóa/xóa/hạ quyền Quản trị viên hoạt động cuối cùng của hệ thống.",
-            )
+    # Reset REPEATABLE READ snapshot before acquiring User FOR UPDATE locks
+    db.rollback()
+    # Global lock order Step 1: User (ORDER BY id) covering target + actor + all active admins
+    users_map, _, locked_actor = _lock_active_admins_or_fail(
+        db,
+        [user_id],
+        actor_id=actor_id,
+        enforce_remaining_for={user_id},
+    )
+    current_user = locked_actor
+    user = users_map.get(user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
 
     owned_events = db.query(Event).filter(Event.organizer_id == user.id).count()
     if owned_events > 0:
@@ -1012,17 +1273,21 @@ def delete_user(
             detail="Tài khoản này đang quản lý sự kiện, không thể xóa trực tiếp. Hãy khóa tài khoản hoặc gỡ sự kiện liên quan trước.",
         )
 
-    # Capture affected event IDs from registrations before deleting user so seats stay accurate
-    affected_event_ids = [
-        row[0]
-        for row in db.query(EventRegistration.event_id)
-        .filter(
-            EventRegistration.user_id == user.id,
-            EventRegistration.status == "registered",
-        )
-        .distinct()
-        .all()
-    ]
+    # Global lock order Step 2: query affected_event_ids non-locking, then lock Event (ORDER BY id)
+    # BEFORE clearing reviewer refs or deleting User (which cascades into EventRegistration/Attendance).
+    affected_event_ids = sorted(
+        {
+            row[0]
+            for row in db.query(EventRegistration.event_id)
+            .filter(
+                EventRegistration.user_id == user.id,
+                EventRegistration.status == "registered",
+            )
+            .distinct()
+            .all()
+        }
+    )
+    locked_events = _lock_affected_events(db, affected_event_ids)
 
     # Capture ALL physical disk files owned by this user before cascade deletion (DEC-03a, LOGIC-05)
     files_to_cleanup = collect_user_files_for_cleanup(db, user.id, user.face_profile)
@@ -1036,9 +1301,8 @@ def delete_user(
     try:
         db.delete(user)
         db.flush()
-        if affected_event_ids:
-            for ev in db.query(Event).filter(Event.id.in_(affected_event_ids)).all():
-                sync_event_seats(db, ev)
+        if locked_events:
+            _sync_locked_events(db, locked_events)
 
         record_audit_log(
             db,

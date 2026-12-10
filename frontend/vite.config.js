@@ -41,6 +41,33 @@ function devCspPlugin() {
 
 export default defineConfig({
   plugins: useHttps ? [react(), devCspPlugin(), basicSsl()] : [react(), devCspPlugin()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, '/');
+          if (
+            normalized.includes('node_modules/react/') ||
+            normalized.includes('node_modules/react-dom/') ||
+            normalized.includes('node_modules/react-router-dom/') ||
+            normalized.includes('node_modules/react-router/')
+          ) {
+            return 'vendor-react';
+          }
+          if (normalized.includes('node_modules/maplibre-gl/')) {
+            return 'vendor-maplibre';
+          }
+          if (
+            normalized.includes('node_modules/html5-qrcode/') ||
+            normalized.includes('node_modules/qrcode/')
+          ) {
+            return 'vendor-qr';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
   optimizeDeps: {
     exclude: ['maplibre-gl'],
   },

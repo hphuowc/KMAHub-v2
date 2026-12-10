@@ -7,13 +7,17 @@ import io
 import logging
 import os
 import re
+from threading import Lock
 import uuid
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 from fastapi import HTTPException, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 logger = logging.getLogger(__name__)
 
-UPLOAD_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "..", "uploads"))
+BACKEND_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", ".."))
+UPLOAD_ROOT = os.path.realpath(os.path.join(BACKEND_ROOT, "uploads"))
+FRONTEND_PUBLIC_DIR = os.path.realpath(os.path.join(BACKEND_ROOT, "..", "frontend", "public"))
 THUMBS_ROOT = os.path.realpath(os.path.join(UPLOAD_ROOT, ".thumbs"))
 ALLOWED_THUMB_SIZES = {128, 256, 512}
 PUBLIC_SUBDIRS = {"banners"}
@@ -30,6 +34,32 @@ MAGIC_EXTS = {
 }
 
 _SAFE_MEDIA_FILENAME_RE = re.compile(r"^[0-9a-f]{32}\.(jpg|png|webp)$")
+
+_THUMB_LOCKS_GUARD = Lock()
+_THUMB_LOCKS: Dict[Tuple[str, int, str], Tuple[Lock, int]] = {}
+
+
+def _acquire_thumb_lock(lock_key: Tuple[str, int, str]) -> Lock:
+    with _THUMB_LOCKS_GUARD:
+        entry = _THUMB_LOCKS.get(lock_key)
+        if entry is None:
+            lock = Lock()
+            _THUMB_LOCKS[lock_key] = (lock, 1)
+        else:
+            lock, refs = entry
+            _THUMB_LOCKS[lock_key] = (lock, refs + 1)
+        return lock
+
+
+def _release_thumb_lock(lock_key: Tuple[str, int, str]) -> None:
+    with _THUMB_LOCKS_GUARD:
+        entry = _THUMB_LOCKS.get(lock_key)
+        if entry is not None:
+            lock, refs = entry
+            if refs <= 1:
+                _THUMB_LOCKS.pop(lock_key, None)
+            else:
+                _THUMB_LOCKS[lock_key] = (lock, refs - 1)
 
 
 def ensure_upload_dirs() -> None:
@@ -107,7 +137,7 @@ async def read_and_validate_uploaded_image(file: UploadFile) -> Tuple[bytes, str
         content = await file.read(MAX_IMAGE_BYTES + 1)
     finally:
         await file.close()
-    validate_image_bytes(content)
+    await run_in_threadpool(validate_image_bytes, content)
     return content, (file.filename or "image")
 
 
@@ -124,9 +154,7 @@ def _sanitize_image_bytes(content: bytes, ext: str) -> bytes:
             im = ImageOps.exif_transpose(im)
             out = io.BytesIO()
             if ext == "jpg":
-                if im.mode not in ("RGB", "L"):
-                    im = im.convert("RGB")
-                elif im.mode == "L":
+                if im.mode != "RGB":
                     im = im.convert("RGB")
                 im.save(out, format="JPEG", quality=90, optimize=True)
             elif ext == "png":
@@ -198,7 +226,41 @@ async def save_uploaded_image(file: UploadFile, subdir: str) -> Tuple[str, str]:
         content = await file.read(MAX_IMAGE_BYTES + 1)
     finally:
         await file.close()
-    return save_image_bytes(content, file.filename or "image", subdir)
+    return await run_in_threadpool(save_image_bytes, content, file.filename or "image", subdir)
+
+
+def resolve_local_image_path(image_url: Optional[str]) -> Optional[str]:
+    """
+    Resolves `/api/media/...`, `/uploads/...`, `/images/...`, or an internal disk path
+    STRICTLY constrained inside `UPLOAD_ROOT` or `FRONTEND_PUBLIC_DIR` (F-08).
+    """
+    if not image_url:
+        return None
+
+    rel = None
+    if image_url.startswith("/api/media/"):
+        rel = image_url[len("/api/media/") :].lstrip("/\\")
+    elif image_url.startswith("/uploads/"):
+        rel = image_url[len("/uploads/") :].lstrip("/\\")
+    elif image_url.startswith("/images/"):
+        candidate = os.path.realpath(os.path.join(FRONTEND_PUBLIC_DIR, image_url.lstrip("/\\")))
+        if candidate.startswith(FRONTEND_PUBLIC_DIR + os.sep) and os.path.isfile(candidate):
+            return candidate
+        return None
+    else:
+        # Allow absolute/relative disk path ONLY if canonical realpath stays within allowed media roots
+        candidate = os.path.realpath(image_url)
+        if (
+            candidate.startswith(UPLOAD_ROOT + os.sep)
+            or candidate.startswith(FRONTEND_PUBLIC_DIR + os.sep)
+        ) and os.path.isfile(candidate):
+            return candidate
+        return None
+
+    candidate = os.path.realpath(os.path.join(UPLOAD_ROOT, rel))
+    if candidate.startswith(UPLOAD_ROOT + os.sep) and os.path.isfile(candidate):
+        return candidate
+    return None
 
 
 def validate_protected_media_request(category: str, filename: str) -> Tuple[str, str]:
@@ -248,34 +310,43 @@ def get_or_create_lanczos_thumbnail(
     if not thumb_path.startswith(THUMBS_ROOT + os.sep):
         return disk_path, "image/jpeg"
 
-    tmp_path = None
     try:
         if os.path.isfile(thumb_path) and os.path.getmtime(thumb_path) >= os.path.getmtime(disk_path):
             return thumb_path, "image/jpeg"
+    except OSError:
+        pass
 
-        centering = (0.5, 0.22) if category == "faces" else (0.5, 0.5)
-        with Image.open(disk_path) as im:
-            im = ImageOps.exif_transpose(im)
-            if im.mode in ("RGBA", "LA", "P"):
-                bg = Image.new("RGB", im.size, (255, 255, 255))
-                if im.mode == "P":
-                    im = im.convert("RGBA")
-                bg.paste(im, mask=im.split()[-1] if im.mode in ("RGBA", "LA") else None)
-                im = bg
-            elif im.mode != "RGB":
-                im = im.convert("RGB")
+    lock_key = (category, size, stem)
+    key_lock = _acquire_thumb_lock(lock_key)
+    tmp_path = None
+    try:
+        with key_lock:
+            if os.path.isfile(thumb_path) and os.path.getmtime(thumb_path) >= os.path.getmtime(disk_path):
+                return thumb_path, "image/jpeg"
 
-            thumb = ImageOps.fit(
-                im,
-                (size, size),
-                method=Image.Resampling.LANCZOS,
-                centering=centering,
-            )
-            tmp_path = f"{thumb_path}.{uuid.uuid4().hex}.tmp"
-            thumb.save(tmp_path, format="JPEG", quality=92, optimize=True, subsampling=0)
-        os.replace(tmp_path, thumb_path)
-        tmp_path = None
-        return thumb_path, "image/jpeg"
+            centering = (0.5, 0.22) if category == "faces" else (0.5, 0.5)
+            with Image.open(disk_path) as im:
+                im = ImageOps.exif_transpose(im)
+                if im.mode in ("RGBA", "LA", "P"):
+                    bg = Image.new("RGB", im.size, (255, 255, 255))
+                    if im.mode == "P":
+                        im = im.convert("RGBA")
+                    bg.paste(im, mask=im.split()[-1] if im.mode in ("RGBA", "LA") else None)
+                    im = bg
+                elif im.mode != "RGB":
+                    im = im.convert("RGB")
+
+                thumb = ImageOps.fit(
+                    im,
+                    (size, size),
+                    method=Image.Resampling.LANCZOS,
+                    centering=centering,
+                )
+                tmp_path = f"{thumb_path}.{uuid.uuid4().hex}.tmp"
+                thumb.save(tmp_path, format="JPEG", quality=92, optimize=True, subsampling=0)
+            os.replace(tmp_path, thumb_path)
+            tmp_path = None
+            return thumb_path, "image/jpeg"
     except Exception as exc:
         logger.warning("Failed to generate Lanczos thumbnail for %s: %s", disk_path, exc)
         if tmp_path and os.path.isfile(tmp_path):
@@ -284,6 +355,8 @@ def get_or_create_lanczos_thumbnail(
             except OSError as rm_exc:
                 logger.warning("Failed to remove temp thumbnail %s: %s", tmp_path, rm_exc)
         return disk_path, MAGIC_EXTS.get(filename.rsplit(".", 1)[-1].lower(), "application/octet-stream")
+    finally:
+        _release_thumb_lock(lock_key)
 
 
 def delete_uploaded_file(image_url: Optional[str]) -> None:

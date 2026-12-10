@@ -103,7 +103,7 @@ body::before {
   content: '';
   position: fixed;
   inset: 0;
-  background-image: url('/images/kma-watermark.png');
+  background-image: url('/images/kma-watermark.webp');
   background-repeat: no-repeat;
   background-position: center center;
   background-size: min(400px, 52vw);

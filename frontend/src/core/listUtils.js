@@ -10,27 +10,46 @@ export const DEFAULT_PAGE_SIZE = 10;
 
 const EVENTS_SYNC_KEY = 'kma_events_sync_ts';
 
+const COHORT_PREFIX_RE = /^([A-Z]{2,3}\d{2})/i;
+
 /**
- * Extracts student cohort (e.g. "CT09", "AT18", "DT06") from item.cohort or student_code prefix.
+ * Extracts student cohort (e.g. "CT09", "AT18", "DT06") from item.cohort,
+ * student_code / student_id, class_name, or id prefix.
  */
 export function extractCohort(item) {
   if (!item) return '';
   if (typeof item === 'string') {
-    const match = item.trim().match(/^([A-Z]{2,3}\d{2})/i);
+    const match = item.trim().match(COHORT_PREFIX_RE);
     return match ? match[1].toUpperCase() : '';
   }
   const direct = String(item?.cohort || '').trim();
   if (direct) return direct;
 
-  const code = String(item?.student_code || item?.studentCode || item?.id || '').trim();
-  if (!code) return '';
-  const match = code.match(/^([A-Z]{2,3}\d{2})/i);
-  return match ? match[1].toUpperCase() : '';
+  const candidates = [
+    item?.student_code,
+    item?.studentCode,
+    item?.student_id,
+    item?.studentId,
+    item?.class_name,
+    item?.className,
+    item?.classCode,
+    item?.id,
+  ];
+  for (const raw of candidates) {
+    const text = String(raw || '').trim();
+    if (!text) continue;
+    const match = text.match(COHORT_PREFIX_RE);
+    if (match) return match[1].toUpperCase();
+  }
+  return '';
 }
+
+const VI_BASE_COLLATOR = new Intl.Collator('vi', { sensitivity: 'base' });
+const VI_NUMERIC_COLLATOR = new Intl.Collator('vi', { numeric: true, sensitivity: 'base' });
 
 /**
  * Compares Vietnamese personal names by given name (last space-separated word) first,
- * then full name as tie-breaker using Vietnamese locale collation.
+ * then full name as tie-breaker using cached Vietnamese locale collators.
  */
 export function compareVietnameseNames(a, b) {
   const fullA = String(a || '').trim();
@@ -40,9 +59,9 @@ export function compareVietnameseNames(a, b) {
   const givenA = partsA.length > 0 ? partsA[partsA.length - 1] : '';
   const givenB = partsB.length > 0 ? partsB[partsB.length - 1] : '';
 
-  const givenCmp = givenA.localeCompare(givenB, 'vi', { sensitivity: 'base' });
+  const givenCmp = VI_BASE_COLLATOR.compare(givenA, givenB);
   if (givenCmp !== 0) return givenCmp;
-  return fullA.localeCompare(fullB, 'vi', { sensitivity: 'base' });
+  return VI_NUMERIC_COLLATOR.compare(fullA, fullB);
 }
 
 /**
@@ -179,15 +198,39 @@ export function canCancelRegistration(ev) {
 
 /**
  * Formats an attendance phase code into Vietnamese display label.
+ * Accepts either a string fallback or an options object `{ short?: boolean, fallback?: string }`.
  */
-export function phaseLabelVN(phase, fallback = 'Ngoài giờ điểm danh') {
+export function phaseLabelVN(phase, fallbackOrOptions = 'Ngoài giờ điểm danh') {
+  const isOptions = fallbackOrOptions !== null && typeof fallbackOrOptions === 'object';
+  const short = isOptions ? Boolean(fallbackOrOptions.short) : false;
+  const fallback = isOptions
+    ? fallbackOrOptions.fallback !== undefined
+      ? fallbackOrOptions.fallback
+      : 'Ngoài giờ điểm danh'
+    : fallbackOrOptions;
+
   const code = String(phase || '').toUpperCase();
   if (code === 'CHECKIN') return 'Check-in';
-  if (code === 'MIDCHECK') return 'Điểm danh giữa giờ';
+  if (code === 'MIDCHECK') return short ? 'Giữa giờ' : 'Điểm danh giữa giờ';
   if (code === 'CHECKOUT') return 'Check-out';
-  if (code === 'BOTH') return 'Cả 2 lượt';
+  if (code === 'BOTH') return short ? 'Cả 2 lượt' : 'Cả 2 lượt (Check-in & Check-out)';
   return fallback;
 }
+
+export const LOGIN_STATUS_META = Object.freeze({
+  SUCCESS: Object.freeze({ label: 'Thành công', badge: 'badge-success' }),
+  FAILED: Object.freeze({ label: 'Thất bại', badge: 'badge-error' }),
+  LOCKED: Object.freeze({ label: 'Tài khoản khóa', badge: 'badge-warning' }),
+});
+
+export const ACTION_GROUP_OPTIONS = Object.freeze([
+  Object.freeze({ key: 'all', label: 'Tất cả hành động' }),
+  Object.freeze({ key: 'account', label: 'Tài khoản & Phân quyền' }),
+  Object.freeze({ key: 'event', label: 'Sự kiện' }),
+  Object.freeze({ key: 'attendance', label: 'Điểm danh' }),
+  Object.freeze({ key: 'makeup', label: 'Điểm danh bù' }),
+  Object.freeze({ key: 'system', label: 'Hệ thống & Cấu hình' }),
+]);
 
 /**
  * Classifies an audit log item into a standardized action_group matching backend system_config_service.py.

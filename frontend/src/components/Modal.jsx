@@ -1,7 +1,10 @@
 import { useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 
 let openModalCount = 0;
 let savedBodyOverflow = '';
+let modalIdSeq = 1;
+const openModalStack = [];
 
 export function acquireBodyScrollLock() {
   if (typeof document === 'undefined') return;
@@ -20,29 +23,81 @@ export function releaseBodyScrollLock() {
   }
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getFocusableElements(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+    (el) => !el.hasAttribute('hidden') && el.offsetParent !== null
+  );
+}
+
+export function trapFocusOnTab(e, container) {
+  if (e.key !== 'Tab' || !container) return;
+  const focusables = getFocusableElements(container);
+  if (focusables.length === 0) {
+    e.preventDefault();
+    container.focus({ preventScroll: true });
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (e.shiftKey) {
+    if (active === first || !container.contains(active)) {
+      e.preventDefault();
+      last.focus({ preventScroll: true });
+    }
+  } else if (active === last || !container.contains(active)) {
+    e.preventDefault();
+    first.focus({ preventScroll: true });
+  }
+}
+
 export default function Modal({ open, onClose, title, subtitle, maxWidth = 560, footer, children }) {
   const onCloseRef = useRef(onClose);
   const dialogRef = useRef(null);
+  const modalIdRef = useRef(null);
+  if (modalIdRef.current === null) {
+    modalIdRef.current = modalIdSeq++;
+  }
   onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return undefined;
     const prevActive = document.activeElement;
+    const modalId = modalIdRef.current;
+    openModalStack.push(modalId);
     acquireBodyScrollLock();
 
     if (dialogRef.current && !dialogRef.current.contains(document.activeElement)) {
-      dialogRef.current.focus({ preventScroll: true });
+      const focusables = getFocusableElements(dialogRef.current);
+      if (focusables.length > 0) {
+        focusables[0].focus({ preventScroll: true });
+      } else {
+        dialogRef.current.focus({ preventScroll: true });
+      }
     }
 
     const onKeyDown = (e) => {
+      if (openModalStack[openModalStack.length - 1] !== modalId) return;
       if (e.key === 'Escape' && onCloseRef.current) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         onCloseRef.current();
+        return;
+      }
+      if (e.key === 'Tab') {
+        trapFocusOnTab(e, dialogRef.current);
       }
     };
-    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('keydown', onKeyDown, true);
     return () => {
+      const idx = openModalStack.lastIndexOf(modalId);
+      if (idx !== -1) openModalStack.splice(idx, 1);
       releaseBodyScrollLock();
-      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keydown', onKeyDown, true);
       if (prevActive && typeof prevActive.focus === 'function' && document.contains(prevActive)) {
         prevActive.focus({ preventScroll: true });
       }
@@ -51,7 +106,7 @@ export default function Modal({ open, onClose, title, subtitle, maxWidth = 560, 
 
   if (!open) return null;
 
-  return (
+  const modalNode = (
     <div
       className="kma-modal-backdrop"
       role="dialog"
@@ -88,4 +143,6 @@ export default function Modal({ open, onClose, title, subtitle, maxWidth = 560, 
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 }

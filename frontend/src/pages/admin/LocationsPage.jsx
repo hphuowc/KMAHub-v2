@@ -2,6 +2,7 @@ import { lazy, Suspense, useState, useEffect, useCallback } from 'react';
 import { KmaApi } from '../../core/api.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 
 const TrackAsiaMapPicker = lazy(() => import('../../components/TrackAsiaMapPicker.jsx'));
 
@@ -10,7 +11,9 @@ export default function LocationsPage() {
 
   const [locations, setLocations] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState(null);
   const [form, setForm] = useState({
@@ -24,11 +27,14 @@ export default function LocationsPage() {
 
   const loadLocations = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const res = await KmaApi.get('/admin/locations');
       if (Array.isArray(res)) setLocations(res);
     } catch (err) {
-      toast.error(err.message || 'Không thể tải danh sách địa điểm GPS.');
+      const msg = err.message || 'Không thể tải danh sách địa điểm GPS.';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -67,6 +73,7 @@ export default function LocationsPage() {
 
   const handleSave = async (e) => {
     e.preventDefault();
+    if (saving) return;
     const cleanName = form.name.trim();
     if (!cleanName) {
       toast.error('Vui lòng nhập tên địa điểm GPS (không chỉ chứa khoảng trắng).');
@@ -116,6 +123,7 @@ export default function LocationsPage() {
   };
 
   const handleDelete = async (loc) => {
+    if (deletingId === loc.id) return;
     const ok = await confirm({
       title: 'Xóa địa điểm GPS',
       message: `Xóa "${loc.name}" khỏi danh sách địa điểm chuẩn của Học viện?`,
@@ -124,12 +132,15 @@ export default function LocationsPage() {
     });
     if (!ok) return;
 
+    setDeletingId(loc.id);
     try {
       const res = await KmaApi.del(`/admin/locations/${loc.id}`);
       setLocations((prev) => prev.filter((l) => l.id !== loc.id));
       toast.success(res?.message || `Đã xóa địa điểm "${loc.name}".`);
     } catch (err) {
       toast.error(err.message || 'Không thể xóa địa điểm GPS.');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -156,6 +167,8 @@ export default function LocationsPage() {
       <div className="card">
         {loading ? (
           <div className="kma-table-empty">Đang tải danh sách địa điểm GPS...</div>
+        ) : loadError && locations.length === 0 ? (
+          <LoadErrorState message={loadError} onRetry={loadLocations} />
         ) : locations.length === 0 ? (
           <div className="kma-table-empty">Chưa có địa điểm GPS nào được cấu hình.</div>
         ) : (
@@ -203,7 +216,7 @@ export default function LocationsPage() {
                             type="button"
                             className={`btn btn-sm ${inUse ? 'btn-ghost' : 'btn-danger'}`}
                             style={{ padding: '4px 9px', fontSize: 12 }}
-                            disabled={inUse}
+                            disabled={inUse || deletingId === loc.id}
                             title={
                               inUse
                                 ? `Không thể xóa địa điểm đang có ${loc.event_count} sự kiện sử dụng`
@@ -211,7 +224,7 @@ export default function LocationsPage() {
                             }
                             onClick={() => handleDelete(loc)}
                           >
-                            Xóa
+                            {deletingId === loc.id ? 'Đang xóa...' : 'Xóa'}
                           </button>
                         </div>
                       </td>
@@ -226,7 +239,7 @@ export default function LocationsPage() {
 
       <Modal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
+        onClose={() => !saving && setModalOpen(false)}
         title={editingId ? 'Chỉnh sửa địa điểm GPS' : 'Thêm địa điểm GPS mới'}
         maxWidth={680}
       >
@@ -317,7 +330,12 @@ export default function LocationsPage() {
           </label>
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setModalOpen(false)}>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={saving}
+              onClick={() => setModalOpen(false)}
+            >
               Hủy
             </button>
             <button type="submit" className="btn btn-primary btn-sm" disabled={saving}>

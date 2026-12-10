@@ -1,10 +1,12 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { KmaTimeRules } from '../../core/config.js';
+import { KMA_CONFIG, KmaTimeRules } from '../../core/config.js';
 import { KmaApi } from '../../core/api.js';
 import { formatDateTimeVN } from '../../core/dataStore.js';
-import { DEFAULT_PAGE_SIZE } from '../../core/listUtils.js';
+import { phaseLabelVN } from '../../core/listUtils.js';
+import { useClientPagination } from '../../hooks/useClientPagination.js';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 import Modal from '../../components/Modal.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import ProtectedImage from '../../components/ProtectedImage.jsx';
@@ -19,18 +21,14 @@ function mapMakeupRow(r) {
     REJECTED: { label: 'Từ chối', badge: 'badge-error' },
     PENDING_REVIEW: { label: 'Chờ duyệt', badge: 'badge-warning' },
   };
-  const checkTypeMap = {
-    CHECKIN: 'Check-in',
-    MIDCHECK: 'Giữa giờ',
-    CHECKOUT: 'Check-out',
-    BOTH: 'Cả 2 lượt',
-  };
   const st = statusMap[r.status] || statusMap.PENDING_REVIEW;
   return {
     id: r.id,
+    eventId: r.event_id,
+    checkType: r.check_type,
     title: r.event_title || r.event_id,
     location: r.location_name || 'Học viện KMA',
-    checkLabel: checkTypeMap[r.check_type] || r.check_type || 'Cả 2 lượt',
+    checkLabel: phaseLabelVN(r.check_type, { short: true, fallback: r.check_type || 'Cả 2 lượt' }),
     submittedAtRaw: r.submitted_at,
     date: formatDateTimeVN(r.submitted_at),
     statusCode: r.status,
@@ -49,7 +47,10 @@ export default function MakeupPage() {
 
   const [activeTab, setActiveTab] = useState('new');
   const [events, setEvents] = useState([]);
-  const [allowedHours, setAllowedHours] = useState(24);
+  const [allowedHours, setAllowedHours] = useState(KMA_CONFIG.TIME_WINDOWS.MAKEUP_AFTER_END_HOURS);
+  const [checkoutWindowAfter, setCheckoutWindowAfter] = useState(
+    KMA_CONFIG.TIME_WINDOWS.CHECKOUT_AFTER_END_MIN
+  );
   const [selectedEventId, setSelectedEventId] = useState('');
   const [checkType, setCheckType] = useState('CHECKIN');
   const [reasonText, setReasonText] = useState('');
@@ -65,13 +66,13 @@ export default function MakeupPage() {
   const [historyMonth, setHistoryMonth] = useState('');
   const [historyYear, setHistoryYear] = useState('');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [modalDetail, setModalDetail] = useState(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const [evRes, reqRes, cfgRes] = await Promise.all([
         KmaApi.get('/events?registered_only=true'),
@@ -79,8 +80,21 @@ export default function MakeupPage() {
         KmaApi.get('/attendance/window-config').catch(() => null),
       ]);
       const evList = Array.isArray(evRes) ? evRes : [];
-      const hours = Number(cfgRes?.makeup_hours_after_end || 24);
+      const rawHours = Number(cfgRes?.makeup_hours_after_end);
+      const hours =
+        Number.isFinite(rawHours) && rawHours > 0
+          ? rawHours
+          : KMA_CONFIG.TIME_WINDOWS.MAKEUP_AFTER_END_HOURS;
+      const rawCheckoutAfter = Number(cfgRes?.checkout_window_after);
+      const checkoutAfter =
+        cfgRes?.checkout_window_after !== undefined &&
+        cfgRes?.checkout_window_after !== null &&
+        Number.isFinite(rawCheckoutAfter) &&
+        rawCheckoutAfter >= 0
+          ? rawCheckoutAfter
+          : KMA_CONFIG.TIME_WINDOWS.CHECKOUT_AFTER_END_MIN;
       setAllowedHours(hours);
+      setCheckoutWindowAfter(checkoutAfter);
       setEvents(evList);
       if (Array.isArray(reqRes)) {
         setHistoryRows(reqRes.map(mapMakeupRow));
@@ -88,14 +102,16 @@ export default function MakeupPage() {
 
       if (evList.length > 0) {
         const eligible = evList.find(
-          (ev) => KmaTimeRules.evaluateMakeupWindow(ev, Date.now(), hours).allowed
+          (ev) => KmaTimeRules.evaluateMakeupWindow(ev, Date.now(), hours, checkoutAfter).allowed
         );
         setSelectedEventId((prev) =>
           prev && evList.some((e) => e.id === prev) ? prev : eligible?.id || evList[0].id
         );
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể tải dữ liệu điểm danh bù.');
+      const msg = err.message || 'Không thể tải dữ liệu điểm danh bù.';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -121,14 +137,40 @@ export default function MakeupPage() {
     }
   }, [selectedEv, checkType]);
   const makeupWindow = selectedEv
-    ? KmaTimeRules.evaluateMakeupWindow(selectedEv, nowMs, allowedHours)
+    ? KmaTimeRules.evaluateMakeupWindow(selectedEv, nowMs, allowedHours, checkoutWindowAfter)
     : {
         allowed: false,
         message: 'Bạn chưa có sự kiện đã đăng ký nào để gửi đơn điểm danh bù.',
       };
 
+  const existingMakeupRequest = useMemo(() => {
+    if (!selectedEv?.id) return null;
+    const midcheckEnabled = Boolean(selectedEv.midcheck_enabled);
+    const expandPhases = (type) => {
+      if (type === 'BOTH') {
+        return midcheckEnabled ? ['CHECKIN', 'MIDCHECK', 'CHECKOUT'] : ['CHECKIN', 'CHECKOUT'];
+      }
+      return [type];
+    };
+    const isOverlappingCheckType = (existingType, nextType) => {
+      const existingPhases = expandPhases(existingType);
+      const nextPhases = expandPhases(nextType);
+      return existingPhases.some((phase) => nextPhases.includes(phase));
+    };
+    return (
+      historyRows.find(
+        (r) =>
+          r.eventId === selectedEv.id &&
+          (r.statusCode === 'PENDING_REVIEW' || r.statusCode === 'APPROVED') &&
+          isOverlappingCheckType(r.checkType, checkType)
+      ) || null
+    );
+  }, [historyRows, selectedEv?.id, selectedEv?.midcheck_enabled, checkType]);
+
+  const dropzoneDisabled = !makeupWindow.allowed || submitting || files.length >= 3;
+
   const handleFileChange = (e) => {
-    if (!makeupWindow.allowed || submitting) {
+    if (!makeupWindow.allowed || submitting || filesRef.current.length >= 3) {
       e.target.value = '';
       return;
     }
@@ -177,6 +219,7 @@ export default function MakeupPage() {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (submitting) return;
     if (!selectedEv || !makeupWindow.allowed) {
       toast.warning(makeupWindow.message);
       return;
@@ -234,15 +277,13 @@ export default function MakeupPage() {
     });
   }, [historyRows, historyStatus, historyMonth, historyYear, historySearch]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredHistory.length / pageSize));
-  useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
-  }, [page, totalPages]);
-
-  const pagedHistory = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filteredHistory.slice(start, start + pageSize);
-  }, [filteredHistory, page, pageSize]);
+  const {
+    page,
+    setPage,
+    pageSize,
+    setPageSize,
+    pagedItems: pagedHistory,
+  } = useClientPagination(filteredHistory);
 
   return (
     <div className="makeup-page" style={{ maxWidth: 960, margin: '0 auto' }}>
@@ -278,6 +319,8 @@ export default function MakeupPage() {
             Đang tải dữ liệu điểm danh bù...
           </div>
         </div>
+      ) : loadError && events.length === 0 && historyRows.length === 0 ? (
+        <LoadErrorState variant="card" message={loadError} onRetry={loadData} />
       ) : activeTab === 'new' ? (
         <div className="card">
           <div className="card-header">
@@ -325,7 +368,11 @@ export default function MakeupPage() {
                       <option value="MIDCHECK">Điểm danh giữa giờ (Mid-check)</option>
                     )}
                     <option value="CHECKOUT">Lượt ra (Check-out)</option>
-                    <option value="BOTH">Cả 2 lượt (Check-in &amp; Check-out)</option>
+                    <option value="BOTH">
+                      {selectedEv?.midcheck_enabled
+                        ? 'Cả 3 lượt (Check-in, Giữa giờ & Check-out)'
+                        : 'Cả 2 lượt (Check-in & Check-out)'}
+                    </option>
                   </select>
                 </div>
               </div>
@@ -344,10 +391,45 @@ export default function MakeupPage() {
                 >
                   {makeupWindow.allowed
                     ? `Đủ điều kiện gửi đơn (Trong hạn ${allowedHours} giờ)`
+                    : makeupWindow.code === 'CHECKOUT_WINDOW_ACTIVE'
+                    ? 'Đang trong khung Check-out trực tiếp'
                     : 'Không đủ điều kiện thời hạn'}
                 </div>
                 <p>{makeupWindow.message}</p>
               </div>
+
+              {existingMakeupRequest && (
+                <div
+                  className="notice"
+                  style={{
+                    marginBottom: 18,
+                    borderColor: '#FDE68A',
+                    background: 'var(--color-warning-bg)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 12,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div>
+                    <div className="notice-title" style={{ color: 'var(--color-warning)' }}>
+                      Đã có yêu cầu điểm danh bù cho lượt này ({existingMakeupRequest.status})
+                    </div>
+                    <p style={{ margin: 0 }}>
+                      Bạn đã gửi đơn cho lượt <strong>{existingMakeupRequest.checkLabel}</strong> của sự kiện này vào{' '}
+                      {existingMakeupRequest.date} (trạng thái: <strong>{existingMakeupRequest.status}</strong>).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={() => setActiveTab('history')}
+                  >
+                    Xem lịch sử
+                  </button>
+                </div>
+              )}
 
               <div className="form-group">
                 <label className="form-label" htmlFor="makeupReason">
@@ -371,7 +453,7 @@ export default function MakeupPage() {
 
               <div className="form-group">
                 <label className="form-label">
-                  Ảnh minh chứng tham gia (JPG/PNG/WEBP, tối đa 3 ảnh, mỗi ảnh ≤ 5MB){' '}
+                  Ảnh minh chứng tham gia ({files.length}/3 ảnh · JPG/PNG/WEBP, mỗi ảnh ≤ 5MB){' '}
                   <span className="required">*</span>
                 </label>
                 <label
@@ -380,23 +462,27 @@ export default function MakeupPage() {
                     padding: '20px',
                     border: '1.5px dashed var(--color-border-rose)',
                     borderRadius: 'var(--radius-lg)',
-                    background: makeupWindow.allowed ? 'var(--color-bg-rose)' : 'var(--color-bg-muted)',
+                    background: !dropzoneDisabled ? 'var(--color-bg-rose)' : 'var(--color-bg-muted)',
                     textAlign: 'center',
-                    cursor: makeupWindow.allowed && !submitting ? 'pointer' : 'not-allowed',
-                    opacity: makeupWindow.allowed && !submitting ? 1 : 0.65,
+                    cursor: !dropzoneDisabled ? 'pointer' : 'not-allowed',
+                    opacity: !dropzoneDisabled ? 1 : 0.65,
                   }}
                 >
                   <div style={{ fontWeight: 700, color: 'var(--color-primary)', marginBottom: 4 }}>
-                    Bấm để chọn ảnh minh chứng từ máy
+                    {files.length >= 3
+                      ? 'Đã đính kèm đủ 3/3 ảnh minh chứng'
+                      : `Bấm để chọn ảnh minh chứng từ máy (${files.length}/3)`}
                   </div>
                   <div style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
-                    Ảnh chụp tại hội trường, thẻ sinh viên hoặc xác nhận Ban Tổ Chức
+                    {files.length >= 3
+                      ? 'Xóa bớt ảnh bên dưới nếu bạn muốn chọn ảnh khác'
+                      : 'Ảnh chụp tại hội trường, thẻ sinh viên hoặc xác nhận Ban Tổ Chức'}
                   </div>
                   <input
                     type="file"
                     accept="image/jpeg,image/png,image/webp"
                     multiple
-                    disabled={!makeupWindow.allowed || submitting}
+                    disabled={dropzoneDisabled}
                     style={{ display: 'none' }}
                     onChange={handleFileChange}
                   />
@@ -424,18 +510,24 @@ export default function MakeupPage() {
                         <button
                           type="button"
                           aria-label={`Xóa ảnh ${item.name}`}
+                          disabled={submitting}
                           onClick={() => removeFile(idx)}
                           style={{
                             position: 'absolute',
                             top: 4,
                             right: 4,
-                            width: 22,
-                            height: 22,
+                            width: 32,
+                            height: 32,
                             borderRadius: '50%',
-                            background: 'rgba(24,24,27,0.75)',
+                            background: 'rgba(24,24,27,0.78)',
                             color: '#FFFFFF',
-                            fontSize: 14,
+                            fontSize: 18,
                             lineHeight: 1,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            opacity: submitting ? 0.5 : 1,
+                            cursor: submitting ? 'not-allowed' : 'pointer',
                           }}
                         >
                           ×
@@ -524,57 +616,84 @@ export default function MakeupPage() {
                 : 'Không có yêu cầu điểm danh bù nào phù hợp bộ lọc.'}
             </div>
           ) : (
-            <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Sự kiện</th>
-                    <th>Lượt</th>
-                    <th>Ngày gửi</th>
-                    <th>Trạng thái</th>
-                    <th style={{ textAlign: 'right' }}>Thao tác</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {pagedHistory.map((row) => (
-                    <tr key={row.id}>
-                      <td>
-                        <div style={{ fontWeight: 700 }}>{row.title}</div>
-                        <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>
-                          {row.location}
-                        </div>
-                      </td>
-                      <td>
-                        <span className="badge badge-neutral">{row.checkLabel}</span>
-                      </td>
-                      <td>{row.date}</td>
-                      <td>
-                        <span className={`badge ${row.statusBadge}`}>{row.status}</span>
-                      </td>
-                      <td style={{ textAlign: 'right' }}>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => setModalDetail(row)}
-                        >
-                          Xem chi tiết
-                        </button>
-                      </td>
+            <>
+              <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Sự kiện</th>
+                      <th>Lượt</th>
+                      <th>Ngày gửi</th>
+                      <th>Trạng thái</th>
+                      <th style={{ textAlign: 'right' }}>Thao tác</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {pagedHistory.map((row) => (
+                      <tr key={row.id}>
+                        <td>
+                          <div style={{ fontWeight: 700 }}>{row.title}</div>
+                          <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>
+                            {row.location}
+                          </div>
+                        </td>
+                        <td>
+                          <span className="badge badge-neutral">{row.checkLabel}</span>
+                        </td>
+                        <td>{row.date}</td>
+                        <td>
+                          <span className={`badge ${row.statusBadge}`}>{row.status}</span>
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => setModalDetail(row)}
+                          >
+                            Xem chi tiết
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="kma-mobile-card-list">
+                {pagedHistory.map((row) => (
+                  <article key={row.id} className="kma-mobile-card">
+                    <div className="kma-mobile-card-head">
+                      <div className="kma-mobile-card-title">{row.title}</div>
+                      <span className={`badge ${row.statusBadge}`}>{row.status}</span>
+                    </div>
+                    <div className="kma-mobile-card-meta">
+                      <div>{row.location}</div>
+                      <div>Ngày gửi: {row.date}</div>
+                    </div>
+                    <div
+                      className="kma-mobile-card-badges"
+                      style={{ justifyContent: 'space-between', alignItems: 'center' }}
+                    >
+                      <span className="badge badge-neutral">{row.checkLabel}</span>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        onClick={() => setModalDetail(row)}
+                      >
+                        Xem chi tiết
+                      </button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </>
           )}
           <Pagination
             page={page}
             totalItems={filteredHistory.length}
             pageSize={pageSize}
             onPageChange={setPage}
-            onPageSizeChange={(nextSize) => {
-              setPageSize(nextSize);
-              setPage(1);
-            }}
+            onPageSizeChange={setPageSize}
             itemLabel="yêu cầu"
           />
         </div>
@@ -636,6 +755,7 @@ export default function MakeupPage() {
                       <ProtectedImage
                         src={img.image_url}
                         alt={img.file_name || 'Ảnh minh chứng'}
+                        thumbSize={512}
                         style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', display: 'block', margin: '0 auto' }}
                       />
                     </button>

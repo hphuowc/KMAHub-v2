@@ -4,10 +4,14 @@ File: backend/app/services/rate_limiter.py
 """
 
 from collections import deque
+import logging
 from threading import Lock
 import time
 from typing import Any, Deque, Dict, Hashable, Optional
 from fastapi import HTTPException, status
+from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
 
 
 class SlidingWindowLimiter:
@@ -43,31 +47,6 @@ class SlidingWindowLimiter:
             for k in list(self._buckets.keys())[:overflow]:
                 self._buckets.pop(k, None)
 
-    def check(self, key: Hashable, detail: str) -> None:
-        """Raises HTTP 429 if `key` has already reached `max_requests` within the window."""
-        now_ts = time.monotonic()
-        with self._lock:
-            q = self._buckets.get(key)
-            if q is None:
-                return
-            self._prune_deque(q, now_ts)
-            if not q:
-                self._buckets.pop(key, None)
-            elif len(q) >= self.max_requests:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail=detail,
-                )
-
-    def record(self, key: Hashable) -> None:
-        """Records an event timestamp for `key`."""
-        now_ts = time.monotonic()
-        with self._lock:
-            self._evict_if_full(now_ts)
-            q = self._buckets.setdefault(key, deque())
-            self._prune_deque(q, now_ts)
-            q.append(now_ts)
-
     def consume(self, key: Hashable, detail: str) -> None:
         """Atomically checks limit and records a request, raising HTTP 429 if exceeded."""
         now_ts = time.monotonic()
@@ -81,6 +60,15 @@ class SlidingWindowLimiter:
                     detail=detail,
                 )
             q.append(now_ts)
+
+    def refund_one(self, key: Hashable) -> None:
+        """Removes the single most-recent timestamp from `key`'s bucket if non-empty (thread-safe)."""
+        with self._lock:
+            q = self._buckets.get(key)
+            if q:
+                q.pop()
+                if not q:
+                    self._buckets.pop(key, None)
 
     def clear(self, key: Hashable) -> None:
         """Clears tracked timestamps for `key`."""
@@ -110,53 +98,88 @@ class TokenDenylist:
         for k in expired:
             self._revoked.pop(k, None)
 
-    def _persist_db_revoke(self, jti: str, expiry_unix: float) -> None:
+    def _cache_put(self, jti: str, exp_ts: float, now_unix: Optional[float] = None) -> None:
+        """Insert a revoked JTI into the bounded in-memory cache (caller must hold `self._lock`)."""
+        now = time.time() if now_unix is None else now_unix
+        if jti not in self._revoked and len(self._revoked) >= self.max_entries:
+            self._prune_expired(now)
+            if len(self._revoked) >= self.max_entries:
+                overflow = len(self._revoked) - self.max_entries + 1
+                for k in list(self._revoked.keys())[:overflow]:
+                    self._revoked.pop(k, None)
+        self._revoked[jti] = exp_ts
+
+    def _persist_db_revoke(
+        self,
+        jti: str,
+        expiry_unix: float,
+        db: Optional[Session] = None,
+    ) -> None:
         from datetime import datetime, timezone
         from ..core.database import SessionLocal
         from ..models.models import RevokedToken
 
         exp_dt = datetime.fromtimestamp(expiry_unix, tz=timezone.utc).replace(tzinfo=None)
         now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
-        db = SessionLocal()
+        owns_session = db is None
+        session = SessionLocal() if owns_session else db
         try:
-            existing = db.query(RevokedToken).filter(RevokedToken.jti == jti).first()
+            existing = session.query(RevokedToken).filter(RevokedToken.jti == jti).first()
             if existing is None:
-                db.add(RevokedToken(jti=jti, expires_at=exp_dt))
+                session.add(RevokedToken(jti=jti, expires_at=exp_dt))
             else:
                 existing.expires_at = exp_dt
-            self._op_counter += 1
-            if self._op_counter % 50 == 0:
-                db.query(RevokedToken).filter(RevokedToken.expires_at <= now_dt).delete(
+            with self._lock:
+                self._op_counter += 1
+                should_prune = (self._op_counter % 50 == 0)
+            if should_prune:
+                session.query(RevokedToken).filter(RevokedToken.expires_at <= now_dt).delete(
                     synchronize_session=False
                 )
-            db.commit()
+            if owns_session:
+                session.commit()
+            else:
+                session.flush()
         except Exception:
-            db.rollback()
+            if owns_session:
+                session.rollback()
+                logger.warning("TokenDenylist failed to persist revoked jti=%s", jti, exc_info=True)
+            else:
+                raise
         finally:
-            db.close()
+            if owns_session:
+                session.close()
 
-    def _check_db_revoked(self, jti: str) -> Optional[float]:
+    def _check_db_revoked(self, jti: str, db: Optional[Session] = None) -> Optional[Any]:
         from datetime import datetime, timezone
         from ..core.database import SessionLocal
         from ..models.models import RevokedToken
 
         now_dt = datetime.now(timezone.utc).replace(tzinfo=None)
-        db = SessionLocal()
+        owns_session = db is None
+        session = SessionLocal() if owns_session else db
         try:
             row = (
-                db.query(RevokedToken)
+                session.query(RevokedToken)
                 .filter(RevokedToken.jti == jti, RevokedToken.expires_at > now_dt)
                 .first()
             )
             if row is None:
                 return None
             return row.expires_at.replace(tzinfo=timezone.utc).timestamp()
-        except Exception:
-            return None
+        except Exception as exc:
+            logger.warning("TokenDenylist DB lookup failed for jti=%s; failing closed: %s", jti, exc)
+            return True
         finally:
-            db.close()
+            if owns_session:
+                session.close()
 
-    def revoke(self, jti: Optional[str], exp_ts: Optional[Any]) -> None:
+    def revoke(
+        self,
+        jti: Optional[str],
+        exp_ts: Optional[Any],
+        db: Optional[Session] = None,
+    ) -> None:
         cleaned = (jti or "").strip()[:64]
         if not cleaned:
             return
@@ -168,21 +191,15 @@ class TokenDenylist:
         if expiry <= now_unix:
             return
 
+        self._persist_db_revoke(cleaned, expiry, db=db)
+
         with self._lock:
-            if len(self._revoked) >= self.max_entries:
-                self._prune_expired(now_unix)
-                if len(self._revoked) >= self.max_entries:
-                    overflow = len(self._revoked) - self.max_entries + 1
-                    for k in list(self._revoked.keys())[:overflow]:
-                        self._revoked.pop(k, None)
-            self._revoked[cleaned] = expiry
+            self._cache_put(cleaned, expiry, now_unix)
 
-        self._persist_db_revoke(cleaned, expiry)
-
-    def is_revoked(self, jti: Optional[str]) -> bool:
+    def is_revoked(self, jti: Optional[str], db: Optional[Session] = None) -> bool:
         cleaned = (jti or "").strip()[:64]
         if not cleaned:
-            return False
+            return True
         now_unix = time.time()
         with self._lock:
             exp_ts = self._revoked.get(cleaned)
@@ -192,10 +209,12 @@ class TokenDenylist:
                     return False
                 return True
 
-        db_exp = self._check_db_revoked(cleaned)
-        if db_exp is not None and db_exp > now_unix:
+        db_exp = self._check_db_revoked(cleaned, db=db)
+        if db_exp is True:
+            return True
+        if isinstance(db_exp, (int, float)) and db_exp > now_unix:
             with self._lock:
-                self._revoked[cleaned] = db_exp
+                self._cache_put(cleaned, float(db_exp), now_unix)
             return True
         return False
 
@@ -207,9 +226,13 @@ class TokenDenylist:
 token_denylist = TokenDenylist()
 
 
-def revoke_jti(jti: Optional[str], exp_ts: Optional[Any]) -> None:
-    token_denylist.revoke(jti, exp_ts)
+def revoke_jti(
+    jti: Optional[str],
+    exp_ts: Optional[Any],
+    db: Optional[Session] = None,
+) -> None:
+    token_denylist.revoke(jti, exp_ts, db=db)
 
 
-def is_jti_revoked(jti: Optional[str]) -> bool:
-    return token_denylist.is_revoked(jti)
+def is_jti_revoked(jti: Optional[str], db: Optional[Session] = None) -> bool:
+    return token_denylist.is_revoked(jti, db=db)

@@ -11,7 +11,8 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+_FORMULA_START_CHARS = ("=", "+", "-", "@")
 
 _HEADER_FILL = PatternFill(start_color="8B0000", end_color="8B0000", fill_type="solid")
 _HEADER_FONT = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
@@ -40,7 +41,10 @@ def sanitize_excel_cell(value: Any) -> Any:
     if value is None:
         return ""
     if isinstance(value, str):
-        if value and value[0] in _FORMULA_PREFIXES:
+        if value and (
+            value[0] in _FORMULA_PREFIXES
+            or value.lstrip(" \t\r\n")[:1] in _FORMULA_START_CHARS
+        ):
             return f"'{value}"
         return value
     return value

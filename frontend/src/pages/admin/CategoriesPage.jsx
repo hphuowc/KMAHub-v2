@@ -2,13 +2,16 @@ import { useState, useEffect, useCallback } from 'react';
 import { KmaApi } from '../../core/api.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 
 export default function CategoriesPage() {
   const { toast, confirm } = useFeedback();
 
   const [categories, setCategories] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState(null);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState(null);
@@ -24,11 +27,14 @@ export default function CategoriesPage() {
 
   const loadCategories = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const res = await KmaApi.get('/admin/categories');
       if (Array.isArray(res)) setCategories(res);
     } catch (err) {
-      toast.error(err.message || 'Không thể tải danh mục sự kiện.');
+      const msg = err.message || 'Không thể tải danh mục sự kiện.';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -69,6 +75,7 @@ export default function CategoriesPage() {
 
   const handleSave = async (e) => {
     e.preventDefault();
+    if (saving) return;
     const cleanCode = form.code.trim().toUpperCase();
     const cleanName = form.name.trim();
     if (!cleanCode) {
@@ -123,6 +130,7 @@ export default function CategoriesPage() {
   };
 
   const handleDelete = async (c) => {
+    if (deletingId === c.id) return;
     const ok = await confirm({
       title: 'Xóa danh mục sự kiện',
       message: `Bạn có chắc chắn muốn xóa danh mục "${c.name}" (${c.code}) khỏi hệ thống?`,
@@ -131,12 +139,15 @@ export default function CategoriesPage() {
     });
     if (!ok) return;
 
+    setDeletingId(c.id);
     try {
       const res = await KmaApi.del(`/admin/categories/${c.id}`);
       setCategories((prev) => prev.filter((item) => item.id !== c.id));
       toast.success(res?.message || `Đã xóa danh mục "${c.name}".`);
     } catch (err) {
       toast.error(err.message || 'Không thể xóa danh mục sự kiện.');
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -182,6 +193,8 @@ export default function CategoriesPage() {
       <div className="card">
         {loading ? (
           <div className="kma-table-empty">Đang tải danh mục sự kiện...</div>
+        ) : loadError && categories.length === 0 ? (
+          <LoadErrorState message={loadError} onRetry={loadCategories} />
         ) : categories.length === 0 ? (
           <div className="kma-table-empty">Chưa có danh mục sự kiện nào trong hệ thống.</div>
         ) : (
@@ -234,7 +247,7 @@ export default function CategoriesPage() {
                             type="button"
                             className={`btn btn-sm ${inUse ? 'btn-ghost' : 'btn-danger'}`}
                             style={{ padding: '4px 9px', fontSize: 12 }}
-                            disabled={inUse}
+                            disabled={inUse || deletingId === c.id}
                             title={
                               inUse
                                 ? `Không thể xóa danh mục đang có ${c.event_count} sự kiện sử dụng`
@@ -242,7 +255,7 @@ export default function CategoriesPage() {
                             }
                             onClick={() => handleDelete(c)}
                           >
-                            Xóa
+                            {deletingId === c.id ? 'Đang xóa...' : 'Xóa'}
                           </button>
                         </div>
                       </td>
@@ -257,7 +270,7 @@ export default function CategoriesPage() {
 
       <Modal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
+        onClose={() => !saving && setModalOpen(false)}
         title={editingId ? 'Chỉnh sửa danh mục sự kiện' : 'Thêm danh mục sự kiện mới'}
         maxWidth={500}
       >
@@ -365,7 +378,12 @@ export default function CategoriesPage() {
           </label>
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setModalOpen(false)}>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={saving}
+              onClick={() => setModalOpen(false)}
+            >
               Hủy
             </button>
             <button type="submit" className="btn btn-primary btn-sm" disabled={saving}>

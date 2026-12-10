@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import QRCode from 'qrcode';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 
@@ -40,30 +40,62 @@ export default function KioskQrPage() {
 
   const lastPayloadRef = useRef('');
   const mountedRef = useRef(true);
+  const eventSeqRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const fetchAbortRef = useRef(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (fetchAbortRef.current) {
+        fetchAbortRef.current.abort();
+        fetchAbortRef.current = null;
+      }
+      inFlightRef.current = false;
     };
   }, []);
 
   useEffect(() => {
+    eventSeqRef.current += 1;
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+      fetchAbortRef.current = null;
+    }
+    inFlightRef.current = false;
     lastPayloadRef.current = '';
     setQrDataUrl('');
     setKiosk(null);
+    setPollWarning('');
     setLoading(true);
     setError('');
   }, [eventId]);
 
   const kioskRef = useRef(null);
   kioskRef.current = kiosk;
+  const stoppedRef = useRef(false);
+  const [pollRestartSeq, setPollRestartSeq] = useState(0);
 
-  const fetchToken = useCallback(async () => {
+  const fetchToken = useCallback(async ({ force = false } = {}) => {
     if (!eventId) return { ok: false, expiresIn: 4 };
+    if (inFlightRef.current && !force) {
+      return { ok: false, skipped: true, expiresIn: 2 };
+    }
+    if (force && fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+    }
+    const seq = eventSeqRef.current;
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+    inFlightRef.current = true;
     try {
-      const data = await KmaApi.get(`/btc/events/${encodeURIComponent(eventId)}/kiosk-token`);
-      if (!mountedRef.current) return { ok: false, expiresIn: 4 };
+      const data = await KmaApi.get(
+        `/btc/events/${encodeURIComponent(eventId)}/kiosk-token`,
+        { signal: controller.signal }
+      );
+      if (!mountedRef.current || eventSeqRef.current !== seq) {
+        return { ok: false, expiresIn: 4 };
+      }
       setKiosk(data);
       setError('');
       setPollWarning('');
@@ -75,13 +107,18 @@ export default function KioskQrPage() {
           errorCorrectionLevel: 'M',
           color: { dark: '#111827', light: '#FFFFFF' },
         });
-        if (mountedRef.current) setQrDataUrl(url);
+        if (mountedRef.current && eventSeqRef.current === seq) {
+          setQrDataUrl(url);
+        }
       }
       return { ok: true, expiresIn: data?.expires_in_seconds };
     } catch (err) {
+      if (isAbortError(err) || eventSeqRef.current !== seq) {
+        return { ok: false, skipped: true, expiresIn: 2 };
+      }
       const httpStatus = Number(err?.status) || 0;
       const isClientBlock = httpStatus === 400 || httpStatus === 403 || httpStatus === 404;
-      if (mountedRef.current) {
+      if (mountedRef.current && eventSeqRef.current === seq) {
         const msg = err.message || 'Không thể tải mã Kiosk QR cho sự kiện này.';
         if (kioskRef.current && !isClientBlock) {
           setPollWarning(`Mất kết nối tạm thời với máy chủ (${msg}). Hệ thống đang tự động thử lại...`);
@@ -92,7 +129,13 @@ export default function KioskQrPage() {
       }
       return { ok: false, expiresIn: 4, stopPolling: isClientBlock };
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (fetchAbortRef.current === controller) {
+        fetchAbortRef.current = null;
+        inFlightRef.current = false;
+      }
+      if (mountedRef.current && eventSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [eventId]);
 
@@ -100,39 +143,42 @@ export default function KioskQrPage() {
     document.title = 'Màn hình Kiosk QR Hội trường — KMA Hub';
     let cancelled = false;
     let timerId = null;
-    let inFlight = false;
+    stoppedRef.current = false;
 
     const scheduleNext = (delayMs) => {
       if (timerId) clearTimeout(timerId);
-      if (!cancelled) {
+      if (!cancelled && !stoppedRef.current) {
         timerId = setTimeout(poll, delayMs);
       }
     };
 
     const poll = async () => {
-      if (cancelled || inFlight) return;
+      if (cancelled || stoppedRef.current) return;
+      if (inFlightRef.current) {
+        scheduleNext(1000);
+        return;
+      }
       if (typeof document !== 'undefined' && document.hidden) {
         scheduleNext(3000);
         return;
       }
-      inFlight = true;
-      try {
-        const res = await fetchToken();
-        if (!cancelled && !res?.stopPolling) {
-          // Align next poll to QR rotation boundary (cap at 3s for live hall stats)
-          const exp = res?.expiresIn ?? 3;
-          const nextDelay = res?.ok
-            ? Math.max(1000, Math.min(3000, Math.max(1, Number(exp)) * 1000))
-            : 5000;
-          scheduleNext(nextDelay);
-        }
-      } finally {
-        inFlight = false;
+      const res = await fetchToken();
+      if (res?.stopPolling) {
+        stoppedRef.current = true;
+      } else if (!cancelled) {
+        // Align next poll to QR rotation boundary (cap at 3s for live hall stats)
+        const exp = res?.expiresIn ?? 3;
+        const nextDelay = res?.ok
+          ? Math.max(1000, Math.min(3000, Math.max(1, Number(exp)) * 1000))
+          : res?.skipped
+          ? 1500
+          : 5000;
+        scheduleNext(nextDelay);
       }
     };
 
     const handleVisibility = () => {
-      if (!document.hidden && !cancelled && !inFlight) {
+      if (!document.hidden && !cancelled && !inFlightRef.current && !stoppedRef.current) {
         if (timerId) {
           clearTimeout(timerId);
           timerId = null;
@@ -148,11 +194,12 @@ export default function KioskQrPage() {
       document.removeEventListener('visibilitychange', handleVisibility);
       if (timerId) clearTimeout(timerId);
     };
-  }, [fetchToken]);
+  }, [fetchToken, pollRestartSeq]);
 
-  // Smooth client-side 1s countdown between server syncs (zero extra HTTP calls)
+  // Smooth client-side 1s countdown between server syncs (zero extra HTTP calls; paused when tab hidden)
   useEffect(() => {
     const id = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       setKiosk((prev) => {
         if (!prev) return prev;
         const nextQr = Math.max(0, (Number(prev.expires_in_seconds) || 0) - 1);
@@ -189,6 +236,7 @@ export default function KioskQrPage() {
   };
 
   const triggerPhase = async (action, phase = null, durationMinutes = 10) => {
+    const seq = eventSeqRef.current;
     setControlling(true);
     try {
       const body =
@@ -196,12 +244,23 @@ export default function KioskQrPage() {
           ? { action: 'close' }
           : { action: 'open', phase, duration_minutes: durationMinutes };
       const res = await KmaApi.post(`/btc/events/${encodeURIComponent(eventId)}/phase-control`, body);
+      if (!mountedRef.current || eventSeqRef.current !== seq) return;
       toast.success(res?.message || 'Đã cập nhật phiên điểm danh.');
-      await fetchToken();
+      await fetchToken({ force: true });
     } catch (err) {
-      toast.error(err.message || 'Không thể điều khiển phiên điểm danh.');
+      if (mountedRef.current && eventSeqRef.current === seq) {
+        toast.error(err.message || 'Không thể điều khiển phiên điểm danh.');
+      }
     } finally {
-      setControlling(false);
+      if (mountedRef.current && eventSeqRef.current === seq) {
+        setControlling(false);
+      }
+    }
+  };
+
+  const exitFullscreenIfActive = () => {
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
     }
   };
 
@@ -209,6 +268,7 @@ export default function KioskQrPage() {
   const stepSec = kiosk?.step_seconds || 5;
   const expSec = kiosk?.expires_in_seconds ?? stepSec;
   const progressPct = Math.max(0, Math.min(100, Math.round((expSec / stepSec) * 100)));
+  const isQrStale = Boolean(pollWarning) && expSec <= 0;
 
   return (
     <div
@@ -234,7 +294,7 @@ export default function KioskQrPage() {
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-          <img src="/images/kma-logo.png" alt="KMA Logo" style={{ width: 46, height: 46, objectFit: 'contain' }} />
+          <img src="/images/kma-logo.webp" alt="KMA Logo" style={{ width: 46, height: 46, objectFit: 'contain' }} />
           <div>
             <div style={{ fontSize: 12, fontWeight: 800, color: 'var(--color-primary)', letterSpacing: 1 }}>
               HỌC VIỆN KỸ THUẬT MẬT MÃ | KMA HUB KIOSK QR
@@ -249,7 +309,11 @@ export default function KioskQrPage() {
         </div>
 
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-          <Link to={backToAttendancePath} className="btn btn-outline btn-sm">
+          <Link
+            to={backToAttendancePath}
+            className="btn btn-outline btn-sm"
+            onClick={exitFullscreenIfActive}
+          >
             {isAdmin ? '← Quản lý sự kiện' : '← Quản lý điểm danh'}
           </Link>
           <button type="button" className="btn btn-primary btn-sm" onClick={toggleFullscreen}>
@@ -273,13 +337,19 @@ export default function KioskQrPage() {
                 type="button"
                 className="btn btn-outline btn-sm"
                 onClick={() => {
+                  stoppedRef.current = false;
                   setLoading(true);
-                  fetchToken();
+                  setError('');
+                  setPollRestartSeq((n) => n + 1);
                 }}
               >
                 Thử tải lại
               </button>
-              <Link to={backToEventsPath} className="btn btn-primary btn-sm">
+              <Link
+                to={backToEventsPath}
+                className="btn btn-primary btn-sm"
+                onClick={exitFullscreenIfActive}
+              >
                 Quay lại danh sách sự kiện
               </Link>
             </div>
@@ -320,23 +390,53 @@ export default function KioskQrPage() {
               <>
                 <div
                   style={{
+                    position: 'relative',
                     padding: 16,
                     background: '#ffffff',
                     borderRadius: 18,
                     border: '2px solid #f1f5f9',
                     boxShadow: '0 8px 24px rgba(15, 23, 42, 0.08)',
                     marginBottom: 16,
+                    overflow: 'hidden',
                   }}
                 >
                   {qrDataUrl ? (
                     <img
                       src={qrDataUrl}
                       alt="Mã QR điểm danh động 5 giây"
-                      style={{ width: 'min(320px, 72vw)', height: 'auto', aspectRatio: '1 / 1', display: 'block' }}
+                      style={{
+                        width: 'min(320px, 72vw)',
+                        height: 'auto',
+                        aspectRatio: '1 / 1',
+                        display: 'block',
+                        filter: isQrStale ? 'blur(12px)' : 'none',
+                        opacity: isQrStale ? 0.35 : 1,
+                        transition: 'filter 0.2s ease, opacity 0.2s ease',
+                      }}
                     />
                   ) : (
                     <div style={{ width: 'min(320px, 72vw)', aspectRatio: '1 / 1', display: 'grid', placeItems: 'center' }}>
                       Đang tạo QR...
+                    </div>
+                  )}
+                  {isQrStale && (
+                    <div
+                      role="status"
+                      style={{
+                        position: 'absolute',
+                        inset: 0,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        padding: 20,
+                        background: 'rgba(255, 255, 255, 0.82)',
+                        color: 'var(--color-primary)',
+                        fontWeight: 800,
+                        fontSize: 15,
+                        textAlign: 'center',
+                      }}
+                    >
+                      Mã QR đã hết hạn — đang kết nối lại...
                     </div>
                   )}
                 </div>

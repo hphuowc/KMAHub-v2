@@ -1,6 +1,6 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { downloadCsv, formatEventTimeRange } from '../../core/dataStore.js';
 import {
   broadcastEventsChanged,
@@ -12,14 +12,35 @@ import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
+import EventStatusBadge from '../../components/EventStatusBadge.jsx';
 
 export default function EventsPage() {
   const { toast, confirm } = useFeedback();
 
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
-  const [busyEventId, setBusyEventId] = useState(null);
+  const [busyEventIds, setBusyEventIds] = useState(() => new Set());
+  const reqSeqRef = useRef(0);
+
+  const addBusyEvent = useCallback((id) => {
+    setBusyEventIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+
+  const removeBusyEvent = useCallback((id) => {
+    setBusyEventIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  }, []);
 
   const [statusFilter, setStatusFilter] = useState('all'); // all | upcoming | ongoing | ended
   const [modFilter, setModFilter] = useState('all'); // all | approved | locked
@@ -32,16 +53,25 @@ export default function EventsPage() {
   const [reasonSubmitting, setReasonSubmitting] = useState(false);
 
   const loadEvents = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
+    const reqId = ++reqSeqRef.current;
+    if (!silent) {
+      setLoading(true);
+      setLoadError('');
+    }
     try {
       const res = await KmaApi.get('/admin/events');
+      if (reqSeqRef.current !== reqId) return;
       if (Array.isArray(res)) setEvents(res);
+      setLoadError('');
     } catch (err) {
+      if (isAbortError(err) || reqSeqRef.current !== reqId) return;
       if (!silent) {
-        toast.error(err.message || 'Không thể tải danh sách sự kiện toàn trường.');
+        const msg = err.message || 'Không thể tải danh sách sự kiện toàn trường.';
+        setLoadError(msg);
+        toast.error(msg);
       }
     } finally {
-      if (!silent) setLoading(false);
+      if (!silent && reqSeqRef.current === reqId) setLoading(false);
     }
   }, [toast]);
 
@@ -148,10 +178,10 @@ export default function EventsPage() {
   };
 
   const handleToggleLockEvent = async (ev) => {
-    if (busyEventId === ev.id) return;
+    if (busyEventIds.has(ev.id)) return;
     const isLocked = ev.moderation_status === 'locked';
     if (isLocked) {
-      setBusyEventId(ev.id);
+      addBusyEvent(ev.id);
       try {
         const updated = await KmaApi.patch(
           `/admin/events/${encodeURIComponent(ev.id)}/moderation`,
@@ -163,7 +193,7 @@ export default function EventsPage() {
       } catch (err) {
         toast.error(err.message || 'Không thể mở khóa sự kiện.');
       } finally {
-        setBusyEventId(null);
+        removeBusyEvent(ev.id);
       }
       return;
     }
@@ -180,7 +210,7 @@ export default function EventsPage() {
   };
 
   const handleDeleteEvent = (ev) => {
-    if (busyEventId === ev.id) return;
+    if (busyEventIds.has(ev.id)) return;
     if (!ev.can_delete) {
       toast.warning(ev.delete_block_reason || 'Sự kiện này không đủ điều kiện để xóa.');
       return;
@@ -215,7 +245,7 @@ export default function EventsPage() {
     try {
       if (reasonModal.mode === 'lock' && reasonModal.event) {
         const ev = reasonModal.event;
-        setBusyEventId(ev.id);
+        addBusyEvent(ev.id);
         try {
           const updated = await KmaApi.patch(
             `/admin/events/${encodeURIComponent(ev.id)}/moderation`,
@@ -227,11 +257,11 @@ export default function EventsPage() {
           setReasonModal(null);
           setReasonText('');
         } finally {
-          setBusyEventId(null);
+          removeBusyEvent(ev.id);
         }
       } else if (reasonModal.mode === 'delete' && reasonModal.event) {
         const ev = reasonModal.event;
-        setBusyEventId(ev.id);
+        addBusyEvent(ev.id);
         try {
           const res = await KmaApi.del(
             `/admin/events/${encodeURIComponent(ev.id)}?reason=${encodeURIComponent(trimmed)}`
@@ -251,7 +281,7 @@ export default function EventsPage() {
           setReasonModal(null);
           setReasonText('');
         } finally {
-          setBusyEventId(null);
+          removeBusyEvent(ev.id);
         }
       } else if (reasonModal.mode === 'bulk_lock' && reasonModal.ids) {
         const ok = await executeBulkAction('lock', reasonModal.ids, trimmed);
@@ -482,6 +512,8 @@ export default function EventsPage() {
 
         {loading ? (
           <div className="kma-table-empty">Đang tải danh sách sự kiện...</div>
+        ) : loadError && events.length === 0 ? (
+          <LoadErrorState message={loadError} onRetry={() => loadEvents(false)} />
         ) : paged.length === 0 ? (
           <div className="kma-table-empty">Không có sự kiện nào trong mục này.</div>
         ) : (
@@ -513,24 +545,8 @@ export default function EventsPage() {
                 {paged.map((ev) => {
                   const isLocked = ev.moderation_status === 'locked';
                   const canDelete = Boolean(ev.can_delete);
-                  const isBusy = busyEventId === ev.id;
+                  const isBusy = busyEventIds.has(ev.id);
                   const isSelected = selectedIds.has(ev.id);
-                  const statusLabel =
-                    ev.status === 'ongoing'
-                      ? 'Đang diễn ra'
-                      : ev.status === 'ended'
-                      ? 'Đã kết thúc'
-                      : ev.status === 'cancelled'
-                      ? 'Đã hủy'
-                      : 'Sắp diễn ra';
-                  const statusBadge =
-                    ev.status === 'ongoing'
-                      ? 'badge-success'
-                      : ev.status === 'ended'
-                      ? 'badge-neutral'
-                      : ev.status === 'cancelled'
-                      ? 'badge-error'
-                      : 'badge-primary';
                   const compactBtn = { padding: '4px 7px', fontSize: 11.5, whiteSpace: 'nowrap' };
                   return (
                     <tr key={ev.id} className={isSelected ? 'kma-row-selected' : undefined}>
@@ -570,7 +586,7 @@ export default function EventsPage() {
                           <span className={`badge ${isLocked ? 'badge-error' : 'badge-success'}`}>
                             {isLocked ? 'Tạm khóa' : 'Công khai'}
                           </span>
-                          <span className={`badge ${statusBadge}`}>{statusLabel}</span>
+                          <EventStatusBadge status={ev.status} />
                         </div>
                       </td>
                       <td style={{ textAlign: 'right' }}>
@@ -663,7 +679,7 @@ export default function EventsPage() {
               <button
                 type="button"
                 className="btn btn-danger btn-sm"
-                disabled={busyEventId === detailEvent.id}
+                disabled={busyEventIds.has(detailEvent.id)}
                 onClick={() => handleDeleteEvent(detailEvent)}
               >
                 Xóa sự kiện

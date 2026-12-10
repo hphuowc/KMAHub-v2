@@ -61,7 +61,7 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if is_jti_revoked(payload.get("jti")):
+    if is_jti_revoked(payload.get("jti"), db=db):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Phiên đăng nhập đã được đăng xuất. Vui lòng đăng nhập lại.",
@@ -83,7 +83,21 @@ def get_current_user(
         )
 
     token_ver = payload.get("tv")
-    if token_ver is None or int(token_ver) != int(user.token_version or 1):
+    if token_ver is None or isinstance(token_ver, bool):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        parsed_token_ver = int(token_ver)
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if parsed_token_ver != int(user.token_version or 1):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Phiên đăng nhập đã bị thu hồi. Vui lòng đăng nhập lại.",

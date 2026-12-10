@@ -1,13 +1,27 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
-import { KmaApi } from '../../core/api.js';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { downloadCsv, deriveSemester, describeSemesterMonths } from '../../core/dataStore.js';
-import { useTableSelection } from '../../hooks/useTableSelection.js';
+import { useClientPagination } from '../../hooks/useClientPagination.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 import MonthYearFilter, {
   extractAvailableYears,
   matchesMonthYear,
 } from '../../components/MonthYearFilter.jsx';
+
+function compareSemestersDesc(a, b) {
+  const parse = (s) => {
+    const m = String(s || '').match(/HK(\d+)\s+(\d{4})/i);
+    if (!m) return { year: -1, term: -1 };
+    return { year: Number(m[2]), term: Number(m[1]) };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa.year !== pb.year) return pb.year - pa.year;
+  if (pa.term !== pb.term) return pb.term - pa.term;
+  return String(b || '').localeCompare(String(a || ''), 'vi');
+}
 
 export default function ReportsPage() {
   const { toast } = useFeedback();
@@ -20,15 +34,18 @@ export default function ReportsPage() {
   const [categories, setCategories] = useState([]);
   const [semesterBounds, setSemesterBounds] = useState({ hk1Start: 8, hk1End: 12 });
   const [loadingEvents, setLoadingEvents] = useState(true);
+  const [eventsLoadError, setEventsLoadError] = useState('');
   const [eventSearch, setEventSearch] = useState('');
   const [semesterFilter, setSemesterFilter] = useState('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [eventMonth, setEventMonth] = useState('');
   const [eventYear, setEventYear] = useState('');
+  const [mobileEventFiltersOpen, setMobileEventFiltersOpen] = useState(false);
 
   // Tab 2: Student DRL summary state
   const [drlData, setDrlData] = useState(null);
   const [loadingDrl, setLoadingDrl] = useState(false);
+  const [drlLoadError, setDrlLoadError] = useState('');
   const [drlSearch, setDrlSearch] = useState('');
   const [debouncedDrlSearch, setDebouncedDrlSearch] = useState('');
   const [drlSemester, setDrlSemester] = useState('');
@@ -36,14 +53,22 @@ export default function ReportsPage() {
   const [drlClass, setDrlClass] = useState('');
   const [drlMonth, setDrlMonth] = useState('');
   const [drlYear, setDrlYear] = useState('');
+  const [mobileDrlFiltersOpen, setMobileDrlFiltersOpen] = useState(false);
+
+  const eventsReqSeqRef = useRef(0);
+  const drlReqSeqRef = useRef(0);
+  const drlAbortRef = useRef(null);
 
   const loadEventsData = useCallback(async () => {
+    const reqId = ++eventsReqSeqRef.current;
     setLoadingEvents(true);
+    setEventsLoadError('');
     try {
       const [evRes, catRes] = await Promise.all([
         KmaApi.get('/btc/events'),
         KmaApi.get('/events/meta/catalog').catch(() => null),
       ]);
+      if (eventsReqSeqRef.current !== reqId) return;
       setEvents(Array.isArray(evRes) ? evRes : []);
       setCategories(Array.isArray(catRes?.categories) ? catRes.categories : []);
       if (catRes?.hk1_start_month && catRes?.hk1_end_month) {
@@ -53,9 +78,14 @@ export default function ReportsPage() {
         });
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể tải dữ liệu báo cáo sự kiện.');
+      if (isAbortError(err) || eventsReqSeqRef.current !== reqId) return;
+      const msg = err.message || 'Không thể tải dữ liệu báo cáo sự kiện.';
+      setEventsLoadError(msg);
+      toast.error(msg);
     } finally {
-      setLoadingEvents(false);
+      if (eventsReqSeqRef.current === reqId) {
+        setLoadingEvents(false);
+      }
     }
   }, [toast]);
 
@@ -72,22 +102,37 @@ export default function ReportsPage() {
     return () => clearTimeout(timer);
   }, [drlSearch]);
 
-  const buildDrlQueryString = useCallback(() => {
-    const params = new URLSearchParams();
-    if (debouncedDrlSearch) params.set('search', debouncedDrlSearch);
-    if (drlSemester) params.set('semester', drlSemester);
-    if (drlCohort) params.set('cohort', drlCohort);
-    if (drlClass) params.set('class_name', drlClass);
-    if (drlMonth) params.set('month', drlMonth);
-    if (drlYear) params.set('year', drlYear);
-    return params.toString();
-  }, [debouncedDrlSearch, drlSemester, drlCohort, drlClass, drlMonth, drlYear]);
+  const buildDrlQueryString = useCallback(
+    (searchOverride = null) => {
+      const params = new URLSearchParams();
+      const q = searchOverride !== null ? searchOverride : debouncedDrlSearch;
+      if (q) params.set('search', q);
+      if (drlSemester) params.set('semester', drlSemester);
+      if (drlCohort) params.set('cohort', drlCohort);
+      if (drlClass) params.set('class_name', drlClass);
+      if (drlMonth) params.set('month', drlMonth);
+      if (drlYear) params.set('year', drlYear);
+      return params.toString();
+    },
+    [debouncedDrlSearch, drlSemester, drlCohort, drlClass, drlMonth, drlYear]
+  );
 
   const loadDrlSummary = useCallback(async () => {
+    if (drlAbortRef.current) {
+      drlAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    drlAbortRef.current = controller;
+    const reqId = ++drlReqSeqRef.current;
+
     setLoadingDrl(true);
+    setDrlLoadError('');
     try {
       const qs = buildDrlQueryString();
-      const res = await KmaApi.get(`/btc/reports/drl-summary${qs ? `?${qs}` : ''}`);
+      const res = await KmaApi.get(`/btc/reports/drl-summary${qs ? `?${qs}` : ''}`, {
+        signal: controller.signal,
+      });
+      if (drlReqSeqRef.current !== reqId) return;
       setDrlData(res || null);
       if (res?.semester_config?.hk1_start_month && res?.semester_config?.hk1_end_month) {
         setSemesterBounds({
@@ -96,10 +141,18 @@ export default function ReportsPage() {
         });
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể tải báo cáo tổng hợp ĐRL sinh viên.');
+      if (isAbortError(err) || drlReqSeqRef.current !== reqId) return;
+      const msg = err.message || 'Không thể tải báo cáo tổng hợp ĐRL sinh viên.';
+      setDrlLoadError(msg);
+      toast.error(msg);
       setDrlData(null);
     } finally {
-      setLoadingDrl(false);
+      if (drlReqSeqRef.current === reqId) {
+        setLoadingDrl(false);
+      }
+      if (drlAbortRef.current === controller) {
+        drlAbortRef.current = null;
+      }
     }
   }, [buildDrlQueryString, toast]);
 
@@ -107,6 +160,12 @@ export default function ReportsPage() {
     if (activeTab === 'drl') {
       loadDrlSummary();
     }
+    return () => {
+      if (drlAbortRef.current) {
+        drlAbortRef.current.abort();
+        drlAbortRef.current = null;
+      }
+    };
   }, [activeTab, loadDrlSummary]);
 
   const semesterSchedule = useMemo(
@@ -125,7 +184,7 @@ export default function ReportsPage() {
   );
 
   const semesters = useMemo(
-    () => Array.from(new Set(enrichedEvents.map((e) => e.semester))),
+    () => Array.from(new Set(enrichedEvents.map((e) => e.semester))).sort(compareSemestersDesc),
     [enrichedEvents]
   );
 
@@ -156,7 +215,7 @@ export default function ReportsPage() {
     pageSize: eventPageSize,
     setPageSize: setEventPageSize,
     pagedItems: pagedEvents,
-  } = useTableSelection(filteredEvents, { getId: (e) => e.id });
+  } = useClientPagination(filteredEvents);
 
   const totalRegs = filteredEvents.reduce((acc, e) => acc + (e.current_seats || 0), 0);
   const totalAttended = filteredEvents.reduce((acc, e) => acc + (e.attended_count || 0), 0);
@@ -168,10 +227,11 @@ export default function ReportsPage() {
     [drlData]
   );
   const drlSemesters = useMemo(() => {
-    if (Array.isArray(drlData?.semesters) && drlData.semesters.length > 0) {
-      return drlData.semesters;
-    }
-    return semesters;
+    const list =
+      Array.isArray(drlData?.semesters) && drlData.semesters.length > 0
+        ? drlData.semesters
+        : semesters;
+    return [...list].sort(compareSemestersDesc);
   }, [drlData, semesters]);
   const drlCohorts = useMemo(
     () => (Array.isArray(drlData?.cohorts) ? drlData.cohorts : []),
@@ -188,10 +248,11 @@ export default function ReportsPage() {
     pageSize: drlPageSize,
     setPageSize: setDrlPageSize,
     pagedItems: pagedDrlItems,
-  } = useTableSelection(drlItems, { getId: (s) => s.user_id });
+  } = useClientPagination(drlItems);
 
   // Export handlers
   const handleExportEventsExcel = async () => {
+    if (exportingXlsx) return;
     setExportingXlsx(true);
     try {
       const params = new URLSearchParams();
@@ -241,9 +302,10 @@ export default function ReportsPage() {
   };
 
   const handleExportDrlExcel = async () => {
+    if (exportingXlsx) return;
     setExportingXlsx(true);
     try {
-      const qs = buildDrlQueryString();
+      const qs = buildDrlQueryString(drlSearch.trim());
       const slug = drlSemester ? drlSemester.replace(/\s+/g, '_') : 'kma';
       await KmaApi.downloadFile(
         `/btc/reports/drl-summary/export${qs ? `?${qs}` : ''}`,
@@ -256,6 +318,21 @@ export default function ReportsPage() {
       setExportingXlsx(false);
     }
   };
+
+  const activeEventFilterCount = [
+    semesterFilter !== 'all',
+    categoryFilter !== 'all',
+    Boolean(eventMonth),
+    Boolean(eventYear),
+  ].filter(Boolean).length;
+
+  const activeDrlFilterCount = [
+    Boolean(drlSemester),
+    Boolean(drlCohort),
+    Boolean(drlClass),
+    Boolean(drlMonth),
+    Boolean(drlYear),
+  ].filter(Boolean).length;
 
   return (
     <>
@@ -350,7 +427,33 @@ export default function ReportsPage() {
           <div className="card" style={{ marginBottom: 20 }}>
             <div className="card-body kma-filter-toolbar">
               <div className="kma-filter-row">
-                <div className="kma-filter-controls">
+                <input
+                  type="text"
+                  className="form-input"
+                  style={{ width: 280, maxWidth: '100%' }}
+                  placeholder="Tìm theo tên sự kiện, địa điểm"
+                  value={eventSearch}
+                  onChange={(e) => {
+                    setEventSearch(e.target.value);
+                    setEventPage(1);
+                  }}
+                />
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm kma-mobile-filter-toggle"
+                  aria-expanded={mobileEventFiltersOpen}
+                  onClick={() => setMobileEventFiltersOpen((prev) => !prev)}
+                >
+                  <span>{mobileEventFiltersOpen ? 'Ẩn bộ lọc' : 'Bộ lọc'}</span>
+                  {activeEventFilterCount > 0 && (
+                    <span className="kma-filter-count-badge">{activeEventFilterCount}</span>
+                  )}
+                </button>
+
+                <div className={`kma-mobile-filter-panel${mobileEventFiltersOpen ? ' is-open' : ''}`}>
                   <select
                     className="form-select"
                     style={{ width: 170 }}
@@ -401,18 +504,6 @@ export default function ReportsPage() {
                     }}
                   />
                 </div>
-
-                <input
-                  type="text"
-                  className="form-input"
-                  style={{ width: 280, maxWidth: '100%' }}
-                  placeholder="Tìm theo tên sự kiện, địa điểm"
-                  value={eventSearch}
-                  onChange={(e) => {
-                    setEventSearch(e.target.value);
-                    setEventPage(1);
-                  }}
-                />
               </div>
             </div>
           </div>
@@ -423,6 +514,8 @@ export default function ReportsPage() {
             </div>
             {loadingEvents ? (
               <div className="kma-table-empty">Đang tải dữ liệu thống kê...</div>
+            ) : eventsLoadError && events.length === 0 ? (
+              <LoadErrorState message={eventsLoadError} onRetry={loadEventsData} />
             ) : pagedEvents.length === 0 ? (
               <div className="kma-table-empty">Không có sự kiện nào trong kỳ lọc.</div>
             ) : (
@@ -519,7 +612,33 @@ export default function ReportsPage() {
           <div className="card" style={{ marginBottom: 20 }}>
             <div className="card-body kma-filter-toolbar">
               <div className="kma-filter-row">
-                <div className="kma-filter-controls">
+                <input
+                  type="text"
+                  className="form-input"
+                  style={{ width: 290, maxWidth: '100%' }}
+                  placeholder="Tìm theo MSSV, họ tên, lớp, khoa"
+                  value={drlSearch}
+                  onChange={(e) => {
+                    setDrlSearch(e.target.value);
+                    setDrlPage(1);
+                  }}
+                />
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm kma-mobile-filter-toggle"
+                  aria-expanded={mobileDrlFiltersOpen}
+                  onClick={() => setMobileDrlFiltersOpen((prev) => !prev)}
+                >
+                  <span>{mobileDrlFiltersOpen ? 'Ẩn bộ lọc' : 'Bộ lọc'}</span>
+                  {activeDrlFilterCount > 0 && (
+                    <span className="kma-filter-count-badge">{activeDrlFilterCount}</span>
+                  )}
+                </button>
+
+                <div className={`kma-mobile-filter-panel${mobileDrlFiltersOpen ? ' is-open' : ''}`}>
                   <select
                     className="form-select"
                     style={{ width: 175 }}
@@ -527,6 +646,7 @@ export default function ReportsPage() {
                     value={drlSemester}
                     onChange={(e) => {
                       setDrlSemester(e.target.value);
+                      setDrlClass('');
                       setDrlPage(1);
                     }}
                   >
@@ -545,6 +665,7 @@ export default function ReportsPage() {
                     value={drlCohort}
                     onChange={(e) => {
                       setDrlCohort(e.target.value);
+                      setDrlClass('');
                       setDrlPage(1);
                     }}
                   >
@@ -588,18 +709,6 @@ export default function ReportsPage() {
                     }}
                   />
                 </div>
-
-                <input
-                  type="text"
-                  className="form-input"
-                  style={{ width: 290, maxWidth: '100%' }}
-                  placeholder="Tìm theo MSSV, họ tên, lớp, khoa"
-                  value={drlSearch}
-                  onChange={(e) => {
-                    setDrlSearch(e.target.value);
-                    setDrlPage(1);
-                  }}
-                />
               </div>
             </div>
           </div>
@@ -616,6 +725,8 @@ export default function ReportsPage() {
             </div>
             {loadingDrl ? (
               <div className="kma-table-empty">Đang tổng hợp điểm rèn luyện sinh viên...</div>
+            ) : drlLoadError && drlItems.length === 0 ? (
+              <LoadErrorState message={drlLoadError} onRetry={loadDrlSummary} />
             ) : pagedDrlItems.length === 0 ? (
               <div className="kma-table-empty">Chưa có dữ liệu điểm rèn luyện phù hợp bộ lọc.</div>
             ) : (

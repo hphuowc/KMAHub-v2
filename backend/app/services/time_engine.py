@@ -91,14 +91,18 @@ def evaluate_makeup_window(
     end_time: datetime,
     now: Optional[datetime] = None,
     allowed_hours_after_end: int = 24,
+    checkout_window_after: int = 30,
 ) -> Dict[str, Any]:
     """
     Evaluates whether student can submit a makeup attendance request.
-    Condition: Must be submitted AFTER event has ended and WITHIN `allowed_hours_after_end` hours.
+    AC-05 isolation: Must be submitted strictly AFTER the direct check-out window closes
+    (`end_time + checkout_window_after` minutes) and WITHIN `allowed_hours_after_end` hours.
     """
     if now is None:
         now = vn_now()
 
+    checkout_after_min = max(0, int(checkout_window_after))
+    checkout_close = end_time + timedelta(minutes=checkout_after_min)
     deadline = end_time + timedelta(hours=allowed_hours_after_end)
 
     if now <= end_time:
@@ -107,6 +111,7 @@ def evaluate_makeup_window(
             "code": "EVENT_NOT_ENDED",
             "message": "Chưa đến thời gian điểm danh bù (Sự kiện chưa kết thúc).",
             "deadline": deadline,
+            "opens_at": checkout_close,
             "remaining_seconds": 0,
         }
 
@@ -116,6 +121,17 @@ def evaluate_makeup_window(
             "code": "EXPIRED_WINDOW",
             "message": f"Sự kiện đã quá hạn {allowed_hours_after_end} giờ cho phép gửi yêu cầu điểm danh bù.",
             "deadline": deadline,
+            "opens_at": checkout_close,
+            "remaining_seconds": 0,
+        }
+
+    if now <= checkout_close:
+        return {
+            "allowed": False,
+            "code": "CHECKOUT_WINDOW_ACTIVE",
+            "message": "Đang trong thời gian Check-out trực tiếp, vui lòng điểm danh trực tiếp hoặc chờ sau khi đóng cửa sổ Check-out.",
+            "deadline": deadline,
+            "opens_at": checkout_close,
             "remaining_seconds": 0,
         }
 
@@ -125,5 +141,6 @@ def evaluate_makeup_window(
         "code": "OPEN_WITHIN_WINDOW",
         "message": f"Đủ điều kiện gửi đơn (Trong hạn {allowed_hours_after_end} giờ sau khi kết thúc sự kiện).",
         "deadline": deadline,
+        "opens_at": checkout_close,
         "remaining_seconds": remaining_sec,
     }

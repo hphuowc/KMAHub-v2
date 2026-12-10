@@ -7,7 +7,9 @@ import anyio
 import logging
 import os
 from typing import Optional, Set
-from fastapi import FastAPI, Depends
+from fastapi import FastAPI, Depends, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -45,6 +47,32 @@ app = FastAPI(
     openapi_url="/api/openapi.json" if is_dev else None,
 )
 
+@app.exception_handler(RequestValidationError)
+async def sanitized_validation_exception_handler(request: Request, exc: RequestValidationError):
+    """Unconditionally strips `input` echoes from 422 Pydantic responses and stringifies Exception ctx values."""
+    _ = request
+    sanitized_errors = []
+    for err in exc.errors():
+        err_copy = dict(err)
+        err_copy.pop("input", None)
+        ctx = err_copy.get("ctx")
+        if isinstance(ctx, dict):
+            err_copy["ctx"] = {
+                k: (
+                    str(v)
+                    if isinstance(v, BaseException)
+                    else (v.decode("utf-8", errors="replace") if isinstance(v, (bytes, bytearray)) else v)
+                )
+                for k, v in ctx.items()
+            }
+        sanitized_errors.append(err_copy)
+    return JSONResponse(
+        status_code=422,
+        content={"detail": jsonable_encoder(sanitized_errors)},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 # -----------------------------------------------------------------------------
 # SEC-06, SEC-AUD-02 & SEC-H01: Streaming ASGI Body-Size Guard (handles both
 # Content-Length and Transfer-Encoding: chunked) + Pre-Auth Gate on >1MB routes
@@ -62,6 +90,7 @@ _SECURITY_HEADERS = [
     (b"x-content-type-options", b"nosniff"),
     (b"x-frame-options", b"DENY"),
     (b"referrer-policy", b"strict-origin-when-cross-origin"),
+    (b"permissions-policy", b"camera=(self), geolocation=(self), microphone=()"),
 ]
 
 
@@ -99,30 +128,37 @@ def _allowed_roles_for_elevated_path(path: str) -> Set[str]:
     return {"student", "btc", "admin"}
 
 
-def _verify_elevated_user_in_db(user_id: str, token_version: int, allowed_roles: Set[str]) -> bool:
-    """F-05: Lightweight DB check ensuring revoked/locked/must-change-password tokens cannot claim >64KB limits."""
+def _verify_elevated_user_in_db(
+    jti: str,
+    user_id: str,
+    token_version: int,
+    allowed_roles: Set[str],
+) -> str:
+    """F-05: Single-session DB check verifying JTI denylist + active/unlocked user before >64KB limits."""
     db = SessionLocal()
     try:
+        if is_jti_revoked(jti, db=db):
+            return "unauth"
         row = (
             db.query(User.role, User.is_active, User.token_version, User.must_change_password)
             .filter(User.id == user_id)
             .first()
         )
         if not row:
-            return False
+            return "unauth"
         db_role, db_active, db_tv, db_must_change = row
         if not bool(db_active):
-            return False
+            return "unauth"
         if int(db_tv or 1) != token_version:
-            return False
-        if (db_role or "").strip().lower() not in allowed_roles:
-            return False
+            return "unauth"
         if bool(db_must_change):
-            return False
-        return True
+            return "must_change_password"
+        if (db_role or "").strip().lower() not in allowed_roles:
+            return "denied"
+        return "ok"
     except Exception as exc:
         logger.warning("Pre-auth elevated body-size DB verification failed: %s", exc)
-        return False
+        return "unauth"
     finally:
         db.close()
 
@@ -132,7 +168,8 @@ async def _check_elevated_auth_status(raw_headers: dict, path: str) -> str:
     Returns:
       - 'ok': valid active user allowed on this elevated path
       - 'unauth': Authorization Bearer header present, but expired/revoked/invalid -> return 401 instead of 413
-      - 'denied': missing/malformed header or forbidden role/state -> clamp to 64KB
+      - 'must_change_password': valid active user gated by first-login password change -> return 403
+      - 'denied': missing/malformed header or forbidden role -> clamp to 64KB
     """
     auth_raw: Optional[bytes] = raw_headers.get(b"authorization")
     if not auth_raw:
@@ -149,11 +186,10 @@ async def _check_elevated_auth_status(raw_headers: dict, path: str) -> str:
     payload = decode_access_token(token)
     if not isinstance(payload, dict):
         return "unauth"
-    if is_jti_revoked(payload.get("jti")):
-        return "unauth"
+    jti = payload.get("jti")
     user_id = payload.get("sub")
     raw_tv = payload.get("tv")
-    if not user_id or raw_tv is None or payload.get("exp") is None:
+    if not jti or not user_id or raw_tv is None or isinstance(raw_tv, bool) or payload.get("exp") is None:
         return "unauth"
     try:
         token_version = int(raw_tv)
@@ -163,13 +199,33 @@ async def _check_elevated_auth_status(raw_headers: dict, path: str) -> str:
     allowed_roles = _allowed_roles_for_elevated_path(path)
     if role not in allowed_roles:
         return "denied"
-    ok = await anyio.to_thread.run_sync(
+    return await anyio.to_thread.run_sync(
         _verify_elevated_user_in_db,
+        str(jti),
         str(user_id),
         token_version,
         allowed_roles,
     )
-    return "ok" if ok else "unauth"
+
+
+def _make_header_sender(send, *, on_start=None, skip_if=None):
+    """Wraps an ASGI `send` callable to inject defensive security headers exactly once."""
+
+    async def _send(message):
+        if skip_if is not None and skip_if():
+            return
+        if message.get("type") == "http.response.start":
+            if on_start is not None:
+                on_start()
+            headers = list(message.get("headers") or [])
+            existing_names = {k.lower() for k, _ in headers}
+            for h_name, h_val in _SECURITY_HEADERS:
+                if h_name not in existing_names:
+                    headers.append((h_name, h_val))
+            message = {**message, "headers": headers}
+        await send(message)
+
+    return _send
 
 
 class _PayloadTooLargeError(Exception):
@@ -194,58 +250,34 @@ class SecurityAndSizeGuardMiddleware:
         response_started = False
         too_large = False
 
-        async def send_with_headers(message):
+        def _mark_started():
             nonlocal response_started
-            if too_large:
-                return
-            if message.get("type") == "http.response.start":
-                response_started = True
-                headers = list(message.get("headers") or [])
-                existing_names = {k.lower() for k, _ in headers}
-                for h_name, h_val in _SECURITY_HEADERS:
-                    if h_name not in existing_names:
-                        headers.append((h_name, h_val))
-                message = {**message, "headers": headers}
-            await send(message)
+            response_started = True
+
+        raw_header_send = _make_header_sender(send)
+        send_with_headers = _make_header_sender(
+            send,
+            on_start=_mark_started,
+            skip_if=lambda: too_large,
+        )
+
+        async def send_json_error(status_code: int, detail: str, extra_headers: Optional[dict] = None):
+            resp = JSONResponse(
+                status_code=status_code,
+                content={"detail": detail},
+                headers=extra_headers,
+            )
+            await resp(scope, receive, raw_header_send)
 
         async def send_413_response(max_bytes: int):
             if max_bytes >= 1024 * 1024:
                 limit_label = f"{max_bytes // (1024 * 1024)}MB"
             else:
                 limit_label = f"{max(1, max_bytes // 1024)}KB"
-            resp = JSONResponse(
-                status_code=413,
-                content={
-                    "detail": f"Kích thước dữ liệu tải lên vượt quá giới hạn cho phép (tối đa {limit_label} cho thao tác này)."
-                },
+            await send_json_error(
+                413,
+                f"Kích thước dữ liệu tải lên vượt quá giới hạn cho phép (tối đa {limit_label} cho thao tác này).",
             )
-            async def _raw_send_with_headers(message):
-                if message.get("type") == "http.response.start":
-                    headers = list(message.get("headers") or [])
-                    existing_names = {k.lower() for k, _ in headers}
-                    for h_name, h_val in _SECURITY_HEADERS:
-                        if h_name not in existing_names:
-                            headers.append((h_name, h_val))
-                    message = {**message, "headers": headers}
-                await send(message)
-            await resp(scope, receive, _raw_send_with_headers)
-
-        async def send_401_response():
-            resp = JSONResponse(
-                status_code=401,
-                content={"detail": "Phiên làm việc hết hạn hoặc đã bị thu hồi. Vui lòng đăng nhập lại."},
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-            async def _raw_send_401(message):
-                if message.get("type") == "http.response.start":
-                    headers = list(message.get("headers") or [])
-                    existing_names = {k.lower() for k, _ in headers}
-                    for h_name, h_val in _SECURITY_HEADERS:
-                        if h_name not in existing_names:
-                            headers.append((h_name, h_val))
-                    message = {**message, "headers": headers}
-                await send(message)
-            await resp(scope, receive, _raw_send_401)
 
         if method in ("POST", "PUT", "PATCH"):
             raw_headers = dict(
@@ -269,7 +301,17 @@ class SecurityAndSizeGuardMiddleware:
             elif elevated_limit > MAX_UNAUTH_BODY_BYTES:
                 auth_state = await _check_elevated_auth_status(raw_headers, path)
                 if auth_state == "unauth":
-                    await send_401_response()
+                    await send_json_error(
+                        401,
+                        "Phiên làm việc hết hạn hoặc đã bị thu hồi. Vui lòng đăng nhập lại.",
+                        extra_headers={"WWW-Authenticate": "Bearer"},
+                    )
+                    return
+                if auth_state == "must_change_password":
+                    await send_json_error(
+                        403,
+                        "Bạn cần đổi mật khẩu mặc định lần đầu trước khi sử dụng các chức năng khác.",
+                    )
                     return
                 limit = elevated_limit if auth_state == "ok" else MAX_UNAUTH_BODY_BYTES
             else:

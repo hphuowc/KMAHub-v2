@@ -1,5 +1,5 @@
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { useSearchParams, Link } from 'react-router-dom';
+import { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
+import { Link } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import { normalizeVietnamIso } from '../../core/config.js';
 import { downloadCsv, formatDateTimeVN } from '../../core/dataStore.js';
@@ -7,18 +7,13 @@ import {
   extractCohort,
   compareVietnameseNames,
 } from '../../core/listUtils.js';
+import { useBtcEventSelector } from '../../hooks/useBtcEventSelector.js';
 import { useTableSelection } from '../../hooks/useTableSelection.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
 import BtcEventContextBar from '../../components/BtcEventContextBar.jsx';
-
-function getStudentCohort(s) {
-  return (
-    extractCohort({ cohort: s.cohort, student_code: s.student_id }) ||
-    extractCohort(s.class_name)
-  );
-}
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 
 function getAttendanceBucket(s) {
   if (s.status === 'ATTENDED' || s.attendance_status === 'complete') return 'complete';
@@ -34,18 +29,27 @@ function getAttendanceBucket(s) {
 }
 
 export default function RegistrantsPage() {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const queryEventId = searchParams.get('eventId') || searchParams.get('event') || '';
-  const initialQueryEventIdRef = useRef(queryEventId);
   const reqSeqRef = useRef(0);
   const selectAllRef = useRef(null);
+  const onUrlEventSyncRef = useRef(null);
   const { toast } = useFeedback();
 
-  const [events, setEvents] = useState([]);
-  const [eventsLoading, setEventsLoading] = useState(true);
-  const [selectedId, setSelectedId] = useState(queryEventId);
+  const {
+    events,
+    eventsLoading,
+    eventsLoadError,
+    selectedEventId: selectedId,
+    currentEvent: currentEv,
+    selectEvent,
+    loadEvents,
+  } = useBtcEventSelector({
+    errorMessage: 'Không thể tải danh sách sự kiện.',
+    onUrlEventSync: () => onUrlEventSyncRef.current?.(),
+  });
+
   const [students, setStudents] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
 
   const [cohortFilter, setCohortFilter] = useState('all');
   const [classFilter, setClassFilter] = useState('all');
@@ -53,79 +57,47 @@ export default function RegistrantsPage() {
   const [statusFilter, setStatusFilter] = useState('all');
   const [sortBy, setSortBy] = useState('default');
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [exportingExcel, setExportingExcel] = useState(false);
 
   useEffect(() => {
     document.title = 'Danh sách sinh viên đăng ký — KMA Hub';
-    let mounted = true;
-    const initEventId = initialQueryEventIdRef.current;
-    async function loadEvents() {
-      setEventsLoading(true);
-      try {
-        const res = await KmaApi.get('/btc/events');
-        const list = Array.isArray(res) ? res : [];
-        if (!mounted) return;
-        setEvents(list);
-        setSelectedId((prev) => {
-          if (initEventId && list.some((e) => e.id === initEventId)) return initEventId;
-          if (prev && list.some((e) => e.id === prev)) return prev;
-          return list[0]?.id || '';
-        });
-        if (!list.length) setLoading(false);
-      } catch (err) {
-        if (mounted) {
-          toast.error(err.message || 'Không thể tải danh sách sự kiện.');
-          setLoading(false);
-        }
-      } finally {
-        if (mounted) setEventsLoading(false);
-      }
-    }
-    loadEvents();
-    return () => {
-      mounted = false;
-    };
-  }, [toast]);
-
-  useEffect(() => {
-    if (queryEventId && events.some((e) => e.id === queryEventId) && queryEventId !== selectedId) {
-      setSelectedId(queryEventId);
-      setPage(1);
-    }
-  }, [queryEventId, events, selectedId]);
+  }, []);
 
   const loadRegistrants = useCallback(async () => {
     if (eventsLoading) return;
-    if (!selectedId) {
+    if (!selectedId || (eventsLoadError && events.length === 0)) {
       setStudents([]);
       setLoading(false);
       return;
     }
     const reqId = ++reqSeqRef.current;
     setLoading(true);
+    setLoadError('');
     try {
       const res = await KmaApi.get(`/btc/events/${encodeURIComponent(selectedId)}/registrants`);
       if (reqSeqRef.current !== reqId) return;
       setStudents(Array.isArray(res) ? res : []);
     } catch (err) {
       if (reqSeqRef.current !== reqId) return;
-      toast.error(err.message || 'Không thể tải danh sách sinh viên đăng ký.');
+      const msg = err.message || 'Không thể tải danh sách sinh viên đăng ký.';
+      setLoadError(msg);
+      toast.error(msg);
       setStudents([]);
     } finally {
       if (reqSeqRef.current === reqId) setLoading(false);
     }
-  }, [eventsLoading, selectedId, toast]);
+  }, [eventsLoading, eventsLoadError, events.length, selectedId, toast]);
 
   useEffect(() => {
     loadRegistrants();
   }, [loadRegistrants]);
 
-  const currentEv = events.find((e) => e.id === selectedId) || events[0] || null;
-
   const cohortOptions = useMemo(() => {
     const set = new Set();
     students.forEach((s) => {
-      const c = getStudentCohort(s);
+      const c = extractCohort(s);
       if (c) set.add(c);
     });
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'vi', { numeric: true }));
@@ -150,9 +122,9 @@ export default function RegistrantsPage() {
   }, [students]);
 
   const filteredAndSorted = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase();
+    const q = deferredSearchTerm.trim().toLowerCase();
     const list = students.filter((s) => {
-      const cohortOk = cohortFilter === 'all' || getStudentCohort(s) === cohortFilter;
+      const cohortOk = cohortFilter === 'all' || extractCohort(s) === cohortFilter;
       const classOk = classFilter === 'all' || (s.class_name || '') === classFilter;
       const facultyOk = facultyFilter === 'all' || (s.faculty || '') === facultyFilter;
       const statusOk = statusFilter === 'all' || getAttendanceBucket(s) === statusFilter;
@@ -192,7 +164,7 @@ export default function RegistrantsPage() {
       return 0;
     });
     return sorted;
-  }, [students, cohortFilter, classFilter, facultyFilter, statusFilter, searchTerm, sortBy]);
+  }, [students, cohortFilter, classFilter, facultyFilter, statusFilter, deferredSearchTerm, sortBy]);
 
   const {
     page,
@@ -211,6 +183,8 @@ export default function RegistrantsPage() {
   } = useTableSelection(filteredAndSorted, {
     getId: (s) => s.registration_id,
   });
+
+  onUrlEventSyncRef.current = () => setPage(1);
 
   useEffect(() => {
     if (selectAllRef.current) {
@@ -261,6 +235,14 @@ export default function RegistrantsPage() {
     const selectedRows = filteredAndSorted.filter((s) => selectedRowIds.has(s.registration_id));
     exportRowsToCsv(selectedRows, 'danh_sach_dang_ky_da_chon');
   };
+
+  const activeFilterCount = [
+    cohortFilter !== 'all',
+    classFilter !== 'all',
+    facultyFilter !== 'all',
+    statusFilter !== 'all',
+    sortBy !== 'default',
+  ].filter(Boolean).length;
 
   return (
     <>
@@ -319,21 +301,25 @@ export default function RegistrantsPage() {
         </div>
       </div>
 
-      {selectedId && (
+      {currentEv && (
         <BtcEventContextBar
-          eventId={selectedId}
-          eventTitle={currentEv?.title}
+          eventId={currentEv.id}
+          eventTitle={currentEv.title}
           activeTab="registrants"
           showKiosk={
-            currentEv?.attendance_mode !== 'gps_only' &&
-            currentEv?.moderation_status !== 'locked' &&
-            currentEv?.status !== 'cancelled'
+            currentEv.attendance_mode !== 'gps_only' &&
+            currentEv.moderation_status !== 'locked' &&
+            currentEv.status !== 'cancelled'
           }
-          canEdit={currentEv?.moderation_status !== 'locked'}
+          canEdit={currentEv.moderation_status !== 'locked'}
         />
       )}
 
-      {!eventsLoading && events.length === 0 ? (
+      {!eventsLoading && eventsLoadError && events.length === 0 ? (
+        <div className="card">
+          <LoadErrorState message={eventsLoadError} onRetry={() => loadEvents(false)} />
+        </div>
+      ) : !eventsLoading && events.length === 0 ? (
         <div className="card">
           <div className="kma-table-empty">
             <div style={{ fontWeight: 700, color: 'var(--color-text-primary)', marginBottom: 6 }}>
@@ -373,8 +359,7 @@ export default function RegistrantsPage() {
               aria-label="Chọn sự kiện"
               value={selectedId}
               onChange={(e) => {
-                setSelectedId(e.target.value);
-                setSearchParams({ eventId: e.target.value });
+                selectEvent(e.target.value);
                 setCohortFilter('all');
                 setClassFilter('all');
                 setFacultyFilter('all');
@@ -410,94 +395,108 @@ export default function RegistrantsPage() {
             />
           </div>
 
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-            <select
-              className="form-select"
-              style={{ width: 140 }}
-              aria-label="Lọc theo khóa"
-              value={cohortFilter}
-              onChange={(e) => {
-                setCohortFilter(e.target.value);
-                setPage(1);
-              }}
+          <div>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm kma-mobile-filter-toggle"
+              aria-expanded={mobileFiltersOpen}
+              onClick={() => setMobileFiltersOpen((prev) => !prev)}
             >
-              <option value="all">Tất cả khóa</option>
-              {cohortOptions.map((c) => (
-                <option key={c} value={c}>
-                  Khóa {c}
-                </option>
-              ))}
-            </select>
+              <span>{mobileFiltersOpen ? 'Ẩn bộ lọc' : 'Bộ lọc'}</span>
+              {activeFilterCount > 0 && (
+                <span className="kma-filter-count-badge">{activeFilterCount}</span>
+              )}
+            </button>
 
-            <select
-              className="form-select"
-              style={{ width: 150 }}
-              aria-label="Lọc theo lớp"
-              value={classFilter}
-              onChange={(e) => {
-                setClassFilter(e.target.value);
-                setPage(1);
-              }}
-            >
-              <option value="all">Tất cả lớp</option>
-              {classOptions.map((cls) => (
-                <option key={cls} value={cls}>
-                  {cls}
-                </option>
-              ))}
-            </select>
+            <div className={`kma-mobile-filter-panel${mobileFiltersOpen ? ' is-open' : ''}`}>
+              <select
+                className="form-select"
+                style={{ width: 140 }}
+                aria-label="Lọc theo khóa"
+                value={cohortFilter}
+                onChange={(e) => {
+                  setCohortFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">Tất cả khóa</option>
+                {cohortOptions.map((c) => (
+                  <option key={c} value={c}>
+                    Khóa {c}
+                  </option>
+                ))}
+              </select>
 
-            <select
-              className="form-select"
-              style={{ width: 185 }}
-              aria-label="Lọc theo khoa"
-              value={facultyFilter}
-              onChange={(e) => {
-                setFacultyFilter(e.target.value);
-                setPage(1);
-              }}
-            >
-              <option value="all">Tất cả khoa</option>
-              {facultyOptions.map((fac) => (
-                <option key={fac} value={fac}>
-                  {fac}
-                </option>
-              ))}
-            </select>
+              <select
+                className="form-select"
+                style={{ width: 150 }}
+                aria-label="Lọc theo lớp"
+                value={classFilter}
+                onChange={(e) => {
+                  setClassFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">Tất cả lớp</option>
+                {classOptions.map((cls) => (
+                  <option key={cls} value={cls}>
+                    {cls}
+                  </option>
+                ))}
+              </select>
 
-            <select
-              className="form-select"
-              style={{ width: 195 }}
-              aria-label="Lọc trạng thái điểm danh"
-              value={statusFilter}
-              onChange={(e) => {
-                setStatusFilter(e.target.value);
-                setPage(1);
-              }}
-            >
-              <option value="all">Tất cả trạng thái</option>
-              <option value="complete">Đủ lượt điểm danh</option>
-              <option value="partial">Thiếu lượt / Chờ duyệt</option>
-              <option value="absent">Chưa điểm danh / Vắng</option>
-            </select>
+              <select
+                className="form-select"
+                style={{ width: 185 }}
+                aria-label="Lọc theo khoa"
+                value={facultyFilter}
+                onChange={(e) => {
+                  setFacultyFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">Tất cả khoa</option>
+                {facultyOptions.map((fac) => (
+                  <option key={fac} value={fac}>
+                    {fac}
+                  </option>
+                ))}
+              </select>
 
-            <select
-              className="form-select"
-              style={{ width: 210 }}
-              aria-label="Sắp xếp danh sách"
-              value={sortBy}
-              onChange={(e) => {
-                setSortBy(e.target.value);
-                setPage(1);
-              }}
-            >
-              <option value="default">Sắp xếp: Mặc định</option>
-              <option value="name_asc">Tên (A → Z)</option>
-              <option value="name_desc">Tên (Z → A)</option>
-              <option value="code_asc">Mã sinh viên (Tăng dần)</option>
-              <option value="code_desc">Mã sinh viên (Giảm dần)</option>
-              <option value="registered_desc">Thời gian đăng ký</option>
-            </select>
+              <select
+                className="form-select"
+                style={{ width: 195 }}
+                aria-label="Lọc trạng thái điểm danh"
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="all">Tất cả trạng thái</option>
+                <option value="complete">Đủ lượt điểm danh</option>
+                <option value="partial">Thiếu lượt / Chờ duyệt</option>
+                <option value="absent">Chưa điểm danh / Vắng</option>
+              </select>
+
+              <select
+                className="form-select"
+                style={{ width: 210 }}
+                aria-label="Sắp xếp danh sách"
+                value={sortBy}
+                onChange={(e) => {
+                  setSortBy(e.target.value);
+                  setPage(1);
+                }}
+              >
+                <option value="default">Sắp xếp: Mặc định</option>
+                <option value="name_asc">Tên (A → Z)</option>
+                <option value="name_desc">Tên (Z → A)</option>
+                <option value="code_asc">Mã sinh viên (Tăng dần)</option>
+                <option value="code_desc">Mã sinh viên (Giảm dần)</option>
+                <option value="registered_desc">Thời gian đăng ký</option>
+              </select>
+            </div>
           </div>
         </div>
       </div>
@@ -524,6 +523,8 @@ export default function RegistrantsPage() {
       <div className="card">
         {loading ? (
           <div className="kma-table-empty">Đang tải danh sách sinh viên...</div>
+        ) : loadError && students.length === 0 ? (
+          <LoadErrorState message={loadError} onRetry={loadRegistrants} />
         ) : paged.length === 0 ? (
           <div className="kma-table-empty">
             {students.length === 0
@@ -608,10 +609,7 @@ export default function RegistrantsPage() {
           totalItems={filteredAndSorted.length}
           pageSize={pageSize}
           onPageChange={setPage}
-          onPageSizeChange={(nextSize) => {
-            setPageSize(nextSize);
-            setPage(1);
-          }}
+          onPageSizeChange={setPageSize}
           itemLabel="sinh viên"
         />
       </div>

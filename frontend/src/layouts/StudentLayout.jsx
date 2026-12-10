@@ -1,16 +1,33 @@
-import { Suspense, useState } from 'react';
+import { Suspense, useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import LiveClock from '../components/LiveClock.jsx';
 import NotificationPopover from '../components/NotificationPopover.jsx';
 import ProtectedImage from '../components/ProtectedImage.jsx';
+import LiquidTabIndicator from '../components/LiquidTabIndicator.jsx';
+import RouteLoader from '../components/RouteLoader.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 import { extractCohort } from '../core/listUtils.js';
 
 export default function StudentLayout() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const topNavRef = useRef(null);
+  const bottomNavRef = useRef(null);
   const { user, logout } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
+
+  useEffect(() => {
+    setMobileMenuOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
 
   const displayName = user.userName || 'Sinh viên KMA';
   const studentId = user.userId || '';
@@ -27,9 +44,11 @@ export default function StudentLayout() {
 
   const handleLogout = (e) => {
     e.preventDefault();
-    logout(false);
+    logout();
     navigate('/login');
   };
+
+  const navActiveKey = `${location.pathname}|${location.state?.from || ''}`;
 
   return (
     <div className="student-shell">
@@ -38,7 +57,7 @@ export default function StudentLayout() {
           <div className="navbar-left">
             <Link to="/student/home" className="navbar-brand" onClick={() => setMobileMenuOpen(false)}>
               <img
-                src="/images/kma-logo.png"
+                src="/images/kma-logo.webp"
                 alt="Logo Học viện Kỹ thuật Mật mã"
                 className="navbar-brand-logo"
               />
@@ -63,7 +82,15 @@ export default function StudentLayout() {
             </button>
           </div>
 
-          <nav className="navbar-nav" onClick={() => setMobileMenuOpen(false)}>
+          <nav ref={topNavRef} className="navbar-nav" onClick={() => setMobileMenuOpen(false)}>
+            <LiquidTabIndicator
+              containerRef={topNavRef}
+              activeKey={navActiveKey}
+              activeSelector="a.active"
+              itemSelector="a"
+              variant="navbar"
+              padY={11}
+            />
             <NavLink to="/student/home" className={() => (isHomeActive ? 'active' : '')}>
               Trang chủ
             </NavLink>
@@ -164,19 +191,22 @@ export default function StudentLayout() {
       </header>
 
       <main className="page-content">
-        <Suspense
-          fallback={
-            <div className="kma-route-loader" role="status" aria-live="polite">
-              <span className="kma-route-spinner" aria-hidden="true" />
-              <span>Đang tải...</span>
-            </div>
-          }
-        >
+        <Suspense fallback={<RouteLoader />}>
           <Outlet />
         </Suspense>
       </main>
 
-      <nav className="student-bottom-nav" aria-label="Điều hướng di động">
+      <nav ref={bottomNavRef} className="student-bottom-nav" aria-label="Điều hướng di động">
+        <LiquidTabIndicator
+          containerRef={bottomNavRef}
+          activeKey={navActiveKey}
+          activeSelector=".student-bottom-nav-item.active"
+          itemSelector=".student-bottom-nav-item"
+          ignoreSelector=".student-bottom-nav-center"
+          variant="bottom-nav"
+          padX={-2}
+          padY={2}
+        />
         <NavLink
           to="/student/home"
           className={() => `student-bottom-nav-item${isHomeActive ? ' active' : ''}`}

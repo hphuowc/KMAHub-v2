@@ -94,7 +94,11 @@ console.log(`[KMA Hub Tunnel] Starting Backend via ${pyBin}...`);
 const backend = spawn(
   pyBin,
   ['-m', 'uvicorn', 'app.main:app', '--host', '127.0.0.1', '--port', '8000'],
-  { cwd: BACKEND_DIR, stdio: 'inherit' },
+  {
+    cwd: BACKEND_DIR,
+    stdio: 'inherit',
+    env: { ...process.env, APP_ENV: process.env.APP_ENV || 'production' },
+  },
 );
 children.push(backend);
 

@@ -1,23 +1,19 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth, getHomePathForRole } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { formatDateTimeVN } from '../../core/dataStore.js';
-import { DEFAULT_PAGE_SIZE, formatMetaSeparator } from '../../core/listUtils.js';
+import { LOGIN_STATUS_META, formatMetaSeparator } from '../../core/listUtils.js';
+import { useClientPagination } from '../../hooks/useClientPagination.js';
 import Modal from '../../components/Modal.jsx';
 import Pagination from '../../components/Pagination.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 import ProtectedImage from '../../components/ProtectedImage.jsx';
 import MonthYearFilter, {
   extractAvailableYears,
   matchesMonthYear,
 } from '../../components/MonthYearFilter.jsx';
-
-const LOGIN_STATUS_MAP = {
-  SUCCESS: { label: 'Thành công', badge: 'badge-success' },
-  FAILED: { label: 'Thất bại', badge: 'badge-error' },
-  LOCKED: { label: 'Tài khoản khóa', badge: 'badge-warning' },
-};
 
 export default function AccountInfoPage({ roleOverride }) {
   const { user, logoutAll, refreshProfile, updateSessionToken } = useAuth();
@@ -31,27 +27,43 @@ export default function AccountInfoPage({ roleOverride }) {
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showOldPw, setShowOldPw] = useState(false);
+  const [showNewPw, setShowNewPw] = useState(false);
+  const [showConfirmPw, setShowConfirmPw] = useState(false);
   const [pwError, setPwError] = useState('');
   const [savingPw, setSavingPw] = useState(false);
 
   // Personal Login Session History (IP, device, timestamp, status)
   const [loginHistory, setLoginHistory] = useState([]);
   const [loadingLogins, setLoadingLogins] = useState(true);
+  const [loginLoadError, setLoginLoadError] = useState('');
   const [loginSearch, setLoginSearch] = useState('');
   const [loginMonth, setLoginMonth] = useState('');
   const [loginYear, setLoginYear] = useState('');
-  const [loginPage, setLoginPage] = useState(1);
-  const [loginPageSize, setLoginPageSize] = useState(DEFAULT_PAGE_SIZE);
+  const loginReqSeqRef = useRef(0);
+  const loginAbortRef = useRef(null);
 
   const loadLoginHistory = useCallback(async () => {
+    if (loginAbortRef.current) loginAbortRef.current.abort();
+    const controller = new AbortController();
+    loginAbortRef.current = controller;
+    const reqId = ++loginReqSeqRef.current;
     setLoadingLogins(true);
+    setLoginLoadError('');
     try {
-      const res = await KmaApi.get('/auth/login-history?limit=200');
+      const res = await KmaApi.get('/auth/login-history?limit=200', {
+        signal: controller.signal,
+      });
+      if (loginReqSeqRef.current !== reqId) return;
       if (Array.isArray(res)) setLoginHistory(res);
     } catch (err) {
-      toast.error(err?.message || 'Không thể tải lịch sử phiên đăng nhập.');
+      if (isAbortError(err) || loginReqSeqRef.current !== reqId) return;
+      const msg = err?.message || 'Không thể tải lịch sử phiên đăng nhập.';
+      setLoginLoadError(msg);
+      toast.error(msg);
     } finally {
-      setLoadingLogins(false);
+      if (loginReqSeqRef.current === reqId) setLoadingLogins(false);
+      if (loginAbortRef.current === controller) loginAbortRef.current = null;
     }
   }, [toast]);
 
@@ -61,6 +73,12 @@ export default function AccountInfoPage({ roleOverride }) {
     else document.title = 'Thông tin sinh viên — KMA Hub';
     refreshProfile();
     loadLoginHistory();
+    return () => {
+      if (loginAbortRef.current) {
+        loginAbortRef.current.abort();
+        loginAbortRef.current = null;
+      }
+    };
   }, [role, refreshProfile, loadLoginHistory]);
 
   const loginYears = useMemo(
@@ -81,15 +99,13 @@ export default function AccountInfoPage({ roleOverride }) {
     });
   }, [loginHistory, loginMonth, loginYear, loginSearch]);
 
-  const totalLoginPages = Math.max(1, Math.ceil(filteredLogins.length / loginPageSize));
-  useEffect(() => {
-    if (loginPage > totalLoginPages) setLoginPage(totalLoginPages);
-  }, [loginPage, totalLoginPages]);
-
-  const pagedLogins = useMemo(() => {
-    const start = (loginPage - 1) * loginPageSize;
-    return filteredLogins.slice(start, start + loginPageSize);
-  }, [filteredLogins, loginPage, loginPageSize]);
+  const {
+    page: loginPage,
+    setPage: setLoginPage,
+    pageSize: loginPageSize,
+    setPageSize: setLoginPageSize,
+    pagedItems: pagedLogins,
+  } = useClientPagination(filteredLogins);
 
   useEffect(() => {
     if (user.mustChangePassword) {
@@ -102,14 +118,24 @@ export default function AccountInfoPage({ roleOverride }) {
     setOldPassword('');
     setNewPassword('');
     setConfirmPassword('');
+    setShowOldPw(false);
+    setShowNewPw(false);
+    setShowConfirmPw(false);
     setPwError('');
   }, []);
 
   const handlePasswordSubmit = async (e) => {
     e.preventDefault();
+    if (savingPw) return;
     setPwError('');
     if (newPassword.length < 6) {
       const msg = 'Mật khẩu mới phải có ít nhất 6 ký tự.';
+      setPwError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (newPassword === oldPassword) {
+      const msg = 'Mật khẩu mới phải khác mật khẩu hiện tại.';
       setPwError(msg);
       toast.error(msg);
       return;
@@ -479,36 +505,62 @@ export default function AccountInfoPage({ roleOverride }) {
           </div>
           {loadingLogins ? (
             <div className="kma-table-empty">Đang tải lịch sử phiên đăng nhập...</div>
+          ) : loginLoadError && loginHistory.length === 0 ? (
+            <LoadErrorState message={loginLoadError} onRetry={loadLoginHistory} />
           ) : pagedLogins.length === 0 ? (
             <div className="kma-table-empty">Chưa có lịch sử đăng nhập nào khớp bộ lọc.</div>
           ) : (
-            <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Thời gian</th>
-                    <th>Địa chỉ IP</th>
-                    <th>Thiết bị / Trình duyệt</th>
-                    <th>Trạng thái</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {pagedLogins.map((row) => {
-                    const sm = LOGIN_STATUS_MAP[row.status] || LOGIN_STATUS_MAP.FAILED;
-                    return (
-                      <tr key={row.id}>
-                        <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>{formatDateTimeVN(row.logged_in_at)}</td>
-                        <td style={{ fontFamily: 'monospace', fontWeight: 600, fontSize: 13 }}>{row.ip_address}</td>
-                        <td style={{ fontSize: 13 }}>{formatMetaSeparator(row.device_label) || '—'}</td>
-                        <td>
-                          <span className={`badge ${sm.badge}`}>{sm.label}</span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <>
+              <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Thời gian</th>
+                      <th>Địa chỉ IP</th>
+                      <th>Thiết bị / Trình duyệt</th>
+                      <th>Trạng thái</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pagedLogins.map((row) => {
+                      const sm = LOGIN_STATUS_META[row.status] || LOGIN_STATUS_META.FAILED;
+                      return (
+                        <tr key={row.id}>
+                          <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>{formatDateTimeVN(row.logged_in_at)}</td>
+                          <td style={{ fontFamily: 'monospace', fontWeight: 600, fontSize: 13 }}>{row.ip_address}</td>
+                          <td style={{ fontSize: 13 }}>{formatMetaSeparator(row.device_label) || '—'}</td>
+                          <td>
+                            <span className={`badge ${sm.badge}`}>{sm.label}</span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="kma-mobile-card-list">
+                {pagedLogins.map((row) => {
+                  const sm = LOGIN_STATUS_META[row.status] || LOGIN_STATUS_META.FAILED;
+                  return (
+                    <article key={row.id} className="kma-mobile-card">
+                      <div className="kma-mobile-card-head">
+                        <div className="kma-mobile-card-title" style={{ fontSize: 13.5 }}>
+                          {formatDateTimeVN(row.logged_in_at)}
+                        </div>
+                        <span className={`badge ${sm.badge}`}>{sm.label}</span>
+                      </div>
+                      <div className="kma-mobile-card-meta">
+                        <div style={{ fontFamily: 'monospace', fontWeight: 600, wordBreak: 'break-all' }}>
+                          IP: {row.ip_address || '—'}
+                        </div>
+                        <div>{formatMetaSeparator(row.device_label) || '—'}</div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </>
           )}
           <Pagination
             page={loginPage}
@@ -529,7 +581,7 @@ export default function AccountInfoPage({ roleOverride }) {
         subtitle="Mật khẩu mới cần tối thiểu 6 ký tự"
         maxWidth={460}
       >
-        <form onSubmit={handlePasswordSubmit}>
+        <form noValidate onSubmit={handlePasswordSubmit}>
           {pwError && (
             <div className="kma-inline-error" role="alert" style={{ marginBottom: 14 }}>
               {pwError}
@@ -539,48 +591,78 @@ export default function AccountInfoPage({ roleOverride }) {
             <label className="form-label" htmlFor="oldPw">
               Mật khẩu hiện tại
             </label>
-            <input
-              id="oldPw"
-              type="password"
-              className="form-input"
-              autoComplete="current-password"
-              placeholder="Nhập mật khẩu hiện tại"
-              value={oldPassword}
-              onChange={(e) => setOldPassword(e.target.value)}
-              required
-            />
+            <div className="password-input-wrap">
+              <input
+                id="oldPw"
+                type={showOldPw ? 'text' : 'password'}
+                className="form-input"
+                autoComplete="current-password"
+                placeholder="Nhập mật khẩu hiện tại"
+                value={oldPassword}
+                onChange={(e) => setOldPassword(e.target.value)}
+                required
+              />
+              <button
+                type="button"
+                className="password-toggle-btn"
+                onClick={() => setShowOldPw((prev) => !prev)}
+                aria-label={showOldPw ? 'Ẩn mật khẩu hiện tại' : 'Hiện mật khẩu hiện tại'}
+              >
+                {showOldPw ? 'Ẩn' : 'Hiện'}
+              </button>
+            </div>
           </div>
           <div className="form-group">
             <label className="form-label" htmlFor="newPw">
               Mật khẩu mới
             </label>
-            <input
-              id="newPw"
-              type="password"
-              className="form-input"
-              autoComplete="new-password"
-              placeholder="Nhập mật khẩu mới"
-              minLength={6}
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              required
-            />
+            <div className="password-input-wrap">
+              <input
+                id="newPw"
+                type={showNewPw ? 'text' : 'password'}
+                className="form-input"
+                autoComplete="new-password"
+                placeholder="Nhập mật khẩu mới"
+                minLength={6}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                required
+              />
+              <button
+                type="button"
+                className="password-toggle-btn"
+                onClick={() => setShowNewPw((prev) => !prev)}
+                aria-label={showNewPw ? 'Ẩn mật khẩu mới' : 'Hiện mật khẩu mới'}
+              >
+                {showNewPw ? 'Ẩn' : 'Hiện'}
+              </button>
+            </div>
           </div>
           <div className="form-group">
             <label className="form-label" htmlFor="confirmPw">
               Xác nhận mật khẩu mới
             </label>
-            <input
-              id="confirmPw"
-              type="password"
-              className="form-input"
-              autoComplete="new-password"
-              placeholder="Xác nhận mật khẩu mới"
-              minLength={6}
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              required
-            />
+            <div className="password-input-wrap">
+              <input
+                id="confirmPw"
+                type={showConfirmPw ? 'text' : 'password'}
+                className="form-input"
+                autoComplete="new-password"
+                placeholder="Xác nhận mật khẩu mới"
+                minLength={6}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                required
+              />
+              <button
+                type="button"
+                className="password-toggle-btn"
+                onClick={() => setShowConfirmPw((prev) => !prev)}
+                aria-label={showConfirmPw ? 'Ẩn xác nhận mật khẩu' : 'Hiện xác nhận mật khẩu'}
+              >
+                {showConfirmPw ? 'Ẩn' : 'Hiện'}
+              </button>
+            </div>
           </div>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
             <button

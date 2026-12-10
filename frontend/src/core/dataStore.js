@@ -23,16 +23,23 @@ export function getSafeBannerUrl(rawUrl) {
   return SAFE_BANNER_RE.test(trimmed) ? trimmed : '';
 }
 
+export function resolvePublicAssetSrc(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/uploads/')) {
+    const apiBase = (KMA_CONFIG.API_BASE_URL || '/api').trim();
+    if (apiBase && apiBase !== '/api' && /^https?:\/\//i.test(apiBase)) {
+      return `${apiBase.replace(/\/api\/?$/, '')}${trimmed}`;
+    }
+  }
+  return trimmed;
+}
+
 export function resolvePublicBannerSrc(rawUrl) {
   const safe = getSafeBannerUrl(rawUrl);
   if (!safe) return '';
-  if (safe.startsWith('/uploads/')) {
-    const apiBase = (KMA_CONFIG.API_BASE_URL || '/api').trim();
-    if (apiBase && apiBase !== '/api' && /^https?:\/\//i.test(apiBase)) {
-      return `${apiBase.replace(/\/api\/?$/, '')}${safe}`;
-    }
-  }
-  return safe;
+  return resolvePublicAssetSrc(safe);
 }
 
 function parseServerDate(iso) {
@@ -103,7 +110,7 @@ export function formatRelativeTimeVN(iso) {
   return formatDateTimeVN(iso);
 }
 
-export function normalizeSemesterBounds(hk1Start = 8, hk1End = 12) {
+function normalizeSemesterBounds(hk1Start = 8, hk1End = 12) {
   let s = Math.max(1, Math.min(12, Number(hk1Start) || 8));
   let e = Math.max(1, Math.min(12, Number(hk1End) || 12));
   if ((e % 12) + 1 === s) {

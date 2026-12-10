@@ -8,7 +8,8 @@ import tempfile
 import zipfile
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 from starlette.concurrency import run_in_threadpool
 
@@ -337,7 +338,9 @@ async def bulk_upload_student_faces(
         engine_status = get_ai_engine_status()
         ai_ready = bool(engine_status.get("detector_ready") and engine_status.get("recognizer_ready"))
 
-        items: List[BulkFaceItemResult] = []
+        indexed_items: List[tuple[int, BulkFaceItemResult]] = []
+        valid_writes: List[dict] = []
+        seen_valid_no_overwrite: set[str] = set()
         old_urls_to_delete: List[str] = []
         updated_user_ids: List[str] = []
         final_url_by_user: dict[str, str] = {}
@@ -348,48 +351,62 @@ async def bulk_upload_student_faces(
         no_face_count = 0
         error_count = 0
 
-        for cand in candidates:
+        # Phase 1: Run CPU-bound ONNX embedding extraction for ALL valid candidates
+        # BEFORE acquiring any DB row locks (eliminates long locks during inference).
+        for seq, cand in enumerate(candidates):
             kind = cand["kind"]
             fname = cand["fname"]
             stem = cand["stem"]
 
             if kind == "not_found":
                 not_found_count += 1
-                items.append(
-                    BulkFaceItemResult(
-                        file_name=fname,
-                        student_code=stem or "(trống)",
-                        status="not_found",
-                        message=f"Không tìm thấy sinh viên có MSSV '{stem}' trong CSDL.",
+                indexed_items.append(
+                    (
+                        seq,
+                        BulkFaceItemResult(
+                            file_name=fname,
+                            student_code=stem or "(trống)",
+                            status="not_found",
+                            message=f"Không tìm thấy sinh viên có MSSV '{stem}' trong CSDL.",
+                        ),
                     )
                 )
                 continue
 
             meta = cand["meta"]
             student = student_by_id[meta["user_id"]]
+            stu_id = student.id
+            stu_code = student.student_code or stem
+            stu_name = student.full_name
 
             if kind == "skipped_existing":
                 skipped_existing_count += 1
-                items.append(
-                    BulkFaceItemResult(
-                        file_name=fname,
-                        student_code=student.student_code or stem,
-                        full_name=student.full_name,
-                        status="skipped_existing",
-                        message="Sinh viên đã có ảnh 1:1 (bỏ qua do không bật ghi đè).",
+                indexed_items.append(
+                    (
+                        seq,
+                        BulkFaceItemResult(
+                            file_name=fname,
+                            student_code=stu_code,
+                            full_name=stu_name,
+                            status="skipped_existing",
+                            message="Sinh viên đã có ảnh 1:1 (bỏ qua do không bật ghi đè).",
+                        ),
                     )
                 )
                 continue
 
             if kind == "invalid_file":
                 error_count += 1
-                items.append(
-                    BulkFaceItemResult(
-                        file_name=fname,
-                        student_code=student.student_code or stem,
-                        full_name=student.full_name,
-                        status="invalid_file",
-                        message=cand["error"],
+                indexed_items.append(
+                    (
+                        seq,
+                        BulkFaceItemResult(
+                            file_name=fname,
+                            student_code=stu_code,
+                            full_name=stu_name,
+                            status="invalid_file",
+                            message=cand["error"],
+                        ),
                     )
                 )
                 continue
@@ -398,17 +415,19 @@ async def bulk_upload_student_faces(
             orig_name = cand["orig_name"]
 
             # Re-check overwrite if duplicate filename for same student appeared earlier in the same batch
-            existing_fp = student.face_profile
-            if existing_fp is not None and not overwrite:
+            if not overwrite and (student.face_profile is not None or stu_id in seen_valid_no_overwrite):
                 delete_uploaded_file(new_url)
                 skipped_existing_count += 1
-                items.append(
-                    BulkFaceItemResult(
-                        file_name=fname,
-                        student_code=student.student_code or stem,
-                        full_name=student.full_name,
-                        status="skipped_existing",
-                        message="Sinh viên đã có ảnh 1:1 (bỏ qua do không bật ghi đè).",
+                indexed_items.append(
+                    (
+                        seq,
+                        BulkFaceItemResult(
+                            file_name=fname,
+                            student_code=stu_code,
+                            full_name=stu_name,
+                            status="skipped_existing",
+                            message="Sinh viên đã có ảnh 1:1 (bỏ qua do không bật ghi đè).",
+                        ),
                     )
                 )
                 continue
@@ -417,57 +436,184 @@ async def bulk_upload_student_faces(
             if ai_ready and extracted_vec is None:
                 delete_uploaded_file(new_url)
                 no_face_count += 1
-                items.append(
-                    BulkFaceItemResult(
-                        file_name=fname,
-                        student_code=student.student_code or stem,
-                        full_name=student.full_name,
-                        status="no_face",
-                        message="AI không phát hiện thấy khuôn mặt rõ nét trong ảnh (đã từ chối lưu).",
+                indexed_items.append(
+                    (
+                        seq,
+                        BulkFaceItemResult(
+                            file_name=fname,
+                            student_code=stu_code,
+                            full_name=stu_name,
+                            status="no_face",
+                            message="AI không phát hiện thấy khuôn mặt rõ nét trong ảnh (đã từ chối lưu).",
+                        ),
                     )
                 )
                 continue
 
-            old_url = existing_fp.image_url if existing_fp else None
-            if existing_fp:
-                existing_fp.image_url = new_url
-                existing_fp.file_name = orig_name
-                existing_fp.face_encoding = extracted_vec
-                existing_fp.updated_by = current_user.id
-                existing_fp.updated_at = now
-            else:
-                fp = StudentFaceProfile(
-                    user_id=student.id,
-                    image_url=new_url,
-                    file_name=orig_name,
-                    face_encoding=extracted_vec,
-                    updated_by=current_user.id,
-                    created_at=now,
-                    updated_at=now,
-                )
-                db.add(fp)
-                student.face_profile = fp
-
-            student.face_encoding = extracted_vec
-            student.face_registered_at = now
-            student.avatar_url = new_url
-            final_url_by_user[student.id] = new_url
-            updated_user_ids.append(student.id)
-            if old_url and old_url != new_url:
-                old_urls_to_delete.append(old_url)
-
-            success_count += 1
-            items.append(
-                BulkFaceItemResult(
-                    file_name=fname,
-                    student_code=student.student_code or stem,
-                    full_name=student.full_name,
-                    status="success",
-                    message="Đã gán ảnh 1:1 & trích xuất vector ArcFace 512-D thành công."
-                    if extracted_vec
-                    else "Đã gán ảnh 1:1 thành công.",
-                )
+            if not overwrite:
+                seen_valid_no_overwrite.add(stu_id)
+            valid_writes.append(
+                {
+                    "seq": seq,
+                    "user_id": stu_id,
+                    "student_code": stu_code,
+                    "full_name": stu_name,
+                    "fname": fname,
+                    "new_url": new_url,
+                    "orig_name": orig_name,
+                    "extracted_vec": extracted_vec,
+                }
             )
+
+        # Phase 2: One short sorted `ORDER BY User.id FOR UPDATE` pass for all valid writes
+        if valid_writes:
+            actor_id = current_user.id
+            # Refresh REPEATABLE READ snapshot so concurrent role changes / uploads during ONNX are visible
+            db.rollback()
+            valid_writes.sort(key=lambda w: (w["user_id"], w["seq"]))
+            target_user_ids = sorted({w["user_id"] for w in valid_writes})
+
+            locked_user_by_id = {
+                u.id: u
+                for u in db.query(User)
+                .filter(User.id.in_(target_user_ids))
+                .order_by(User.id)
+                .populate_existing()
+                .with_for_update()
+                .all()
+            }
+            locked_fp_by_user_id = {
+                fp.user_id: fp
+                for fp in db.query(StudentFaceProfile)
+                .filter(StudentFaceProfile.user_id.in_(target_user_ids))
+                .order_by(StudentFaceProfile.user_id)
+                .populate_existing()
+                .with_for_update()
+                .all()
+            }
+
+            for w in valid_writes:
+                seq = w["seq"]
+                uid = w["user_id"]
+                stu_code = w["student_code"]
+                stu_name = w["full_name"]
+                fname = w["fname"]
+                new_url = w["new_url"]
+                orig_name = w["orig_name"]
+                extracted_vec = w["extracted_vec"]
+
+                old_url: Optional[str] = None
+                role_invalid = False
+                concurrent_skip = False
+                try:
+                    with db.begin_nested():
+                        locked_student = locked_user_by_id.get(uid)
+                        if not locked_student or locked_student.role != "student":
+                            role_invalid = True
+                        else:
+                            locked_fp = locked_fp_by_user_id.get(uid)
+                            if locked_fp is not None and not overwrite:
+                                concurrent_skip = True
+                            else:
+                                old_url = locked_fp.image_url if locked_fp else None
+                                if locked_fp:
+                                    locked_fp.image_url = new_url
+                                    locked_fp.file_name = orig_name
+                                    locked_fp.face_encoding = extracted_vec
+                                    locked_fp.updated_by = actor_id
+                                    locked_fp.updated_at = now
+                                else:
+                                    fp = StudentFaceProfile(
+                                        user_id=locked_student.id,
+                                        image_url=new_url,
+                                        file_name=orig_name,
+                                        face_encoding=extracted_vec,
+                                        updated_by=actor_id,
+                                        created_at=now,
+                                        updated_at=now,
+                                    )
+                                    db.add(fp)
+                                    locked_student.face_profile = fp
+
+                                locked_student.face_encoding = extracted_vec
+                                locked_student.face_registered_at = now
+                                locked_student.avatar_url = new_url
+                                db.flush()
+                                locked_fp_by_user_id[uid] = locked_student.face_profile
+                except IntegrityError:
+                    delete_uploaded_file(new_url)
+                    error_count += 1
+                    indexed_items.append(
+                        (
+                            seq,
+                            BulkFaceItemResult(
+                                file_name=fname,
+                                student_code=stu_code,
+                                full_name=stu_name,
+                                status="error",
+                                message="Xung đột dữ liệu khi lưu ảnh khuôn mặt (có thể đang được cập nhật đồng thời).",
+                            ),
+                        )
+                    )
+                    continue
+
+                if role_invalid:
+                    delete_uploaded_file(new_url)
+                    error_count += 1
+                    indexed_items.append(
+                        (
+                            seq,
+                            BulkFaceItemResult(
+                                file_name=fname,
+                                student_code=stu_code,
+                                full_name=stu_name,
+                                status="error",
+                                message="Tài khoản không còn là sinh viên hoặc đã bị thay đổi vai trò trong lúc xử lý.",
+                            ),
+                        )
+                    )
+                    continue
+
+                if concurrent_skip:
+                    delete_uploaded_file(new_url)
+                    skipped_existing_count += 1
+                    indexed_items.append(
+                        (
+                            seq,
+                            BulkFaceItemResult(
+                                file_name=fname,
+                                student_code=stu_code,
+                                full_name=stu_name,
+                                status="skipped_existing",
+                                message="Sinh viên đã có ảnh 1:1 (bỏ qua do không bật ghi đè).",
+                            ),
+                        )
+                    )
+                    continue
+
+                final_url_by_user[uid] = new_url
+                updated_user_ids.append(uid)
+                if old_url and old_url != new_url:
+                    old_urls_to_delete.append(old_url)
+
+                success_count += 1
+                indexed_items.append(
+                    (
+                        seq,
+                        BulkFaceItemResult(
+                            file_name=fname,
+                            student_code=stu_code,
+                            full_name=stu_name,
+                            status="success",
+                            message="Đã gán ảnh 1:1 & trích xuất vector ArcFace 512-D thành công."
+                            if extracted_vec
+                            else "Đã gán ảnh 1:1 thành công.",
+                        ),
+                    )
+                )
+
+        indexed_items.sort(key=lambda pair: pair[0])
+        items = [item for _, item in indexed_items]
 
         record_audit_log(
             db,
@@ -613,6 +759,7 @@ async def upsert_student_face_profile(
     Rejects photos where ONNX AI detects no clear face so working 512-D embeddings
     are never wiped, and rolls back + cleans up disk file cleanly on any failure.
     """
+    actor_id = current_user.id
     student = db.query(User).filter(User.id == user_id).first()
     if not student:
         raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản sinh viên.")
@@ -632,7 +779,39 @@ async def upsert_student_face_profile(
                 detail="AI không phát hiện thấy đúng 1 khuôn mặt rõ nét trong ảnh. Vui lòng chọn ảnh chân dung chụp chính diện rõ mặt.",
             )
 
-        fp = db.query(StudentFaceProfile).filter(StudentFaceProfile.user_id == student.id).first()
+        # Refresh REPEATABLE READ snapshot after ONNX extraction so concurrent role changes/uploads are visible
+        db.rollback()
+        actor = db.query(User).filter(User.id == actor_id).first()
+        if not actor or not bool(actor.is_active):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+            )
+        if actor.role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Bạn không có quyền thực hiện thao tác quản trị này.",
+            )
+
+        student = (
+            db.query(User)
+            .filter(User.id == user_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if not student:
+            raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản sinh viên.")
+        if student.role != "student":
+            raise HTTPException(status_code=400, detail="Chỉ gán ảnh khuôn mặt xác minh cho tài khoản Sinh viên.")
+
+        fp = (
+            db.query(StudentFaceProfile)
+            .filter(StudentFaceProfile.user_id == student.id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
         old_url = fp.image_url if fp else None
         is_update = fp is not None
 
@@ -640,7 +819,7 @@ async def upsert_student_face_profile(
             fp.image_url = new_url
             fp.file_name = orig_name
             fp.face_encoding = extracted_vec
-            fp.updated_by = current_user.id
+            fp.updated_by = actor_id
             fp.updated_at = now
         else:
             fp = StudentFaceProfile(
@@ -648,7 +827,7 @@ async def upsert_student_face_profile(
                 image_url=new_url,
                 file_name=orig_name,
                 face_encoding=extracted_vec,
-                updated_by=current_user.id,
+                updated_by=actor_id,
                 created_at=now,
                 updated_at=now,
             )
@@ -661,13 +840,20 @@ async def upsert_student_face_profile(
         code = student.student_code or student.username.upper()
         record_audit_log(
             db,
-            current_user,
+            actor,
             action="Cập nhật ảnh khuôn mặt sinh viên" if is_update else "Thêm ảnh khuôn mặt sinh viên",
             target=f"{code} ({student.full_name})",
             detail=f"Tệp: {orig_name} | Liên kết 1-1 với tài khoản {code}.",
         )
         db.commit()
         db.refresh(fp)
+    except IntegrityError:
+        db.rollback()
+        delete_uploaded_file(new_url)
+        raise HTTPException(
+            status_code=409,
+            detail="Xung đột dữ liệu khi cập nhật ảnh khuôn mặt (có thể đang được xử lý đồng thời). Vui lòng thử lại.",
+        )
     except Exception:
         db.rollback()
         delete_uploaded_file(new_url)
@@ -706,11 +892,16 @@ def delete_student_face_profile(
     Removes ONLY the student's verification photo & biometric record.
     NEVER deletes or locks the student's user account.
     """
-    student = db.query(User).filter(User.id == user_id).first()
+    student = db.query(User).filter(User.id == user_id).with_for_update().first()
     if not student:
         raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản sinh viên.")
 
-    fp = db.query(StudentFaceProfile).filter(StudentFaceProfile.user_id == student.id).first()
+    fp = (
+        db.query(StudentFaceProfile)
+        .filter(StudentFaceProfile.user_id == student.id)
+        .with_for_update()
+        .first()
+    )
     if not fp:
         raise HTTPException(status_code=404, detail="Sinh viên này chưa có ảnh khuôn mặt xác minh.")
 
@@ -729,7 +920,14 @@ def delete_student_face_profile(
         target=f"{code} ({student.full_name})",
         detail="Đã gỡ ảnh xác minh (tài khoản sinh viên vẫn được giữ nguyên).",
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Xung đột dữ liệu khi xóa ảnh khuôn mặt (có thể đang được xử lý đồng thời). Vui lòng thử lại.",
+        )
     invalidate_embedding_cache(student.id)
 
     delete_uploaded_file(old_url)

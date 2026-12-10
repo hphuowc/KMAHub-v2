@@ -1,6 +1,6 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useSearchParams, useParams, useNavigate, useLocation } from 'react-router-dom';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import {
   formatEventTimeRange,
   formatEventDateLabel,
@@ -9,6 +9,7 @@ import {
   resolvePublicBannerSrc,
 } from '../../core/dataStore.js';
 import {
+  broadcastEventsChanged,
   isManualPhaseActive,
   canCancelRegistration,
   phaseLabelVN,
@@ -16,6 +17,7 @@ import {
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
+import EventStatusBadge from '../../components/EventStatusBadge.jsx';
 
 export default function EventDetailPage() {
   const { eventId } = useParams();
@@ -32,28 +34,52 @@ export default function EventDetailPage() {
   const [errorMsg, setErrorMsg] = useState('');
   const [busy, setBusy] = useState(false);
   const [notRegModalOpen, setNotRegModalOpen] = useState(false);
+  const reqSeqRef = useRef(0);
+  const loadAbortRef = useRef(null);
 
   const loadDetail = useCallback(async () => {
+    if (loadAbortRef.current) {
+      loadAbortRef.current.abort();
+      loadAbortRef.current = null;
+    }
+    const seqId = ++reqSeqRef.current;
     if (!reqId) {
       setErrorMsg('Không xác định được mã sự kiện.');
       setLoading(false);
       return;
     }
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
     setLoading(true);
     setErrorMsg('');
     try {
-      const data = await KmaApi.get(`/events/${encodeURIComponent(reqId)}`);
+      const data = await KmaApi.get(`/events/${encodeURIComponent(reqId)}`, {
+        signal: controller.signal,
+      });
+      if (reqSeqRef.current !== seqId) return;
       setEv(data);
     } catch (err) {
+      if (isAbortError(err) || reqSeqRef.current !== seqId) return;
       setEv(null);
       setErrorMsg(err.message || 'Không tìm thấy sự kiện yêu cầu.');
     } finally {
-      setLoading(false);
+      if (reqSeqRef.current === seqId) {
+        setLoading(false);
+      }
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = null;
+      }
     }
   }, [reqId]);
 
   useEffect(() => {
     loadDetail();
+    return () => {
+      if (loadAbortRef.current) {
+        loadAbortRef.current.abort();
+        loadAbortRef.current = null;
+      }
+    };
   }, [loadDetail]);
 
   useEffect(() => {
@@ -89,9 +115,10 @@ export default function EventDetailPage() {
   }
 
   const isRegistered = Boolean(ev.is_registered);
-  const currentSeats = ev.current_seats ?? 0;
-  const maxSeats = ev.max_seats ?? 100;
-  const pct = Math.min(100, Math.round((currentSeats / maxSeats) * 1000) / 10);
+  const currentSeats = Number(ev.current_seats) || 0;
+  const maxSeats = Number(ev.max_seats) || 0;
+  const isFull = maxSeats > 0 && currentSeats >= maxSeats;
+  const pct = maxSeats > 0 ? Math.min(100, Math.round((currentSeats / maxSeats) * 1000) / 10) : 0;
 
   const cleanDesc = String(ev.description || '').replace(/<\/?[^>]+(>|$)/g, '');
   const paragraphs = cleanDesc
@@ -117,6 +144,7 @@ export default function EventDetailPage() {
   };
 
   const handleRegister = async () => {
+    if (busy || isFull) return;
     setBusy(true);
     try {
       const res = await KmaApi.post(`/events/${encodeURIComponent(ev.id)}/register`);
@@ -131,6 +159,7 @@ export default function EventDetailPage() {
           : prev
       );
       toast.success(res?.message || `Đăng ký tham gia "${ev.title}" thành công!`);
+      broadcastEventsChanged();
       refreshNotifications();
     } catch (err) {
       toast.error(err.message || 'Không thể đăng ký sự kiện.');
@@ -164,6 +193,7 @@ export default function EventDetailPage() {
           : prev
       );
       toast.info(res?.message || `Đã hủy đăng ký "${ev.title}".`);
+      broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể hủy đăng ký sự kiện.');
     } finally {
@@ -219,21 +249,7 @@ export default function EventDetailPage() {
             <span className="badge badge-warning" style={{ background: 'var(--color-accent)', color: '#FFFFFF' }}>
               {ev.category_name || 'Sự kiện KMA'}
             </span>
-            <span
-              className={`badge ${
-                ev.status === 'ongoing'
-                  ? 'badge-success'
-                  : ev.status === 'ended'
-                  ? 'badge-neutral'
-                  : 'badge-primary'
-              }`}
-            >
-              {ev.status === 'ongoing'
-                ? 'Đang diễn ra'
-                : ev.status === 'ended'
-                ? 'Đã kết thúc'
-                : 'Sắp diễn ra'}
-            </span>
+            <EventStatusBadge status={ev.status} />
             <span
               className="badge"
               style={{ background: '#FEF3C7', color: '#92400E', fontWeight: 700 }}
@@ -377,7 +393,11 @@ export default function EventDetailPage() {
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                {canAttendNow ? (
+                {ev.status === 'cancelled' ? (
+                  <button type="button" className="btn btn-outline btn-block" disabled>
+                    Sự kiện đã bị hủy
+                  </button>
+                ) : canAttendNow ? (
                   <button type="button" className="btn btn-primary btn-block" onClick={handleCheckin}>
                     Điểm danh sự kiện ngay
                   </button>
@@ -405,10 +425,16 @@ export default function EventDetailPage() {
                   <button
                     type="button"
                     className="btn btn-primary btn-block"
-                    disabled={busy || !ev.registration_open}
+                    disabled={busy || !ev.registration_open || isFull}
                     onClick={handleRegister}
                   >
-                    {busy ? 'Đang xử lý...' : !ev.registration_open ? 'Đã đóng đăng ký' : 'Đăng ký tham gia'}
+                    {busy
+                      ? 'Đang xử lý...'
+                      : !ev.registration_open
+                      ? 'Đã đóng đăng ký'
+                      : isFull
+                      ? 'Đã hết chỗ'
+                      : 'Đăng ký tham gia'}
                   </button>
                 )}
 
@@ -429,7 +455,11 @@ export default function EventDetailPage() {
           </span>
         </div>
         <div className="event-mobile-sticky-action">
-          {canAttendNow ? (
+          {ev.status === 'cancelled' ? (
+            <button type="button" className="btn btn-outline btn-block" disabled>
+              Đã hủy
+            </button>
+          ) : canAttendNow ? (
             <button type="button" className="btn btn-primary btn-block" onClick={handleCheckin}>
               Điểm danh ngay
             </button>
@@ -445,10 +475,16 @@ export default function EventDetailPage() {
             <button
               type="button"
               className="btn btn-primary btn-block"
-              disabled={busy || !ev.registration_open}
+              disabled={busy || !ev.registration_open || isFull}
               onClick={handleRegister}
             >
-              {busy ? 'Đang xử lý...' : !ev.registration_open ? 'Đã đóng ĐK' : 'Đăng ký ngay'}
+              {busy
+                ? 'Đang xử lý...'
+                : !ev.registration_open
+                ? 'Đã đóng ĐK'
+                : isFull
+                ? 'Đã hết chỗ'
+                : 'Đăng ký ngay'}
             </button>
           )}
         </div>

@@ -14,6 +14,7 @@ USE `kma_hub`;
 
 SET FOREIGN_KEY_CHECKS = 0;
 
+DROP TABLE IF EXISTS `revoked_tokens`;
 DROP TABLE IF EXISTS `login_history`;
 DROP TABLE IF EXISTS `audit_logs`;
 DROP TABLE IF EXISTS `notification_reads`;
@@ -66,9 +67,7 @@ CREATE TABLE `users` (
   `must_change_password` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '1: Bắt buộc đổi mật khẩu ở lần đăng nhập đầu tiên',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  INDEX `idx_users_role` (`role`),
-  INDEX `idx_users_student_code` (`student_code`),
-  INDEX `idx_users_username` (`username`)
+  INDEX `idx_users_role` (`role`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Bảng người dùng và phân quyền';
 
 
@@ -106,7 +105,6 @@ CREATE TABLE `categories` (
   `is_active` TINYINT(1) NOT NULL DEFAULT 1,
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  INDEX `idx_cat_code` (`code`),
   INDEX `idx_cat_slug` (`slug`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Danh mục sự kiện và khung điểm ĐRL';
 
@@ -208,7 +206,6 @@ CREATE TABLE `event_registrations` (
   UNIQUE KEY `uk_event_user` (`event_id`, `user_id`),
   CONSTRAINT `fk_reg_event` FOREIGN KEY (`event_id`) REFERENCES `events` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_reg_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
-  INDEX `idx_reg_user` (`user_id`),
   INDEX `idx_reg_event_status` (`event_id`, `status`),
   INDEX `idx_reg_user_event_status` (`user_id`, `event_id`, `status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Danh sách đăng ký tham gia của sinh viên';
@@ -227,7 +224,7 @@ CREATE TABLE `attendances` (
   -- Dữ liệu định vị GPS (NULL với bản ghi duyệt bù thủ công không qua GPS)
   `user_latitude` DECIMAL(10, 8) DEFAULT NULL COMMENT 'Vĩ độ thực tế của thiết bị sinh viên',
   `user_longitude` DECIMAL(11, 8) DEFAULT NULL COMMENT 'Kinh độ thực tế của thiết bị sinh viên',
-  `distance_meters` DECIMAL(8, 2) DEFAULT NULL COMMENT 'Khoảng cách Haversine tới tâm sự kiện (mét)',
+  `distance_meters` DECIMAL(10, 2) DEFAULT NULL COMMENT 'Khoảng cách Haversine tới tâm sự kiện (mét)',
   `gps_accuracy` DECIMAL(8, 2) DEFAULT NULL COMMENT 'Sai số GPS do thiết bị báo cáo (mét)',
   `gps_valid` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '1 nếu khoảng cách <= bán kính quy định',
 
@@ -239,6 +236,8 @@ CREATE TABLE `attendances` (
   `frame2_image_url` VARCHAR(255) DEFAULT NULL COMMENT 'Frame 2: Ảnh quay đầu Liveness từ camera',
   `frame1_sha256` VARCHAR(64) DEFAULT NULL COMMENT 'SHA-256 ảnh Frame 1 chống phát lại (AC-01)',
   `frame1_phash` VARCHAR(32) DEFAULT NULL COMMENT '64-bit dHash ảnh Frame 1 chống phát lại (AC-01)',
+  `frame2_sha256` VARCHAR(64) DEFAULT NULL COMMENT 'SHA-256 ảnh Frame 2 chống phát lại (AC-01)',
+  `frame2_phash` VARCHAR(16) DEFAULT NULL COMMENT '64-bit dHash ảnh Frame 2 chống phát lại (AC-01)',
   `liveness_passed` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '1 nếu đạt Active Liveness (quay đầu) + MiniFASNet',
   `liveness_score` DECIMAL(5, 2) DEFAULT NULL COMMENT 'Điểm xác suất người thật MiniFASNet (0-100%)',
   `liveness_challenge` VARCHAR(30) DEFAULT NULL COMMENT 'Thử thách quay đầu (LEFT / RIGHT)',
@@ -263,14 +262,15 @@ CREATE TABLE `attendances` (
   CONSTRAINT `fk_att_event` FOREIGN KEY (`event_id`) REFERENCES `events` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_att_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_att_reviewer` FOREIGN KEY (`reviewer_id`) REFERENCES `users` (`id`) ON DELETE SET NULL,
-  INDEX `idx_att_event_user` (`event_id`, `user_id`, `check_type`),
+  UNIQUE KEY `uk_att_event_user_phase` (`event_id`, `user_id`, `check_type`),
   INDEX `idx_att_checked_at` (`checked_at`),
   INDEX `idx_att_event_user_phase_status` (`event_id`, `user_id`, `check_type`, `validation_status`),
   INDEX `idx_att_event_valid_phase` (`event_id`, `is_valid`, `check_type`, `user_id`),
   INDEX `idx_attendance_captured_img` (`captured_image_url`),
   INDEX `idx_attendance_frame2_img` (`frame2_image_url`),
   INDEX `idx_att_user_sha256` (`user_id`, `frame1_sha256`),
-  INDEX `idx_att_user_phash` (`user_id`, `frame1_phash`)
+  INDEX `idx_att_user_phash` (`user_id`, `frame1_phash`),
+  INDEX `idx_att_frame2_sha256` (`frame2_sha256`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Nhật ký điểm danh thời gian thực';
 
 
@@ -347,9 +347,7 @@ CREATE TABLE `system_configs` (
   `config_value` TEXT NOT NULL COMMENT 'Giá trị cấu hình',
   `description` VARCHAR(255) DEFAULT NULL COMMENT 'Mô tả cấu hình',
   `updated_by` VARCHAR(36) DEFAULT NULL,
-  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-
-  INDEX `idx_cfg_key` (`config_key`)
+  `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Cấu hình tham số hệ thống AI và GPS';
 
 
@@ -427,6 +425,17 @@ CREATE TABLE `login_history` (
 
   CONSTRAINT `fk_login_history_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
   INDEX `idx_login_user_time` (`user_id`, `logged_in_at`),
-  INDEX `idx_login_time_status` (`logged_in_at`, `status`),
-  INDEX `idx_login_time` (`logged_in_at`)
+  INDEX `idx_login_time_status` (`logged_in_at`, `status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Lịch sử phiên đăng nhập người dùng';
+
+
+-- ----------------------------------------------------------------------------
+-- 16. Bảng `revoked_tokens`: Danh sách JWT đã thu hồi (đăng xuất an toàn đa worker)
+-- ----------------------------------------------------------------------------
+CREATE TABLE `revoked_tokens` (
+  `jti` VARCHAR(64) NOT NULL PRIMARY KEY COMMENT 'JWT ID (jti) đã bị thu hồi',
+  `expires_at` DATETIME NOT NULL COMMENT 'Thời điểm hết hạn của JWT',
+  `revoked_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'Thời điểm thu hồi JWT',
+
+  INDEX `idx_revoked_tokens_expires_at` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Danh sách JWT đã thu hồi (denylist)';

@@ -6,6 +6,7 @@ File: backend/app/routers/events.py
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import and_, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..core.database import get_db
@@ -102,7 +103,7 @@ def get_events(
         query = query.join(Category, Event.category_id == Category.id).filter(Category.slug == category_slug)
 
     events = query.order_by(Event.start_time.asc()).all()
-    serialized = serialize_events_batch(db, events, current_user_id=current_user.id)
+    serialized = serialize_events_batch(db, events, current_user_id=current_user.id, include_agendas=False)
     results: List[EventResponse] = []
     for item in serialized:
         if status_filter and status_filter != "all" and item.status != status_filter:
@@ -157,6 +158,20 @@ def register_event(
             detail="Chỉ tài khoản Sinh viên mới có thể đăng ký tham gia sự kiện.",
         )
 
+    # Global lock order: User (shared) -> Event (FOR UPDATE) -> EventRegistration (FOR UPDATE)
+    # Zero contention across students; closes cancelled->registered re-registration race vs delete_user.
+    locked_user_row = (
+        db.query(User.id)
+        .filter(User.id == current_user.id)
+        .with_for_update(read=True)
+        .first()
+    )
+    if not locked_user_row:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+        )
+
     ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
     if not ev:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sự kiện không tồn tại.")
@@ -179,18 +194,20 @@ def register_event(
             EventRegistration.event_id == event_id,
             EventRegistration.user_id == current_user.id,
         )
+        .populate_existing()
+        .with_for_update()
         .first()
     )
 
     if existing and existing.status == "registered":
-        live_seats = sync_event_seats(db, ev)
+        live_seats = sync_event_seats(db, ev, for_update=True)
         db.commit()
         return MessageResponse(
             message="Bạn đã đăng ký tham gia sự kiện này rồi.",
             data={"is_registered": True, "current_seats": live_seats},
         )
 
-    live_count = count_active_registrations(db, ev.id)
+    live_count = count_active_registrations(db, ev.id, for_update=True)
     if live_count >= ev.max_seats:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Sự kiện đã đủ số lượng sinh viên tham gia.")
 
@@ -207,44 +224,51 @@ def register_event(
             )
         )
 
-    db.flush()
-    live_seats = sync_event_seats(db, ev)
-    reg_link = f"/student/events/{ev.id}"
-    reg_notif = (
-        db.query(Notification)
-        .filter(
-            Notification.user_id == current_user.id,
-            Notification.link == reg_link,
-            Notification.title == "Đăng ký sự kiện thành công",
-        )
-        .order_by(Notification.created_at.desc())
-        .first()
-    )
-    if reg_notif:
-        reg_notif.content = f"Bạn đã đăng ký tham gia \"{ev.title}\" tại {ev.location_name}."
-        reg_notif.is_read = False
-        reg_notif.created_at = now
-    else:
-        db.add(
-            Notification(
-                user_id=current_user.id,
-                target_role="student",
-                title="Đăng ký sự kiện thành công",
-                content=f"Bạn đã đăng ký tham gia \"{ev.title}\" tại {ev.location_name}.",
-                type="primary",
-                link=reg_link,
-                created_at=now,
+    try:
+        db.flush()
+        live_seats = sync_event_seats(db, ev, for_update=True)
+        reg_link = f"/student/events/{ev.id}"
+        reg_notif = (
+            db.query(Notification)
+            .filter(
+                Notification.user_id == current_user.id,
+                Notification.link == reg_link,
+                Notification.title == "Đăng ký sự kiện thành công",
             )
+            .order_by(Notification.created_at.desc())
+            .first()
         )
-    record_audit_log(
-        db,
-        current_user,
-        action="Đăng ký tham gia sự kiện",
-        target=ev.title,
-        detail=f"Mã SK: {ev.id} | Địa điểm: {ev.location_name} | +{ev.drl_points} ĐRL",
-        event_id=ev.id,
-    )
-    db.commit()
+        if reg_notif:
+            reg_notif.content = f"Bạn đã đăng ký tham gia \"{ev.title}\" tại {ev.location_name}."
+            reg_notif.is_read = False
+            reg_notif.created_at = now
+        else:
+            db.add(
+                Notification(
+                    user_id=current_user.id,
+                    target_role="student",
+                    title="Đăng ký sự kiện thành công",
+                    content=f"Bạn đã đăng ký tham gia \"{ev.title}\" tại {ev.location_name}.",
+                    type="primary",
+                    link=reg_link,
+                    created_at=now,
+                )
+            )
+        record_audit_log(
+            db,
+            current_user,
+            action="Đăng ký tham gia sự kiện",
+            target=ev.title,
+            detail=f"Mã SK: {ev.id} | Địa điểm: {ev.location_name} | +{ev.drl_points} ĐRL",
+            event_id=ev.id,
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Bạn đã đăng ký sự kiện này rồi.",
+        )
 
     return MessageResponse(
         message=f"Đăng ký tham gia '{ev.title}' thành công.",
@@ -274,6 +298,12 @@ def cancel_event_registration(
     now = vn_now()
     eff_status = compute_effective_status(ev, now)
 
+    if ev.moderation_status == "locked":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sự kiện hiện đang bị khóa kiểm duyệt, không thể hủy đăng ký.",
+        )
+
     if eff_status in ("ongoing", "ended", "cancelled"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -286,17 +316,6 @@ def cancel_event_registration(
             detail="Đã quá hạn đăng ký (registration_deadline), không thể hủy đăng ký sự kiện này.",
         )
 
-    has_att = (
-        db.query(Attendance.id)
-        .filter(Attendance.event_id == event_id, Attendance.user_id == current_user.id)
-        .first()
-    )
-    if has_att:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Bạn đã có lịch sử điểm danh tại sự kiện này nên không thể hủy đăng ký.",
-        )
-
     existing = (
         db.query(EventRegistration)
         .filter(
@@ -304,6 +323,7 @@ def cancel_event_registration(
             EventRegistration.user_id == current_user.id,
             EventRegistration.status == "registered",
         )
+        .with_for_update()
         .first()
     )
 
@@ -311,6 +331,18 @@ def cancel_event_registration(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Bạn chưa đăng ký tham gia sự kiện này.",
+        )
+
+    has_att = (
+        db.query(Attendance.id)
+        .filter(Attendance.event_id == event_id, Attendance.user_id == current_user.id)
+        .with_for_update()
+        .first()
+    )
+    if has_att:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Bạn đã có lịch sử điểm danh tại sự kiện này nên không thể hủy đăng ký.",
         )
 
     existing.status = "cancelled"

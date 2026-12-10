@@ -14,10 +14,14 @@ from __future__ import annotations
 from collections import OrderedDict
 import hashlib
 import io
+import logging
+import math
 import os
 import threading
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 try:
     import cv2
@@ -34,11 +38,16 @@ try:
 except ImportError:  # pragma: no cover
     ort = None
 
-from .uploads import UPLOAD_ROOT
+from .uploads import (
+    BACKEND_ROOT,
+    resolve_local_image_path,  # Re-exported for backward compatibility
+)
 
-BACKEND_ROOT = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", ".."))
 MODELS_DIR = os.path.realpath(os.path.join(BACKEND_ROOT, "models"))
-FRONTEND_PUBLIC_DIR = os.path.realpath(os.path.join(BACKEND_ROOT, "..", "frontend", "public"))
+
+# Shared MiniFASNetV2 passive anti-spoofing thresholds (imported by attendance.py)
+PASSIVE_STRONG_SPOOF_THRESHOLD = 0.28
+PASSIVE_BORDERLINE_THRESHOLD = 0.50
 
 # Official InsightFace 112x112 5-point alignment template
 _ARCFACE_DST = (
@@ -71,21 +80,21 @@ _COSINE_CALIBRATION_POINTS: List[Tuple[float, float]] = [
 _MODEL_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
 _MAX_EMBEDDING_CACHE = 2000
-_EMBEDDING_CACHE: "OrderedDict[str, List[float]]" = OrderedDict()
+_EMBEDDING_CACHE: "OrderedDict[Tuple[str, str], List[float]]" = OrderedDict()
 
 
-def _cache_get_embedding(user_id: str) -> Optional[List[float]]:
+def _cache_get_embedding(cache_key: Tuple[str, str]) -> Optional[List[float]]:
     with _CACHE_LOCK:
-        vec = _EMBEDDING_CACHE.get(user_id)
+        vec = _EMBEDDING_CACHE.get(cache_key)
         if vec is not None:
-            _EMBEDDING_CACHE.move_to_end(user_id)
+            _EMBEDDING_CACHE.move_to_end(cache_key)
         return vec
 
 
-def _cache_put_embedding(user_id: str, vec: List[float]) -> None:
+def _cache_put_embedding(cache_key: Tuple[str, str], vec: List[float]) -> None:
     with _CACHE_LOCK:
-        _EMBEDDING_CACHE[user_id] = vec
-        _EMBEDDING_CACHE.move_to_end(user_id)
+        _EMBEDDING_CACHE[cache_key] = vec
+        _EMBEDDING_CACHE.move_to_end(cache_key)
         while len(_EMBEDDING_CACHE) > _MAX_EMBEDDING_CACHE:
             _EMBEDDING_CACHE.popitem(last=False)
 
@@ -183,7 +192,11 @@ def _create_ort_session(model_path: str):
     opts.intra_op_num_threads = 1
     opts.inter_op_num_threads = 1
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    return ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+    try:
+        return ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+    except Exception as exc:
+        logger.warning("Failed to initialize ONNX Runtime session for %s: %s", model_path, exc)
+        return None
 
 
 def _ensure_sessions() -> Tuple[Optional[object], Optional[object], Optional[object]]:
@@ -217,43 +230,11 @@ def get_ai_engine_status() -> Dict[str, bool]:
 def invalidate_embedding_cache(user_id: Optional[str] = None) -> None:
     with _CACHE_LOCK:
         if user_id:
-            _EMBEDDING_CACHE.pop(user_id, None)
+            stale_keys = [k for k in _EMBEDDING_CACHE.keys() if k[0] == user_id]
+            for k in stale_keys:
+                _EMBEDDING_CACHE.pop(k, None)
         else:
             _EMBEDDING_CACHE.clear()
-
-
-def resolve_local_image_path(image_url: Optional[str]) -> Optional[str]:
-    """
-    Resolves `/api/media/...`, `/uploads/...`, `/images/...`, or an internal disk path
-    STRICTLY constrained inside `UPLOAD_ROOT` or `FRONTEND_PUBLIC_DIR` (F-08).
-    """
-    if not image_url:
-        return None
-
-    rel = None
-    if image_url.startswith("/api/media/"):
-        rel = image_url[len("/api/media/") :].lstrip("/\\")
-    elif image_url.startswith("/uploads/"):
-        rel = image_url[len("/uploads/") :].lstrip("/\\")
-    elif image_url.startswith("/images/"):
-        candidate = os.path.realpath(os.path.join(FRONTEND_PUBLIC_DIR, image_url.lstrip("/\\")))
-        if candidate.startswith(FRONTEND_PUBLIC_DIR + os.sep) and os.path.isfile(candidate):
-            return candidate
-        return None
-    else:
-        # Allow absolute/relative disk path ONLY if canonical realpath stays within allowed media roots
-        candidate = os.path.realpath(image_url)
-        if (
-            candidate.startswith(UPLOAD_ROOT + os.sep)
-            or candidate.startswith(FRONTEND_PUBLIC_DIR + os.sep)
-        ) and os.path.isfile(candidate):
-            return candidate
-        return None
-
-    candidate = os.path.realpath(os.path.join(UPLOAD_ROOT, rel))
-    if candidate.startswith(UPLOAD_ROOT + os.sep) and os.path.isfile(candidate):
-        return candidate
-    return None
 
 
 def _load_bgr_image(image_path_or_url: Optional[str]) -> Optional[np.ndarray]:
@@ -442,16 +423,34 @@ def score_antispoof_minifasnet(bgr_img: np.ndarray, bbox: np.ndarray) -> Optiona
     bw = max(1.0, x2 - x1)
     bh = max(1.0, y2 - y1)
 
-    scale = min((src_h - 1) / bh, min((src_w - 1) / bw, 2.7))
+    scale = min((src_w - 1) / bw, (src_h - 1) / bh, 2.7)
     new_w = bw * scale
     new_h = bh * scale
     cx = x1 + bw / 2.0
     cy = y1 + bh / 2.0
 
-    left = max(0, int(round(cx - new_w / 2.0)))
-    top = max(0, int(round(cy - new_h / 2.0)))
-    right = min(src_w - 1, int(round(cx + new_w / 2.0)))
-    bottom = min(src_h - 1, int(round(cy + new_h / 2.0)))
+    left_top_x = cx - new_w / 2.0
+    left_top_y = cy - new_h / 2.0
+    right_bottom_x = cx + new_w / 2.0
+    right_bottom_y = cy + new_h / 2.0
+
+    if left_top_x < 0.0:
+        right_bottom_x -= left_top_x
+        left_top_x = 0.0
+    if left_top_y < 0.0:
+        right_bottom_y -= left_top_y
+        left_top_y = 0.0
+    if right_bottom_x > src_w - 1:
+        left_top_x -= right_bottom_x - (src_w - 1)
+        right_bottom_x = float(src_w - 1)
+    if right_bottom_y > src_h - 1:
+        left_top_y -= right_bottom_y - (src_h - 1)
+        right_bottom_y = float(src_h - 1)
+
+    left = max(0, int(round(left_top_x)))
+    top = max(0, int(round(left_top_y)))
+    right = min(src_w - 1, int(round(right_bottom_x)))
+    bottom = min(src_h - 1, int(round(right_bottom_y)))
     if right <= left or bottom <= top:
         return None
 
@@ -470,15 +469,28 @@ def score_antispoof_minifasnet(bgr_img: np.ndarray, bbox: np.ndarray) -> Optiona
 
 def compute_yaw_ratio(kps: np.ndarray) -> float:
     """
-    Computes normalized horizontal nose position between left eye and right eye:
-      ratio = (nose_x - left_eye_x) / (right_eye_x - left_eye_x)
+    Computes roll-invariant normalized horizontal nose position along the eye-line:
+      theta = atan2(re_y - le_y, re_x - le_x)
+      ratio = dot(nose - left_eye, [cos(theta), sin(theta)]) / eye_dist
+    De-rotating by the eye-line roll angle ensures tilting a flat 2D photo/screen
+    in-plane produces ~0 yaw shift and cannot bypass LEFT/RIGHT head-turn liveness.
     Frontal face ≈ 0.50; head turn shifts ratio clearly away from center.
     """
-    left_eye_x = float(kps[0, 0])
-    right_eye_x = float(kps[1, 0])
-    nose_x = float(kps[2, 0])
-    eye_span = max(1.0, abs(right_eye_x - left_eye_x))
-    return (nose_x - min(left_eye_x, right_eye_x)) / eye_span
+    le_x, le_y = float(kps[0, 0]), float(kps[0, 1])
+    re_x, re_y = float(kps[1, 0]), float(kps[1, 1])
+    nose_x, nose_y = float(kps[2, 0]), float(kps[2, 1])
+
+    dx = re_x - le_x
+    dy = re_y - le_y
+    eye_dist = math.hypot(dx, dy)
+    if eye_dist < 1e-6:
+        return 0.5
+
+    theta = math.atan2(dy, dx)
+    ux = math.cos(theta)
+    uy = math.sin(theta)
+    proj = (nose_x - le_x) * ux + (nose_y - le_y) * uy
+    return proj / max(1.0, eye_dist)
 
 
 def calculate_cosine_similarity(vector_a: List[float], vector_b: List[float]) -> float:
@@ -547,22 +559,23 @@ def _get_or_extract_reference_embedding(
     saved_encoding: Optional[List[float]],
     reference_image_url: Optional[str],
 ) -> Optional[List[float]]:
-    if user_id:
-        cached = _cache_get_embedding(user_id)
+    # Always prefer fresh 512-D encoding from DB so cross-worker photo updates take effect immediately.
+    if isinstance(saved_encoding, list) and len(saved_encoding) == 512:
+        if reference_image_url:
+            _cache_put_embedding((user_id or "", reference_image_url), saved_encoding)
+        return saved_encoding
+
+    # Lazy upgrade: if DB still has legacy 32-D or NULL encoding, cache by (user_id, reference_image_url)
+    # so replacing the reference photo automatically busts stale embeddings across all workers.
+    if reference_image_url:
+        cache_key = (user_id or "", reference_image_url)
+        cached = _cache_get_embedding(cache_key)
         if cached and len(cached) == 512:
             return cached
 
-    if isinstance(saved_encoding, list) and len(saved_encoding) == 512:
-        if user_id:
-            _cache_put_embedding(user_id, saved_encoding)
-        return saved_encoding
-
-    # Lazy upgrade: if DB still has legacy 32-D or NULL encoding, extract 512-D from reference photo
-    if reference_image_url:
         fresh = extract_embedding_from_image_hook(reference_image_url)
         if fresh and len(fresh) == 512:
-            if user_id:
-                _cache_put_embedding(user_id, fresh)
+            _cache_put_embedding(cache_key, fresh)
             return fresh
     return None
 
@@ -795,8 +808,11 @@ def verify_attendance_faces_onnx(
         liveness_fail_reason = "Thiếu ảnh Bước 2 xác nhận người thật (Liveness)."
 
     # Evaluate Passive MiniFASNet threshold (SEC-H02: fail-closed when FAS score unavailable)
-    passive_strong_spoof = fas_combined is not None and fas_combined < 0.28
-    passive_borderline = fas_combined is not None and 0.28 <= fas_combined < 0.50
+    passive_strong_spoof = fas_combined is not None and fas_combined < PASSIVE_STRONG_SPOOF_THRESHOLD
+    passive_borderline = (
+        fas_combined is not None
+        and PASSIVE_STRONG_SPOOF_THRESHOLD <= fas_combined < PASSIVE_BORDERLINE_THRESHOLD
+    )
 
     if fas_combined is None and not allow_demo_auto_pass:
         liveness_passed = False

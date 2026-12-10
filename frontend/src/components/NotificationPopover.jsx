@@ -109,6 +109,7 @@ function NotifTypeIcon({ type }) {
 export default function NotificationPopover({ role = 'student' }) {
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState('all');
+  const [markingAll, setMarkingAll] = useState(false);
   const wrapRef = useRef(null);
   const navigate = useNavigate();
   const {
@@ -124,6 +125,19 @@ export default function NotificationPopover({ role = 'student' }) {
   const items = getItems();
   const unreadCount = items.filter((i) => i.unread).length;
   const visibleItems = filter === 'unread' ? items.filter((i) => i.unread) : items;
+
+  const handleMarkAllAsRead = async () => {
+    if (markingAll || unreadCount === 0) return;
+    setMarkingAll(true);
+    try {
+      const ok = await markAllAsRead();
+      if (!ok) {
+        toast.error('Không thể đánh dấu đã đọc tất cả thông báo. Vui lòng thử lại.');
+      }
+    } finally {
+      setMarkingAll(false);
+    }
+  };
 
   const handleDeleteOne = async (e, id) => {
     e.preventDefault();
@@ -153,6 +167,7 @@ export default function NotificationPopover({ role = 'student' }) {
   };
 
   useEffect(() => {
+    if (!open) return undefined;
     const handleOutsideClick = (e) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target)) {
         setOpen(false);
@@ -167,7 +182,7 @@ export default function NotificationPopover({ role = 'student' }) {
       document.removeEventListener('pointerdown', handleOutsideClick);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, []);
+  }, [open]);
 
   const handleItemClick = (item) => {
     markAsRead(item.id);
@@ -222,7 +237,8 @@ export default function NotificationPopover({ role = 'student' }) {
               <button
                 type="button"
                 className="kma-notif-mark-all"
-                onClick={() => markAllAsRead()}
+                disabled={markingAll}
+                onClick={handleMarkAllAsRead}
                 title="Đánh dấu tất cả đã đọc"
               >
                 <svg
@@ -237,7 +253,7 @@ export default function NotificationPopover({ role = 'student' }) {
                 >
                   <polyline points="20 6 9 17 4 12" />
                 </svg>
-                Đọc hết
+                {markingAll ? 'Đang xử lý...' : 'Đọc hết'}
               </button>
             )}
             {items.length > 0 && (

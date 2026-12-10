@@ -2,9 +2,10 @@ import { useState, useEffect, useMemo, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import { formatShortDate, formatTimeOnly, deriveSemester } from '../../core/dataStore.js';
-import { DEFAULT_PAGE_SIZE } from '../../core/listUtils.js';
+import { useClientPagination } from '../../hooks/useClientPagination.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 import MonthYearFilter, {
   extractAvailableYears,
   matchesMonthYear,
@@ -15,16 +16,16 @@ export default function HistoryPage() {
 
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [semesterFilter, setSemesterFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [monthFilter, setMonthFilter] = useState('');
   const [yearFilter, setYearFilter] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
 
   const loadHistory = useCallback(async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const [data, catRes] = await Promise.all([
         KmaApi.get('/attendance/my-summary'),
@@ -90,7 +91,9 @@ export default function HistoryPage() {
         );
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể tải lịch sử điểm danh.');
+      const msg = err.message || 'Không thể tải lịch sử điểm danh.';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
       setLoading(false);
     }
@@ -125,15 +128,13 @@ export default function HistoryPage() {
     });
   }, [rows, semesterFilter, statusFilter, monthFilter, yearFilter, searchTerm]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
-  }, [page, totalPages]);
-
-  const paged = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filtered.slice(start, start + pageSize);
-  }, [filtered, page, pageSize]);
+  const {
+    page,
+    setPage,
+    pageSize,
+    setPageSize,
+    pagedItems: paged,
+  } = useClientPagination(filtered);
 
   const totalDrl = useMemo(
     () => filtered.reduce((acc, item) => acc + (item.status === 'valid' ? item.drl : 0), 0),
@@ -258,6 +259,8 @@ export default function HistoryPage() {
       <div className="card">
         {loading ? (
           <div className="kma-table-empty">Đang tải dữ liệu điểm danh...</div>
+        ) : loadError && rows.length === 0 ? (
+          <LoadErrorState message={loadError} onRetry={loadHistory} />
         ) : paged.length === 0 ? (
           <div className="kma-table-empty">
             {rows.length === 0
@@ -476,10 +479,7 @@ export default function HistoryPage() {
           totalItems={filtered.length}
           pageSize={pageSize}
           onPageChange={setPage}
-          onPageSizeChange={(nextSize) => {
-            setPageSize(nextSize);
-            setPage(1);
-          }}
+          onPageSizeChange={setPageSize}
           itemLabel="sự kiện"
         />
       </div>

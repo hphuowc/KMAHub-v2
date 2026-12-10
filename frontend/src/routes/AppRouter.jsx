@@ -1,6 +1,7 @@
-import { lazy, Suspense } from 'react';
+import { Fragment, lazy, Suspense } from 'react';
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { useAuth, getHomePathForRole, getAccountPathForRole } from '../context/AuthContext.jsx';
+import RouteLoader from '../components/RouteLoader.jsx';
 
 import LoginPage from '../pages/auth/LoginPage.jsx';
 import ForbiddenPage from '../pages/common/ForbiddenPage.jsx';
@@ -36,15 +37,6 @@ const AdminLocationsPage = lazy(() => import('../pages/admin/LocationsPage.jsx')
 const AdminAuditLogsPage = lazy(() => import('../pages/admin/AuditLogsPage.jsx'));
 const AdminSystemPage = lazy(() => import('../pages/admin/SystemPage.jsx'));
 
-function RouteLoader() {
-  return (
-    <div className="kma-route-loader" role="status" aria-live="polite">
-      <span className="kma-route-spinner" aria-hidden="true" />
-      <span>Đang tải...</span>
-    </div>
-  );
-}
-
 function RequireAuth({ allowedRoles, children }) {
   const { user } = useAuth();
   const location = useLocation();
@@ -63,7 +55,7 @@ function RequireAuth({ allowedRoles, children }) {
     return <Navigate to={accountPath} replace />;
   }
 
-  return children;
+  return <Fragment key={user.dbUserId || 'anon'}>{children}</Fragment>;
 }
 
 function RootRedirect() {

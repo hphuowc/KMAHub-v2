@@ -5,14 +5,14 @@ import { useAuth, getHomePathForRole } from '../../context/AuthContext.jsx';
 export default function ForbiddenPage() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
-  const homePath = getHomePathForRole(user.role);
+  const homePath = user.isAuthenticated ? getHomePathForRole(user.role) : '/login';
 
   useEffect(() => {
     document.title = '403 Không có quyền truy cập — KMA Hub';
   }, []);
 
   const handleSwitchAccount = () => {
-    logout(false);
+    logout();
     navigate('/login', { replace: true });
   };
 
@@ -45,11 +45,13 @@ export default function ForbiddenPage() {
           </p>
           <div style={{ display: 'flex', justifyContent: 'center', gap: 10, flexWrap: 'wrap' }}>
             <Link to={homePath} className="btn btn-primary">
-              Về trang của tôi
+              {user.isAuthenticated ? 'Về trang của tôi' : 'Về trang đăng nhập'}
             </Link>
-            <button type="button" className="btn btn-outline" onClick={handleSwitchAccount}>
-              Đăng nhập tài khoản khác
-            </button>
+            {user.isAuthenticated && (
+              <button type="button" className="btn btn-outline" onClick={handleSwitchAccount}>
+                Đăng nhập tài khoản khác
+              </button>
+            )}
           </div>
         </div>
       </div>

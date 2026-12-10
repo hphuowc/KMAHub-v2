@@ -250,7 +250,7 @@ class AgendaItemSchema(BaseModel):
     time_slot: str = Field(..., max_length=50)
     title: str = Field(..., max_length=200)
     description: Optional[str] = Field(default=None, max_length=2000)
-    order_index: int = 0
+    order_index: int = Field(default=0, ge=0, le=1000)
 
 
 class EventCreateRequest(BaseModel):
@@ -272,7 +272,7 @@ class EventCreateRequest(BaseModel):
     banner_url: Optional[str] = Field(default=None, max_length=255)
     attendance_mode: str = Field(default="kiosk_qr", pattern="^(kiosk_qr|gps_only)$")
     midcheck_enabled: bool = False
-    agendas: Optional[List[AgendaItemSchema]] = []
+    agendas: Optional[List[AgendaItemSchema]] = Field(default_factory=list, max_length=50)
 
     @field_validator("title", "location_name")
     @classmethod
@@ -333,7 +333,7 @@ class EventUpdateRequest(BaseModel):
     registration_open: Optional[bool] = None
     attendance_mode: Optional[str] = Field(default=None, pattern="^(kiosk_qr|gps_only)$")
     midcheck_enabled: Optional[bool] = None
-    agendas: Optional[List[AgendaItemSchema]] = None
+    agendas: Optional[List[AgendaItemSchema]] = Field(default=None, max_length=50)
 
     @field_validator("title", "location_name")
     @classmethod
@@ -593,10 +593,11 @@ class SystemConfigUpdate(BaseModel):
             raise ValueError(
                 "Học kỳ 1 không thể chiếm trọn cả 12 tháng; vui lòng để ít nhất 1 tháng cho Học kỳ 2."
             )
+        if self.checkout_window_after >= self.makeup_hours_after_end * 60:
+            raise ValueError(
+                "Hạn nộp đơn điểm danh bù (phút) phải lớn hơn cửa sổ Check-out sau kết thúc để sinh viên có thời gian nộp đơn."
+            )
         return self
-
-
-SystemConfigSchema = SystemConfigUpdate
 
 
 class SystemConfigResponse(BaseModel):

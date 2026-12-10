@@ -212,6 +212,53 @@ select.form-select::picker-icon {
   display: none;
 }
 
+select.form-select option::checkmark {
+  display: none;
+}
+
+@supports (appearance: base-select) {
+  .form-select,
+  select.form-select {
+    appearance: base-select !important;
+    min-width: 0;
+  }
+
+  select.form-select::picker(select) {
+    appearance: base-select;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    background-color: var(--color-bg-white);
+    box-shadow: var(--shadow-md);
+    padding: 4px;
+    margin-top: 4px;
+    max-width: min(360px, calc(100vw - 32px));
+  }
+
+  select.form-select option {
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    font-size: 13.5px;
+    color: var(--color-text-primary);
+    cursor: pointer;
+    white-space: normal;
+    word-break: break-word;
+  }
+
+  select.form-select option:hover {
+    background-color: var(--color-bg-muted);
+  }
+
+  select.form-select option:checked {
+    background-color: var(--color-bg-rose);
+    color: var(--color-primary);
+    font-weight: 600;
+  }
+
+  select.form-select option::checkmark {
+    display: none;
+  }
+}
+
 @media (forced-colors: active) {
   select.form-select {
     background-image: none;
@@ -436,6 +483,7 @@ tbody tr:hover {
 
 /* ---- Underline Status Tabs (Distinct from Category Chips) ---- */
 .kma-status-tabs {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 20px;
@@ -451,7 +499,8 @@ tbody tr:hover {
 
 .kma-status-tab {
   position: relative;
-  padding: 9px 2px 11px;
+  z-index: 1;
+  padding: 9px 6px 11px;
   font-size: 14px;
   font-weight: 500;
   color: var(--color-text-muted);
@@ -462,6 +511,70 @@ tbody tr:hover {
   cursor: pointer;
   white-space: nowrap;
   transition: color 0.16s ease, border-color 0.16s ease;
+}
+
+/* ---- Subtle Liquid Glass Sliding Tab Indicator ---- */
+.kma-liquid-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 0;
+  pointer-events: none;
+  will-change: transform, width;
+}
+
+.kma-liquid-indicator.is-animated {
+  transition:
+    transform 0.32s cubic-bezier(0.32, 1.24, 0.56, 1),
+    width 0.32s cubic-bezier(0.32, 1.24, 0.56, 1),
+    height 0.24s ease;
+}
+
+.kma-liquid-indicator-glass {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 10px;
+  background: linear-gradient(
+    180deg,
+    rgba(155, 27, 30, 0.085) 0%,
+    rgba(155, 27, 30, 0.04) 100%
+  );
+  border: 1px solid rgba(155, 27, 30, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 2px 8px rgba(155, 27, 30, 0.07);
+  backdrop-filter: blur(8px) saturate(135%);
+  -webkit-backdrop-filter: blur(8px) saturate(135%);
+  transform-origin: center center;
+  transition: transform 0.24s cubic-bezier(0.32, 1.24, 0.56, 1), box-shadow 0.24s ease;
+}
+
+.kma-liquid-indicator.is-stretching .kma-liquid-indicator-glass {
+  transform: scaleX(1.06) scaleY(0.95);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 3px 12px rgba(155, 27, 30, 0.11);
+}
+
+.kma-liquid-indicator-bottom-nav .kma-liquid-indicator-glass {
+  border-radius: 12px;
+}
+
+.kma-liquid-indicator-tabs .kma-liquid-indicator-glass {
+  border-radius: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kma-liquid-indicator,
+  .kma-liquid-indicator.is-animated,
+  .kma-liquid-indicator-glass {
+    transition: none !important;
+  }
+
+  .kma-liquid-indicator.is-stretching .kma-liquid-indicator-glass {
+    transform: none !important;
+  }
 }
 
 .kma-status-tab:hover {
@@ -996,6 +1109,13 @@ tbody tr:hover {
   pointer-events: none;
 }
 
+@media (max-width: 768px) {
+  .kma-toast-stack {
+    bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+    right: 16px;
+  }
+}
+
 @keyframes kmaFadeSlideUp {
   from {
     opacity: 0;
@@ -1126,6 +1246,10 @@ tbody tr:hover {
   justify-content: center;
   padding: 20px;
   animation: kmaBackdropIn 0.16s ease both;
+}
+
+.kma-feedback-backdrop {
+  z-index: 9600;
 }
 
 .kma-modal-dialog {
@@ -1722,6 +1846,18 @@ tr.kma-row-selected {
   display: none;
 }
 
+.kma-event-context-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--color-text-secondary);
+  margin-right: 6px;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .kma-event-context-tab {
   display: inline-flex;
   align-items: center;
@@ -1760,6 +1896,9 @@ tr.kma-row-selected {
     flex-wrap: nowrap;
     padding: 5px;
     gap: 4px;
+  }
+  .kma-event-context-title {
+    display: none;
   }
   .kma-event-context-tab {
     padding: 7px 11px;
@@ -1938,16 +2077,6 @@ tr.kma-row-selected {
   .btn-sm {
     min-height: 36px;
     padding: 7px 12px;
-  }
-
-  .kma-notif-btn {
-    width: 40px;
-    height: 40px;
-  }
-
-  .kma-pagination-btn {
-    min-width: 36px;
-    min-height: 36px;
   }
 
   table .btn-sm {

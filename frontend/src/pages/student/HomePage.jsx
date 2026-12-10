@@ -1,6 +1,7 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
+import { normalizeVietnamIso } from '../../core/config.js';
 import {
   formatEventTimeRange,
   formatShortDate,
@@ -8,6 +9,7 @@ import {
   resolvePublicBannerSrc,
 } from '../../core/dataStore.js';
 import {
+  broadcastEventsChanged,
   subscribeEventsChanged,
   isManualPhaseActive,
   canCancelRegistration,
@@ -15,12 +17,16 @@ import {
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
+import LiquidTabIndicator from '../../components/LiquidTabIndicator.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
+import EventStatusBadge from '../../components/EventStatusBadge.jsx';
 
 const INITIAL_VISIBLE_COUNT = 12;
 const SKELETON_PLACEHOLDERS = [0, 1, 2, 3, 4, 5, 6, 7];
 
 function parseStartMs(iso) {
-  const ts = iso ? Date.parse(iso) : NaN;
+  const normalized = iso ? normalizeVietnamIso(iso) : '';
+  const ts = normalized ? Date.parse(normalized) : NaN;
   return Number.isFinite(ts) ? ts : 0;
 }
 
@@ -40,22 +46,31 @@ export default function HomePage() {
   const [homeBannerUrl, setHomeBannerUrl] = useState('');
   const [homeBannerMode, setHomeBannerMode] = useState('overlay');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [busyEventIds, setBusyEventIds] = useState(() => new Set());
   const [activeCategory, setActiveCategory] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_COUNT);
   const [modalEventTitle, setModalEventTitle] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
+  const statusTabsRef = useRef(null);
+  const reqSeqRef = useRef(0);
 
   const loadData = useCallback(
     async (silent = false) => {
-      if (!silent) setLoading(true);
+      const reqId = ++reqSeqRef.current;
+      if (!silent) {
+        setLoading(true);
+        setLoadError('');
+      }
       try {
         const [evRes, catRes] = await Promise.all([
           KmaApi.get('/events'),
           KmaApi.get('/events/meta/catalog').catch(() => null),
         ]);
+        if (reqSeqRef.current !== reqId) return;
         if (Array.isArray(evRes)) {
           setEvents(evRes);
         }
@@ -66,12 +81,16 @@ export default function HomePage() {
           setHomeBannerUrl(catRes.home_banner_url || '');
           setHomeBannerMode(catRes.home_banner_mode || 'overlay');
         }
+        setLoadError('');
       } catch (err) {
+        if (isAbortError(err) || reqSeqRef.current !== reqId) return;
         if (!silent) {
-          toast.error(err.message || 'Không thể tải danh sách sự kiện từ máy chủ.');
+          const msg = err.message || 'Không thể tải danh sách sự kiện từ máy chủ.';
+          setLoadError(msg);
+          toast.error(msg);
         }
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent && reqSeqRef.current === reqId) setLoading(false);
       }
     },
     [toast]
@@ -107,7 +126,7 @@ export default function HomePage() {
   );
 
   const visibleEvents = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase();
+    const q = deferredSearchTerm.trim().toLowerCase();
     const filtered = events.filter((ev) => {
       const catOk = activeCategory === 'all' || String(ev.category_id) === activeCategory;
       const statusOk = statusFilter === 'all' || ev.status === statusFilter;
@@ -129,7 +148,7 @@ export default function HomePage() {
       }
       return ta - tb;
     });
-  }, [events, activeCategory, statusFilter, searchTerm]);
+  }, [events, activeCategory, statusFilter, deferredSearchTerm]);
 
   useEffect(() => {
     setVisibleCount(INITIAL_VISIBLE_COUNT);
@@ -178,6 +197,7 @@ export default function HomePage() {
         )
       );
       toast.success(res?.message || `Đăng ký tham gia "${ev.title}" thành công!`);
+      broadcastEventsChanged();
       refreshNotifications();
     } catch (err) {
       toast.error(err.message || 'Không thể đăng ký sự kiện.');
@@ -220,6 +240,7 @@ export default function HomePage() {
         )
       );
       toast.info(res?.message || `Đã hủy đăng ký "${ev.title}".`);
+      broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể hủy đăng ký sự kiện.');
     } finally {
@@ -229,31 +250,6 @@ export default function HomePage() {
         return next;
       });
     }
-  };
-
-  const renderStatusBadge = (ev) => {
-    if (ev.status === 'ongoing') {
-      return (
-        <span className="badge badge-success" style={{ fontWeight: 700 }}>
-          Đang diễn ra
-        </span>
-      );
-    }
-    if (ev.status === 'ended') {
-      return (
-        <span className="badge badge-neutral" style={{ fontWeight: 700 }}>
-          Đã kết thúc
-        </span>
-      );
-    }
-    return (
-      <span
-        className="badge badge-neutral"
-        style={{ background: '#FFFFFF', color: 'var(--color-primary)', fontWeight: 700 }}
-      >
-        Sắp diễn ra
-      </span>
-    );
   };
 
   const safeHomeBanner = resolvePublicBannerSrc(homeBannerUrl);
@@ -297,11 +293,21 @@ export default function HomePage() {
 
       <div id="featured-events" className="student-events-toolbar">
         <div
+          ref={statusTabsRef}
           className="kma-status-tabs"
           id="eventStatusTabs"
           role="tablist"
           aria-label="Trạng thái sự kiện"
         >
+          <LiquidTabIndicator
+            containerRef={statusTabsRef}
+            activeKey={statusFilter}
+            measureKey={`${statusCounts.all}-${statusCounts.ongoing}-${statusCounts.upcoming}-${statusCounts.ended}`}
+            activeSelector=".kma-status-tab.active"
+            itemSelector=".kma-status-tab"
+            variant="tabs"
+            padY={4}
+          />
           {[
             { key: 'all', label: 'Tất cả', count: statusCounts.all },
             { key: 'ongoing', label: 'Đang diễn ra', count: statusCounts.ongoing },
@@ -380,6 +386,8 @@ export default function HomePage() {
             </div>
           ))}
         </div>
+      ) : loadError && events.length === 0 ? (
+        <LoadErrorState variant="card" message={loadError} onRetry={() => loadData(false)} />
       ) : visibleEvents.length === 0 ? (
         <div className="card">
           <div
@@ -436,7 +444,7 @@ export default function HomePage() {
                       }}
                     >
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {renderStatusBadge(ev)}
+                        <EventStatusBadge status={ev.status} onCover />
                         {isRegistered && ev.status !== 'ended' && (
                           <span
                             className="badge"

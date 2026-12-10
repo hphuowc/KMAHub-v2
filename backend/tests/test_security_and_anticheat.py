@@ -867,6 +867,1294 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         r_blocked = self.client.post("/api/auth/login", json={"username": ghost_id, "password": "wrong"})
         self.assertEqual(r_blocked.status_code, 429)
 
+    # ------------------------------------------------------------------
+    # Security & Edge-Case Regression Tests (Formula Injection, Face Cache, Locked Events)
+    # ------------------------------------------------------------------
+    def test_sanitize_excel_cell_leading_whitespace_and_newline_payloads(self):
+        from app.services.excel_report_service import sanitize_excel_cell
+
+        dangerous_payloads = [
+            "=SUM(A1:A2)",
+            "+1+1",
+            "-2+3",
+            "@SUM(1,2)",
+            "\t=1+1",
+            "\r=1+1",
+            "\n=1+1",
+            " =1+1",
+            "   +cmd|' /C calc'!A0",
+            "  \t -1+1",
+            " \n\r @HYPERLINK(\"http://evil\")",
+            "\nnormal_after_newline",
+        ]
+        for payload in dangerous_payloads:
+            sanitized = sanitize_excel_cell(payload)
+            self.assertEqual(sanitized, f"'{payload}", f"Failed to escape payload: {payload!r}")
+
+        self.assertEqual(sanitize_excel_cell("  normal text"), "  normal text")
+        self.assertEqual(sanitize_excel_cell("KMA Hub 2026"), "KMA Hub 2026")
+        self.assertEqual(sanitize_excel_cell(None), "")
+        self.assertEqual(sanitize_excel_cell(42), 42)
+
+    def test_face_ai_embedding_cache_invalidates_on_url_change_and_prefers_db(self):
+        from unittest.mock import patch
+        from app.services import face_ai
+
+        uid = f"face_cache_u_{self.tag}"
+        vec_a = [0.1] * 512
+        vec_b = [0.2] * 512
+        vec_db = [0.9] * 512
+
+        face_ai.invalidate_embedding_cache(uid)
+        try:
+            with patch.object(
+                face_ai,
+                "extract_embedding_from_image_hook",
+                side_effect=lambda url: vec_a if url.endswith("v1.jpg") else vec_b,
+            ) as mock_extract:
+                # 1. Legacy/NULL DB encoding: caches by (user_id, reference_image_url)
+                res1 = face_ai._get_or_extract_reference_embedding(uid, None, "/uploads/faces/v1.jpg")
+                res2 = face_ai._get_or_extract_reference_embedding(uid, None, "/uploads/faces/v1.jpg")
+                self.assertEqual(res1, vec_a)
+                self.assertEqual(res2, vec_a)
+                self.assertEqual(mock_extract.call_count, 1)
+
+                # 2. Replacing reference_image_url immediately bypasses stale cache without manual invalidation
+                res3 = face_ai._get_or_extract_reference_embedding(uid, None, "/uploads/faces/v2.jpg")
+                self.assertEqual(res3, vec_b)
+                self.assertEqual(mock_extract.call_count, 2)
+
+                # 3. Fresh 512-D DB encoding is always preferred over cached value
+                res4 = face_ai._get_or_extract_reference_embedding(uid, vec_db, "/uploads/faces/v2.jpg")
+                self.assertEqual(res4, vec_db)
+                self.assertEqual(mock_extract.call_count, 2)
+        finally:
+            face_ai.invalidate_embedding_cache(uid)
+
+    def test_btc_duplicate_event_rejects_admin_locked_event(self):
+        ev = self._create_temp_event(status_val="upcoming", start_offset_hours=24)
+        ev.moderation_status = "locked"
+        self.db.commit()
+
+        # BTC must be rejected (403) when trying to duplicate an Admin-locked event
+        r_btc = self.client.post(
+            f"/api/btc/events/{ev.id}/duplicate",
+            headers=_auth_header(self.btc_user),
+        )
+        self.assertEqual(r_btc.status_code, 403)
+
+        # Admin is still allowed to duplicate
+        r_adm = self.client.post(
+            f"/api/btc/events/{ev.id}/duplicate",
+            headers=_auth_header(self.admin_user),
+        )
+        self.assertEqual(r_adm.status_code, 200)
+        cloned_id = (r_adm.json().get("data") or {}).get("event_id")
+        if cloned_id:
+            self.created_event_ids.append(cloned_id)
+
+    def test_student_cancel_registration_rejects_locked_event(self):
+        ev = self._create_temp_event(status_val="upcoming", start_offset_hours=24)
+        self.db.add(
+            EventRegistration(
+                event_id=ev.id,
+                user_id=self.student_user.id,
+                status="registered",
+                registered_at=vn_now(),
+            )
+        )
+        ev.moderation_status = "locked"
+        self.db.commit()
+
+        r_cancel = self.client.delete(
+            f"/api/events/{ev.id}/register",
+            headers=_auth_header(self.student_user),
+        )
+        self.assertEqual(r_cancel.status_code, 400)
+
+    def test_r2_makeup_reason_over_2000_chars_rejected(self):
+        ev = self._create_temp_event(status_val="ended", start_offset_hours=-3)
+        jpeg_bytes = _make_jpeg_with_exif_and_trailing_bytes()
+        r = self.client.post(
+            "/api/makeup/submit",
+            headers=_auth_header(self.student_user),
+            data={
+                "event_id": ev.id,
+                "check_type": "CHECKIN",
+                "reason": "A" * 2001,
+            },
+            files=[("evidences", ("evidence.jpg", jpeg_bytes, "image/jpeg"))],
+        )
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("2000", r.json().get("detail", ""))
+
+    def test_r2_attendance_extreme_gps_distance_and_accuracy_persists_without_overflow(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app.models.models import AttendanceChallenge
+        from app.routers import attendance as att_router
+
+        ev = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev.latitude = 20.9806
+        ev.longitude = 105.7962
+        ev.attendance_mode = "gps_only"
+        self.db.add(
+            EventRegistration(
+                event_id=ev.id,
+                user_id=self.student_user.id,
+                status="registered",
+                registered_at=vn_now(),
+            )
+        )
+        nonce = f"r2nonce_{self.tag}"
+        self.db.add(
+            AttendanceChallenge(
+                nonce=nonce,
+                event_id=ev.id,
+                user_id=self.student_user.id,
+                check_type="CHECKIN",
+                direction="LEFT",
+                qr_verified=False,
+                attempt_count=2,
+                expires_at=vn_now() + timedelta(seconds=60),
+                created_at=vn_now(),
+            )
+        )
+        self.db.commit()
+
+        # Distinct valid JPEG frames so anti-replay check passes
+        img1 = Image.new("RGB", (64, 64), color=(10, 40, 200))
+        buf1 = io.BytesIO()
+        img1.save(buf1, format="JPEG")
+        img2 = Image.new("RGB", (64, 64), color=(210, 50, 20))
+        buf2 = io.BytesIO()
+        img2.save(buf2, format="JPEG")
+
+        fake_outcome = SimpleNamespace(
+            action="VALID",
+            face_valid=True,
+            liveness_passed=True,
+            match_percent=92.5,
+            raw_cosine=0.72,
+            liveness_score=0.95,
+            fas_score=0.91,
+            reason="OK",
+        )
+
+        with patch.object(att_router, "verify_attendance_faces_onnx", return_value=fake_outcome):
+            r = self.client.post(
+                "/api/attendance/verify",
+                headers={
+                    **_auth_header(self.student_user),
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) Mobile",
+                },
+                data={
+                    "event_id": ev.id,
+                    "check_type": "CHECKIN",
+                    "session_nonce": nonce,
+                    "user_latitude": "-20.9806",
+                    "user_longitude": "-74.2038",
+                    "gps_accuracy": "999999999.5",
+                },
+                files=[
+                    ("face_image", ("f1.jpg", buf1.getvalue(), "image/jpeg")),
+                    ("face_image_2", ("f2.jpg", buf2.getvalue(), "image/jpeg")),
+                ],
+            )
+
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        if body.get("captured_image_url"):
+            self.created_upload_urls.append(body["captured_image_url"])
+        if body.get("frame2_image_url"):
+            self.created_upload_urls.append(body["frame2_image_url"])
+
+        self.assertEqual(body["validation_status"], "INVALID")
+        self.assertGreater(float(body["distance_meters"]), 10_000_000.0)
+        self.assertEqual(float(body["gps_accuracy"]), 999999.99)
+
+        self.db.rollback()
+        persisted = (
+            self.db.query(Attendance)
+            .filter(Attendance.event_id == ev.id, Attendance.user_id == self.student_user.id)
+            .first()
+        )
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted.validation_status, "INVALID")
+        self.assertGreater(float(persisted.distance_meters), 10_000_000.0)
+        self.assertEqual(float(persisted.gps_accuracy), 999999.99)
+
+    def test_r2_is_jti_revoked_reuses_passed_db_session(self):
+        from datetime import timezone
+        from unittest.mock import patch
+        from app.models.models import RevokedToken
+        from app.services.rate_limiter import is_jti_revoked
+
+        test_jti = f"r2_jti_{self.tag}"
+        exp_dt = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=10)
+        self.db.add(RevokedToken(jti=test_jti, expires_at=exp_dt))
+        self.db.commit()
+        token_denylist.clear()
+
+        try:
+            with patch(
+                "app.core.database.SessionLocal",
+                side_effect=AssertionError("SessionLocal must not be opened when db is passed"),
+            ):
+                self.assertTrue(is_jti_revoked(test_jti, db=self.db))
+        finally:
+            token_denylist.clear()
+            self.db.query(RevokedToken).filter(RevokedToken.jti == test_jti).delete(synchronize_session=False)
+            self.db.commit()
+
+    def test_r2_admin_update_user_rejects_self_password_change(self):
+        r = self.client.put(
+            f"/api/admin/users/{self.admin_user.id}",
+            headers=_auth_header(self.admin_user),
+            json={"password": "NewAdminPass@2026"},
+        )
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("/auth/change-password", r.json().get("detail", ""))
+        self.assertEqual(
+            r.headers.get("permissions-policy"),
+            "camera=(self), geolocation=(self), microphone=()",
+        )
+
+    def test_r2_system_config_service_handles_inf_and_nan_safely(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from app.services.system_config_service import get_runtime_config
+
+        fake_rows = [
+            SimpleNamespace(config_key="face_threshold_percent", config_value="inf"),
+            SimpleNamespace(config_key="default_radius", config_value="nan"),
+            SimpleNamespace(config_key="max_gps_acc", config_value="-inf"),
+            SimpleNamespace(config_key="checkin_window_before", config_value="1e500"),
+            SimpleNamespace(config_key="hk1_start_month", config_value="nan"),
+        ]
+        mock_db = MagicMock()
+        mock_db.query.return_value.all.return_value = fake_rows
+
+        cfg = get_runtime_config(mock_db)
+        self.assertGreaterEqual(cfg["face_threshold_percent"], 50.0)
+        self.assertLessEqual(cfg["face_threshold_percent"], 60.0)
+        self.assertGreaterEqual(cfg["default_radius"], 20)
+        self.assertLessEqual(cfg["default_radius"], 500)
+        self.assertEqual(cfg["max_gps_acc"], 100.0)
+        self.assertGreaterEqual(cfg["checkin_window_before"], 5)
+        self.assertEqual(cfg["hk1_start_month"], 8)
+
+    def test_r3_token_denylist_fail_closed_and_bounded_cache_on_db_hit(self):
+        from datetime import timezone
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from app.services.rate_limiter import TokenDenylist
+
+        dl = TokenDenylist(max_entries=500)
+
+        # 1. Fail-closed on DB error (must treat token as revoked and NOT pollute cache)
+        broken_db = MagicMock()
+        broken_db.query.side_effect = RuntimeError("MySQL connection lost")
+        self.assertTrue(dl._check_db_revoked("jti_db_err", db=broken_db))
+        self.assertTrue(dl.is_revoked("jti_db_err", db=broken_db))
+        self.assertNotIn("jti_db_err", dl._revoked)
+
+        # 2. Bounded RAM cache on DB hit (never exceeds max_entries)
+        future_exp = time.time() + 3600.0
+        for i in range(dl.max_entries):
+            dl._revoked[f"seed_jti_{i}"] = future_exp
+        self.assertEqual(len(dl._revoked), dl.max_entries)
+
+        hit_row = SimpleNamespace(
+            expires_at=datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=30)
+        )
+        hit_db = MagicMock()
+        hit_db.query.return_value.filter.return_value.first.return_value = hit_row
+
+        self.assertTrue(dl.is_revoked("jti_from_db_hit", db=hit_db))
+        self.assertIn("jti_from_db_hit", dl._revoked)
+        self.assertLessEqual(len(dl._revoked), dl.max_entries)
+
+    def test_r3_attendance_frame2_columns_and_cross_event_replay_blocked(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app.models.models import AttendanceChallenge
+        from app.routers import attendance as att_router
+
+        self.assertTrue(hasattr(Attendance, "frame2_sha256"))
+        self.assertTrue(hasattr(Attendance, "frame2_phash"))
+
+        def _make_patterned_jpeg(seed_mode: int) -> bytes:
+            img = Image.new("RGB", (64, 64))
+            px = img.load()
+            for y in range(64):
+                for x in range(64):
+                    if seed_mode == 1:
+                        v = (x * 4) % 256
+                        px[x, y] = (v, (y * 4) % 256, (x + y) * 2 % 256)
+                    elif seed_mode == 2:
+                        v = 255 if ((x // 8) + (y // 8)) % 2 == 0 else 20
+                        px[x, y] = (v, 255 - v, (x * 3) % 256)
+                    else:
+                        v = 250 if (x < 32 and y >= 32) or (x >= 32 and y < 32) else 15
+                        px[x, y] = ((y * 4) % 256, v, 255 - (x * 4) % 256)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=92)
+            return buf.getvalue()
+
+        f1_bytes = _make_patterned_jpeg(1)
+        f2_bytes = _make_patterned_jpeg(2)
+        f3_bytes = _make_patterned_jpeg(3)
+
+        ev1 = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev2 = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        for ev in (ev1, ev2):
+            ev.latitude = 20.9806
+            ev.longitude = 105.7962
+            ev.attendance_mode = "gps_only"
+            self.db.add(
+                EventRegistration(
+                    event_id=ev.id,
+                    user_id=self.student_user.id,
+                    status="registered",
+                    registered_at=vn_now(),
+                )
+            )
+
+        nonce1 = f"r3n1_{self.tag}"
+        nonce2 = f"r3n2_{self.tag}"
+        for nonce, ev in ((nonce1, ev1), (nonce2, ev2)):
+            self.db.add(
+                AttendanceChallenge(
+                    nonce=nonce,
+                    event_id=ev.id,
+                    user_id=self.student_user.id,
+                    check_type="CHECKIN",
+                    direction="LEFT",
+                    qr_verified=False,
+                    attempt_count=0,
+                    expires_at=vn_now() + timedelta(seconds=60),
+                    created_at=vn_now(),
+                )
+            )
+        self.db.commit()
+
+        fake_outcome = SimpleNamespace(
+            action="VALID",
+            face_valid=True,
+            liveness_passed=True,
+            match_percent=93.0,
+            raw_cosine=0.74,
+            liveness_score=0.96,
+            fas_score=0.92,
+            reason="OK",
+        )
+        headers = {
+            **_auth_header(self.student_user),
+            "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) Mobile",
+        }
+
+        with patch.object(att_router, "verify_attendance_faces_onnx", return_value=fake_outcome):
+            r1 = self.client.post(
+                "/api/attendance/verify",
+                headers=headers,
+                data={
+                    "event_id": ev1.id,
+                    "check_type": "CHECKIN",
+                    "session_nonce": nonce1,
+                    "user_latitude": "20.9806",
+                    "user_longitude": "105.7962",
+                    "gps_accuracy": "10.0",
+                },
+                files=[
+                    ("face_image", ("f1.jpg", f1_bytes, "image/jpeg")),
+                    ("face_image_2", ("f2.jpg", f2_bytes, "image/jpeg")),
+                ],
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+            b1 = r1.json()
+            if b1.get("captured_image_url"):
+                self.created_upload_urls.append(b1["captured_image_url"])
+            if b1.get("frame2_image_url"):
+                self.created_upload_urls.append(b1["frame2_image_url"])
+            self.assertEqual(b1["validation_status"], "VALID")
+
+            self.db.rollback()
+            att1 = (
+                self.db.query(Attendance)
+                .filter(Attendance.event_id == ev1.id, Attendance.user_id == self.student_user.id)
+                .first()
+            )
+            self.assertIsNotNone(att1)
+            self.assertTrue(att1.frame2_sha256)
+            self.assertTrue(att1.frame2_phash)
+
+            # Reuse Frame 2 (f2_bytes) with a brand new Frame 1 (f3_bytes) on a different event
+            r2 = self.client.post(
+                "/api/attendance/verify",
+                headers=headers,
+                data={
+                    "event_id": ev2.id,
+                    "check_type": "CHECKIN",
+                    "session_nonce": nonce2,
+                    "user_latitude": "20.9806",
+                    "user_longitude": "105.7962",
+                    "gps_accuracy": "10.0",
+                },
+                files=[
+                    ("face_image", ("f3.jpg", f3_bytes, "image/jpeg")),
+                    ("face_image_2", ("f2_reused.jpg", f2_bytes, "image/jpeg")),
+                ],
+            )
+            self.assertEqual(r2.status_code, 200, r2.text)
+            b2 = r2.json()
+            if b2.get("captured_image_url"):
+                self.created_upload_urls.append(b2["captured_image_url"])
+            if b2.get("frame2_image_url"):
+                self.created_upload_urls.append(b2["frame2_image_url"])
+            self.assertEqual(b2["validation_status"], "INVALID")
+            self.assertFalse(b2["is_valid"])
+            self.assertIn("trùng lặp", b2.get("message", ""))
+
+    def test_r3_makeup_duplicate_evidence_check_does_not_lock_cross_user_rows(self):
+        import inspect
+        from unittest.mock import MagicMock
+        from app.routers.makeup import _check_duplicate_evidence_hashes
+
+        sig = inspect.signature(_check_duplicate_evidence_hashes)
+        self.assertNotIn("for_update", sig.parameters)
+
+        mock_db = MagicMock()
+        mock_query = mock_db.query.return_value
+        mock_joined = mock_query.join.return_value
+        mock_filtered = mock_joined.filter.return_value
+        mock_filtered.first.return_value = None
+        mock_filtered.all.return_value = []
+        mock_filtered.with_for_update.side_effect = AssertionError(
+            "Cross-user FOR UPDATE must not be called in _check_duplicate_evidence_hashes"
+        )
+
+        _check_duplicate_evidence_hashes(mock_db, "ev_test", "user_1", {"a" * 64})
+        mock_filtered.with_for_update.assert_not_called()
+
+    def test_r4_compute_yaw_ratio_invariant_to_2d_inplane_tilt(self):
+        import math
+        import numpy as np
+        from app.services.face_ai import compute_yaw_ratio
+
+        kps_frontal = np.array(
+            [
+                [100.0, 100.0],  # left eye
+                [200.0, 100.0],  # right eye
+                [150.0, 145.0],  # nose
+                [115.0, 185.0],  # left mouth
+                [185.0, 185.0],  # right mouth
+            ],
+            dtype=np.float32,
+        )
+        yaw_frontal = compute_yaw_ratio(kps_frontal)
+        self.assertAlmostEqual(yaw_frontal, 0.5, places=4)
+
+        pivot = np.array([150.0, 145.0], dtype=np.float32)
+        for deg in (-15.0, 15.0):
+            rad = math.radians(deg)
+            rot = np.array(
+                [[math.cos(rad), -math.sin(rad)], [math.sin(rad), math.cos(rad)]],
+                dtype=np.float32,
+            )
+            kps_tilted = ((kps_frontal - pivot) @ rot.T) + pivot
+            yaw_tilted = compute_yaw_ratio(kps_tilted)
+            self.assertLess(
+                abs(yaw_tilted - yaw_frontal),
+                0.01,
+                f"2D tilt by {deg}° shifted yaw by {abs(yaw_tilted - yaw_frontal):.4f}",
+            )
+
+        # Verify a genuine horizontal head turn still shifts yaw clearly (> 0.065)
+        kps_turned = kps_frontal.copy()
+        kps_turned[2, 0] += 15.0
+        self.assertGreater(compute_yaw_ratio(kps_turned) - yaw_frontal, 0.065)
+
+    def test_r4_schema_sql_includes_revoked_tokens_and_frame2_columns(self):
+        schema_path = os.path.realpath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "database", "schema.sql")
+        )
+        self.assertTrue(os.path.isfile(schema_path), f"Missing schema.sql at {schema_path}")
+        with open(schema_path, "r", encoding="utf-8") as fh:
+            sql_text = fh.read()
+
+        self.assertIn("DROP TABLE IF EXISTS `revoked_tokens`;", sql_text)
+        self.assertIn("CREATE TABLE `revoked_tokens`", sql_text)
+        self.assertIn("`distance_meters` DECIMAL(10, 2)", sql_text)
+        self.assertIn("`frame2_sha256` VARCHAR(64)", sql_text)
+        self.assertIn("`frame2_phash` VARCHAR(16)", sql_text)
+        self.assertIn("INDEX `idx_att_frame2_sha256` (`frame2_sha256`)", sql_text)
+        self.assertIn(
+            "UNIQUE KEY `uk_att_event_user_phase` (`event_id`, `user_id`, `check_type`)",
+            sql_text,
+        )
+
+        for removed_idx in (
+            "`idx_users_username`",
+            "`idx_users_student_code`",
+            "`idx_cat_code`",
+            "`idx_cfg_key`",
+            "`idx_reg_user`",
+            "`idx_att_event_user`",
+            "`idx_login_time`",
+        ):
+            self.assertNotIn(removed_idx, sql_text, f"Redundant index {removed_idx} should be removed")
+
+    def test_r4_admin_update_user_blocks_demoting_btc_with_owned_events(self):
+        ev = self._create_temp_event()
+        admin_headers = _auth_header(self.admin_user)
+
+        # 1. Demoting BTC who owns an event to student must be rejected (HTTP 400)
+        r_demote = self.client.put(
+            f"/api/admin/users/{self.btc_user.id}",
+            headers=admin_headers,
+            json={"role": "student"},
+        )
+        self.assertEqual(r_demote.status_code, 400, r_demote.text)
+
+        # 2. Updating BTC full_name must sync Event.organizer_name
+        new_btc_name = f"CLB Security Updated {self.tag}"
+        r_rename = self.client.put(
+            f"/api/admin/users/{self.btc_user.id}",
+            headers=admin_headers,
+            json={"full_name": new_btc_name},
+        )
+        self.assertEqual(r_rename.status_code, 200, r_rename.text)
+        self.db.rollback()
+        ev_refreshed = self.db.query(Event).filter(Event.id == ev.id).first()
+        self.assertEqual(ev_refreshed.organizer_name, new_btc_name)
+
+        # 3. Promoting a student with active registration to BTC clears registration, syncs seats, and clears academic fields
+        stu_row = self.db.query(User).filter(User.id == self.student_user.id).first()
+        stu_row.class_name = "AT20A"
+        stu_row.cohort = "AT20"
+        stu_row.faculty = "An toàn thông tin"
+        reg = EventRegistration(event_id=ev.id, user_id=stu_row.id, status="registered")
+        self.db.add(reg)
+        ev_refreshed.current_seats = 1
+        self.db.commit()
+
+        r_promote = self.client.put(
+            f"/api/admin/users/{stu_row.id}",
+            headers=admin_headers,
+            json={"role": "btc"},
+        )
+        self.assertEqual(r_promote.status_code, 200, r_promote.text)
+        self.db.rollback()
+        remaining_reg = (
+            self.db.query(EventRegistration)
+            .filter(EventRegistration.event_id == ev.id, EventRegistration.user_id == stu_row.id)
+            .first()
+        )
+        self.assertIsNone(remaining_reg)
+        ev_after = self.db.query(Event).filter(Event.id == ev.id).first()
+        self.assertEqual(ev_after.current_seats, 0)
+        stu_after = self.db.query(User).filter(User.id == stu_row.id).first()
+        self.assertEqual(stu_after.role, "btc")
+        self.assertIsNone(stu_after.class_name)
+        self.assertIsNone(stu_after.cohort)
+        self.assertIsNone(stu_after.faculty)
+
+    # ------------------------------------------------------------------
+    # Track 2 Regression Tests: Agendas DoS, Makeup AC-05, Forensic Immutability,
+    # Role Transition Cleanup & Role-Scoped Direct Notifications
+    # ------------------------------------------------------------------
+    def test_t2_agendas_max_length_and_order_index_validation(self):
+        btc_headers = _auth_header(self.btc_user)
+        stu_headers = _auth_header(self.student_user)
+        cat = self._create_temp_category(is_active=True)
+        self.db.commit()
+
+        now = vn_now()
+        too_many_agendas = [
+            {"time_slot": f"08:{i:02d}", "title": f"Mục {i}", "order_index": i}
+            for i in range(51)
+        ]
+        base_payload = {
+            "title": f"Agenda Cap Test {self.tag}",
+            "category_id": cat.id,
+            "location_name": "Hội trường KMA",
+            "latitude": 20.9808,
+            "longitude": 105.7962,
+            "radius_meters": 100,
+            "start_time": (now + timedelta(hours=3)).isoformat(),
+            "end_time": (now + timedelta(hours=5)).isoformat(),
+            "registration_deadline": (now + timedelta(hours=2)).isoformat(),
+            "drl_points": 5,
+            "max_seats": 30,
+            "attendance_mode": "kiosk_qr",
+            "agendas": too_many_agendas,
+        }
+        r_create = self.client.post("/api/btc/events", headers=btc_headers, json=base_payload)
+        self.assertEqual(r_create.status_code, 422, r_create.text)
+
+        bad_order_payload = {
+            **base_payload,
+            "agendas": [{"time_slot": "08:00", "title": "Bad Index", "order_index": 1001}],
+        }
+        r_bad_idx = self.client.post("/api/btc/events", headers=btc_headers, json=bad_order_payload)
+        self.assertEqual(r_bad_idx.status_code, 422, r_bad_idx.text)
+
+        ev = self._create_temp_event(status_val="upcoming", start_offset_hours=4)
+        self.db.add(EventAgenda(event_id=ev.id, time_slot="08:00", title="Khai mạc", order_index=1))
+        self.db.commit()
+
+        r_update = self.client.put(
+            f"/api/btc/events/{ev.id}",
+            headers=btc_headers,
+            json={"agendas": too_many_agendas},
+        )
+        self.assertEqual(r_update.status_code, 422, r_update.text)
+
+        # GET /api/events omits agendas while GET /api/events/{id} includes them
+        r_list = self.client.get("/api/events", headers=stu_headers)
+        self.assertEqual(r_list.status_code, 200)
+        listed = next((item for item in r_list.json() if item["id"] == ev.id), None)
+        self.assertIsNotNone(listed)
+        self.assertEqual(listed["agendas"], [])
+
+        r_detail = self.client.get(f"/api/events/{ev.id}", headers=stu_headers)
+        self.assertEqual(r_detail.status_code, 200)
+        self.assertEqual(len(r_detail.json()["agendas"]), 1)
+
+    def test_t2_evaluate_makeup_window_blocks_during_checkout_and_opens_after(self):
+        from app.services.time_engine import evaluate_makeup_window
+
+        end_time = datetime(2026, 6, 1, 10, 0, 0)
+
+        # At exact end_time -> event not ended yet
+        res_at_end = evaluate_makeup_window(end_time, now=end_time, allowed_hours_after_end=24, checkout_window_after=30)
+        self.assertFalse(res_at_end["allowed"])
+        self.assertEqual(res_at_end["code"], "EVENT_NOT_ENDED")
+
+        # Inside (end_time, end_time + 30m] -> blocked during direct check-out window
+        for mins in (1, 15, 30):
+            res_during = evaluate_makeup_window(
+                end_time,
+                now=end_time + timedelta(minutes=mins),
+                allowed_hours_after_end=24,
+                checkout_window_after=30,
+            )
+            self.assertFalse(res_during["allowed"], f"Should block at +{mins}m")
+            self.assertEqual(res_during["code"], "CHECKOUT_WINDOW_ACTIVE")
+
+        # Strictly after checkout_close (+30m 1s / +31m) -> allowed
+        res_open = evaluate_makeup_window(
+            end_time,
+            now=end_time + timedelta(minutes=30, seconds=1),
+            allowed_hours_after_end=24,
+            checkout_window_after=30,
+        )
+        self.assertTrue(res_open["allowed"])
+        self.assertEqual(res_open["code"], "OPEN_WITHIN_WINDOW")
+
+        # Custom checkout_window_after=45
+        res_custom_block = evaluate_makeup_window(
+            end_time,
+            now=end_time + timedelta(minutes=45),
+            allowed_hours_after_end=24,
+            checkout_window_after=45,
+        )
+        self.assertFalse(res_custom_block["allowed"])
+        res_custom_open = evaluate_makeup_window(
+            end_time,
+            now=end_time + timedelta(minutes=46),
+            allowed_hours_after_end=24,
+            checkout_window_after=45,
+        )
+        self.assertTrue(res_custom_open["allowed"])
+
+        # AC-05: Approving makeup must NOT overwrite a live PENDING_REVIEW Attendance row (409)
+        ev = self._create_temp_event(status_val="ended", start_offset_hours=-4)
+        self.db.add(EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"))
+        self.db.add(
+            Attendance(
+                event_id=ev.id,
+                user_id=self.student_user.id,
+                check_type="CHECKIN",
+                is_valid=False,
+                validation_status="PENDING_REVIEW",
+                note="Đang chờ duyệt trực tiếp",
+            )
+        )
+        mk = MakeupRequest(
+            event_id=ev.id,
+            user_id=self.student_user.id,
+            check_type="CHECKIN",
+            reason="Xin duyệt bù kiểm thử AC-05",
+            status="PENDING_REVIEW",
+        )
+        self.db.add(mk)
+        self.db.commit()
+        self.db.refresh(mk)
+
+        r_review = self.client.post(
+            f"/api/btc/makeup/{mk.id}/review",
+            headers=_auth_header(self.btc_user),
+            json={"status": "APPROVED", "review_note": "Thử ghi đè"},
+        )
+        self.assertEqual(r_review.status_code, 409, r_review.text)
+
+    def test_t2_btc_reject_attendance_blocks_mutating_invalid_row(self):
+        btc_headers = _auth_header(self.btc_user)
+        admin_headers = _auth_header(self.admin_user)
+        ev = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        self.db.add(EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"))
+        att = Attendance(
+            event_id=ev.id,
+            user_id=self.student_user.id,
+            check_type="CHECKIN",
+            is_valid=False,
+            validation_status="INVALID",
+            note="Phát hiện phát lại ảnh xác thực",
+        )
+        self.db.add(att)
+        self.db.commit()
+        self.db.refresh(att)
+
+        r_btc_reject = self.client.post(
+            f"/api/btc/attendance/{att.id}/reject",
+            headers=btc_headers,
+            json={"reason": "Cố tình ghi đè INVALID"},
+        )
+        self.assertEqual(r_btc_reject.status_code, 409, r_btc_reject.text)
+
+        r_admin_reject = self.client.post(
+            f"/api/btc/attendance/{att.id}/reject",
+            headers=admin_headers,
+            json={"reason": "Cố tình ghi đè INVALID"},
+        )
+        self.assertEqual(r_admin_reject.status_code, 409, r_admin_reject.text)
+
+        r_bulk_reject = self.client.post(
+            "/api/btc/attendance/bulk-review",
+            headers=btc_headers,
+            json={"attendance_ids": [att.id], "action": "reject", "reason": "Bulk reject INVALID"},
+        )
+        self.assertEqual(r_bulk_reject.status_code, 200, r_bulk_reject.text)
+        self.assertEqual(r_bulk_reject.json()["succeeded_count"], 0)
+        self.assertEqual(r_bulk_reject.json()["skipped_count"], 1)
+
+        self.db.rollback()
+        persisted = self.db.query(Attendance).filter(Attendance.id == att.id).first()
+        self.assertEqual(persisted.validation_status, "INVALID")
+
+    def test_t2_student_promotion_sets_reviewer_id_and_preserves_ended_registration(self):
+        admin_headers = _auth_header(self.admin_user)
+
+        # Past event whose persisted DB status is still 'upcoming' (effective status == 'ended')
+        ended_ev = self._create_temp_event(status_val="upcoming", start_offset_hours=-5)
+        upcoming_ev = self._create_temp_event(status_val="upcoming", start_offset_hours=5)
+
+        self.db.add(EventRegistration(event_id=ended_ev.id, user_id=self.student_user.id, status="registered"))
+        self.db.add(EventRegistration(event_id=upcoming_ev.id, user_id=self.student_user.id, status="registered"))
+        ended_ev.current_seats = 1
+        upcoming_ev.current_seats = 1
+
+        mk = MakeupRequest(
+            event_id=ended_ev.id,
+            user_id=self.student_user.id,
+            check_type="CHECKIN",
+            reason="Đơn bù chờ duyệt trước khi thăng cấp BTC",
+            status="PENDING_REVIEW",
+        )
+        self.db.add(mk)
+        self.db.commit()
+        self.db.refresh(mk)
+
+        # Promote student -> btc while also passing student_code (must still be cleared to None)
+        r_promote = self.client.put(
+            f"/api/admin/users/{self.student_user.id}",
+            headers=admin_headers,
+            json={"role": "btc", "student_code": self.student_user.student_code},
+        )
+        self.assertEqual(r_promote.status_code, 200, r_promote.text)
+
+        self.db.rollback()
+        mk_after = self.db.query(MakeupRequest).filter(MakeupRequest.id == mk.id).first()
+        self.assertEqual(mk_after.status, "REJECTED")
+        self.assertEqual(mk_after.reviewer_id, self.admin_user.id)
+        self.assertIsNotNone(mk_after.reviewed_at)
+
+        ended_reg = (
+            self.db.query(EventRegistration)
+            .filter(EventRegistration.event_id == ended_ev.id, EventRegistration.user_id == self.student_user.id)
+            .first()
+        )
+        upcoming_reg = (
+            self.db.query(EventRegistration)
+            .filter(EventRegistration.event_id == upcoming_ev.id, EventRegistration.user_id == self.student_user.id)
+            .first()
+        )
+        self.assertIsNotNone(ended_reg, "Ended event registration must be preserved on promotion")
+        self.assertIsNone(upcoming_reg, "Upcoming event registration must be removed on promotion")
+
+        upcoming_ev_after = self.db.query(Event).filter(Event.id == upcoming_ev.id).first()
+        self.assertEqual(upcoming_ev_after.current_seats, 0)
+
+        user_after = self.db.query(User).filter(User.id == self.student_user.id).first()
+        self.assertEqual(user_after.role, "btc")
+        self.assertIsNone(user_after.student_code)
+
+    def test_t2_demoted_student_does_not_see_former_btc_direct_notifications(self):
+        admin_headers = _auth_header(self.admin_user)
+        # Long username (>20 chars) also verifies candidate_sc length guard on btc -> student demotion
+        long_btc_username = f"btc_demote_long_user_{self.tag}"
+        btc_temp = self._create_temp_user(
+            "btc",
+            long_btc_username,
+            get_password_hash(self.pw_plain),
+        )
+        self.db.flush()
+
+        btc_direct = Notification(
+            user_id=btc_temp.id,
+            target_role="btc",
+            title="Thông báo riêng dành cho BTC",
+            content="Chỉ hiển thị khi tài khoản còn là BTC.",
+            type="warning",
+            link="/btc/attendance",
+            created_at=vn_now(),
+        )
+        all_direct = Notification(
+            user_id=btc_temp.id,
+            target_role="all",
+            title="Thông báo chung hệ thống",
+            content="Hiển thị cho mọi vai trò của tài khoản.",
+            type="info",
+            link="/",
+            created_at=vn_now(),
+        )
+        self.db.add_all([btc_direct, all_direct])
+        self.db.commit()
+        self.db.refresh(btc_direct)
+        self.db.refresh(all_direct)
+
+        r_as_btc = self.client.get("/api/notifications", headers=_auth_header(btc_temp))
+        self.assertEqual(r_as_btc.status_code, 200, r_as_btc.text)
+        btc_ids = [item["id"] for item in r_as_btc.json()]
+        self.assertIn(btc_direct.id, btc_ids)
+        self.assertIn(all_direct.id, btc_ids)
+
+        r_demote = self.client.put(
+            f"/api/admin/users/{btc_temp.id}",
+            headers=admin_headers,
+            json={"role": "student"},
+        )
+        self.assertEqual(r_demote.status_code, 200, r_demote.text)
+
+        self.db.rollback()
+        demoted_user = self.db.query(User).filter(User.id == btc_temp.id).first()
+        self.assertEqual(demoted_user.role, "student")
+        self.assertIsNone(demoted_user.student_code)
+
+        r_as_student = self.client.get("/api/notifications", headers=_auth_header(demoted_user))
+        self.assertEqual(r_as_student.status_code, 200, r_as_student.text)
+        stu_ids = [item["id"] for item in r_as_student.json()]
+        self.assertNotIn(btc_direct.id, stu_ids)
+        self.assertIn(all_direct.id, stu_ids)
+
+    # ------------------------------------------------------------------
+    # T3: Track A Backend Security, Validation & Organizer Notification Regressions
+    # ------------------------------------------------------------------
+    def test_t3_validation_422_handles_non_utf8_bytes_and_never_echoes_password(self):
+        # 1. Non-UTF-8 raw bytes must return clean 422 JSON (never HTTP 500) with no 'input' field
+        r_bin = self.client.post(
+            "/api/auth/login",
+            content=b"\xff\xfe\x80\x81invalid-json-payload",
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(r_bin.status_code, 422, r_bin.text)
+        self.assertEqual(r_bin.headers.get("cache-control"), "no-store")
+        for err in r_bin.json().get("detail", []):
+            self.assertNotIn("input", err)
+
+        # 2. Content-Type: text/plain carrying a password must NEVER echo raw body in 422 response
+        secret_pw = f"UltraSecretPlainPw_{self.tag}_999"
+        r_plain = self.client.post(
+            "/api/auth/login",
+            content=f'{{"username":"admin","password":"{secret_pw}"}}'.encode("utf-8"),
+            headers={"Content-Type": "text/plain"},
+        )
+        self.assertEqual(r_plain.status_code, 422, r_plain.text)
+        self.assertNotIn(secret_pw, r_plain.text)
+        for err in r_plain.json().get("detail", []):
+            self.assertNotIn("input", err)
+
+        # 3. Custom Pydantic validator Exception in ctx is cleanly stringified (422, no 500, no password echo)
+        too_long_pw = ("MậtKhẩuSiêuDài_" + self.tag) * 6  # >72 UTF-8 bytes
+        r_pw = self.client.post(
+            "/api/auth/change-password",
+            headers=_auth_header(self.student_user),
+            json={"old_password": self.pw_plain, "new_password": too_long_pw},
+        )
+        self.assertEqual(r_pw.status_code, 422, r_pw.text)
+        self.assertNotIn(too_long_pw, r_pw.text)
+        self.assertNotIn(self.pw_plain, r_pw.text)
+        for err in r_pw.json().get("detail", []):
+            self.assertNotIn("input", err)
+
+        # 4. SecurityAndSizeGuardMiddleware returns 403 (not 401/413) for must_change_password >64KB elevated upload
+        gated_student = self._create_temp_user(
+            "student",
+            f"stu_mcp_{self.tag}",
+            get_password_hash(self.pw_plain),
+            student_code=f"MC{self.tag.upper()[:6]}",
+            must_change_password=True,
+        )
+        self.db.commit()
+        r_mcp = self.client.post(
+            "/api/makeup/submit",
+            headers={**_auth_header(gated_student), "Content-Type": "application/octet-stream"},
+            content=b"A" * (70 * 1024),
+        )
+        self.assertEqual(r_mcp.status_code, 403, r_mcp.text)
+
+    def test_t3_system_config_rejects_impossible_makeup_window(self):
+        admin_headers = _auth_header(self.admin_user)
+        base_payload = {
+            "face_threshold_percent": 55.0,
+            "default_radius": 50,
+            "max_gps_acc": 100.0,
+            "checkin_window_before": 30,
+            "checkin_window_after": 30,
+            "checkout_window_before": 30,
+            "hk1_start_month": 8,
+            "hk1_end_month": 12,
+        }
+
+        # Equal boundary (60 min == 1 hour * 60 -> 0-second makeup window) must be rejected with 422
+        r_eq = self.client.put(
+            "/api/admin/system-config",
+            headers=admin_headers,
+            json={**base_payload, "checkout_window_after": 60, "makeup_hours_after_end": 1},
+        )
+        self.assertEqual(r_eq.status_code, 422, r_eq.text)
+        for err in r_eq.json().get("detail", []):
+            self.assertNotIn("input", err)
+
+        # Exceeding boundary (120 min > 1 hour * 60) must also be rejected with 422
+        r_gt = self.client.put(
+            "/api/admin/system-config",
+            headers=admin_headers,
+            json={**base_payload, "checkout_window_after": 120, "makeup_hours_after_end": 1},
+        )
+        self.assertEqual(r_gt.status_code, 422, r_gt.text)
+
+        # Strictly smaller (59 min < 1 hour * 60) satisfies the schema invariant
+        from app.schemas.schemas import SystemConfigUpdate
+
+        valid_cfg = SystemConfigUpdate(**base_payload, checkout_window_after=59, makeup_hours_after_end=1)
+        self.assertEqual(valid_cfg.checkout_window_after, 59)
+        self.assertEqual(valid_cfg.makeup_hours_after_end, 1)
+
+    def test_t3_admin_organizer_receives_direct_makeup_notification(self):
+        from app.models.models import MakeupEvidence
+
+        # Create an event organized directly by Admin that ended 3 hours ago (inside makeup window)
+        now = vn_now()
+        ev = self._create_temp_event(status_val="ended", start_offset_hours=-5)
+        ev.organizer_id = self.admin_user.id
+        ev.organizer_name = self.admin_user.full_name
+        ev.start_time = now - timedelta(hours=5)
+        ev.end_time = now - timedelta(hours=3)
+        ev.registration_deadline = now - timedelta(hours=6)
+        self.db.add(
+            EventRegistration(
+                event_id=ev.id,
+                user_id=self.student_user.id,
+                status="registered",
+            )
+        )
+        ev.current_seats = 1
+        self.db.commit()
+
+        jpeg_bytes = _make_jpeg_with_exif_and_trailing_bytes()
+        r_submit = self.client.post(
+            "/api/makeup/submit",
+            headers=_auth_header(self.student_user),
+            data={
+                "event_id": ev.id,
+                "check_type": "CHECKIN",
+                "reason": "Sinh viên gặp sự cố điện thoại khi check-in sự kiện do Admin tổ chức.",
+            },
+            files=[("evidences", ("proof_admin_ev.jpg", jpeg_bytes, "image/jpeg"))],
+        )
+        self.assertEqual(r_submit.status_code, 200, r_submit.text)
+
+        # Track uploaded evidence for clean disk removal in tearDown
+        self.db.rollback()
+        ev_rows = (
+            self.db.query(MakeupEvidence.image_url)
+            .join(MakeupRequest, MakeupEvidence.makeup_request_id == MakeupRequest.id)
+            .filter(MakeupRequest.event_id == ev.id)
+            .all()
+        )
+        for (img_url,) in ev_rows:
+            self.created_upload_urls.append(img_url)
+
+        # Verify direct organizer notification uses target_role='all'
+        org_notif = (
+            self.db.query(Notification)
+            .filter(
+                Notification.user_id == self.admin_user.id,
+                Notification.link == f"/btc/attendance?eventId={ev.id}",
+            )
+            .order_by(Notification.id.desc())
+            .first()
+        )
+        self.assertIsNotNone(org_notif)
+        self.assertEqual(org_notif.target_role, "all")
+
+        # Also verify legacy direct 'btc' organizer notifications are visible to Admin
+        legacy_btc_notif = Notification(
+            user_id=self.admin_user.id,
+            target_role="btc",
+            title="Cảnh báo tổ chức cũ (legacy btc)",
+            content=f"Thông báo tổ chức cho sự kiện {ev.id}.",
+            type="warning",
+            link=f"/btc/events",
+            created_at=vn_now(),
+        )
+        self.db.add(legacy_btc_notif)
+        self.db.commit()
+        self.db.refresh(legacy_btc_notif)
+
+        admin_headers = _auth_header(self.admin_user)
+        r_inbox = self.client.get("/api/notifications", headers=admin_headers)
+        self.assertEqual(r_inbox.status_code, 200, r_inbox.text)
+        inbox_ids = [item["id"] for item in r_inbox.json()]
+        self.assertIn(org_notif.id, inbox_ids)
+        self.assertIn(legacy_btc_notif.id, inbox_ids)
+
+        # Verify mark-all-read covers both 'all' and legacy 'btc' direct notifications for Admin
+        r_read_all = self.client.post("/api/notifications/read-all", headers=admin_headers)
+        self.assertEqual(r_read_all.status_code, 200, r_read_all.text)
+        self.db.rollback()
+        refreshed_legacy = self.db.query(Notification).filter(Notification.id == legacy_btc_notif.id).first()
+        self.assertTrue(bool(refreshed_legacy.is_read))
+
+    def test_p1_reviews_for_update_never_joins_users_and_normalizes_whitespace_reasons(self):
+        import re
+        from sqlalchemy import event as sa_event
+        from app.core.database import engine
+
+        ev = self._create_temp_event(status_val="ongoing", start_offset_hours=-1)
+        self.db.add(
+            EventRegistration(
+                event_id=ev.id,
+                user_id=self.student_user.id,
+                status="registered",
+            )
+        )
+        now = vn_now()
+        att_approve = Attendance(
+            event_id=ev.id,
+            user_id=self.student_user.id,
+            check_type="CHECKIN",
+            checked_at=now,
+            gps_valid=True,
+            face_valid=False,
+            liveness_passed=True,
+            is_valid=False,
+            validation_status="PENDING_REVIEW",
+            note="Pending test approve",
+        )
+        att_reject = Attendance(
+            event_id=ev.id,
+            user_id=self.student_user.id,
+            check_type="CHECKOUT",
+            checked_at=now,
+            gps_valid=True,
+            face_valid=False,
+            liveness_passed=True,
+            is_valid=False,
+            validation_status="PENDING_REVIEW",
+            note="Pending test reject",
+        )
+        self.db.add_all([att_approve, att_reject])
+        self.db.flush()
+
+        student2 = self._create_temp_user(
+            "student",
+            f"sv2_{self.tag}",
+            get_password_hash(self.pw_plain),
+            student_code=f"T2{self.tag.upper()[:6]}",
+        )
+        self.db.add(
+            EventRegistration(
+                event_id=ev.id,
+                user_id=student2.id,
+                status="registered",
+            )
+        )
+        mk = MakeupRequest(
+            event_id=ev.id,
+            user_id=student2.id,
+            check_type="CHECKIN",
+            reason="Lỗi mạng lúc check-in.",
+            status="PENDING_REVIEW",
+            submitted_at=now,
+        )
+        self.db.add(mk)
+        self.db.commit()
+
+        executed_sql: list[str] = []
+
+        def _capture_sql(conn, cursor, statement, parameters, context, executemany):
+            executed_sql.append(statement)
+
+        sa_event.listen(engine, "before_cursor_execute", _capture_sql)
+        try:
+            btc_headers = _auth_header(self.btc_user)
+            r_app = self.client.post(f"/api/btc/attendance/{att_approve.id}/approve", headers=btc_headers)
+            self.assertEqual(r_app.status_code, 200, r_app.text)
+
+            r_bulk_rej = self.client.post(
+                "/api/btc/attendance/bulk-review",
+                headers=btc_headers,
+                json={"attendance_ids": [att_reject.id], "action": "reject", "reason": "   "},
+            )
+            self.assertEqual(r_bulk_rej.status_code, 200, r_bulk_rej.text)
+            self.assertEqual(r_bulk_rej.json()["succeeded_count"], 1)
+
+            r_mk = self.client.post(
+                f"/api/btc/makeup/{mk.id}/review",
+                headers=btc_headers,
+                json={"status": "APPROVED", "review_note": "   "},
+            )
+            self.assertEqual(r_mk.status_code, 200, r_mk.text)
+        finally:
+            sa_event.remove(engine, "before_cursor_execute", _capture_sql)
+
+        # Must lock attendances and makeup_requests FOR UPDATE without ever JOINing users under FOR UPDATE
+        for_update_sqls = [s for s in executed_sql if re.search(r"\bFOR\s+UPDATE\b", s, re.I)]
+        self.assertTrue(
+            any("attendances" in s.lower() for s in for_update_sqls),
+            "Expected FOR UPDATE query on attendances",
+        )
+        self.assertTrue(
+            any("makeup_requests" in s.lower() for s in for_update_sqls),
+            "Expected FOR UPDATE query on makeup_requests",
+        )
+        for sql in for_update_sqls:
+            self.assertIsNone(
+                re.search(r"\bJOIN\s+[`\"']?users[`\"']?\b", sql, re.I),
+                f"AB-BA deadlock regression: FOR UPDATE query must not JOIN users: {sql}",
+            )
+
+        # Verify whitespace-only reasons normalize cleanly in audit logs and notifications
+        self.db.rollback()
+        bulk_audit = (
+            self.db.query(AuditLog)
+            .filter(
+                AuditLog.actor_id == self.btc_user.id,
+                AuditLog.action == "Từ chối điểm danh hàng loạt",
+            )
+            .order_by(AuditLog.id.desc())
+            .first()
+        )
+        self.assertIsNotNone(bulk_audit)
+        self.assertFalse(bulk_audit.detail.endswith("| Lý do: "))
+        self.assertIn("Không đủ bằng chứng", bulk_audit.detail)
+
+        mk_notif = (
+            self.db.query(Notification)
+            .filter(Notification.user_id == student2.id, Notification.link == "/student/makeup")
+            .order_by(Notification.id.desc())
+            .first()
+        )
+        self.assertIsNotNone(mk_notif)
+        self.assertFalse(mk_notif.content.endswith(": ."))
+        self.assertIn("PHÊ DUYỆT.", mk_notif.content)
+
+    def test_p1_count_active_registrations_for_update_counts_accurately_under_lock(self):
+        import re
+        from sqlalchemy import event as sa_event
+        from app.core.database import engine
+        from app.services.event_helpers import count_active_registrations
+
+        ev = self._create_temp_event(status_val="upcoming", start_offset_hours=3)
+        student2 = self._create_temp_user(
+            "student",
+            f"sv_cnt_{self.tag}",
+            get_password_hash(self.pw_plain),
+            student_code=f"TC{self.tag.upper()[:6]}",
+        )
+        self.db.add_all(
+            [
+                EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"),
+                EventRegistration(event_id=ev.id, user_id=student2.id, status="cancelled"),
+            ]
+        )
+        self.db.commit()
+
+        locked_sqls: list[str] = []
+
+        def _capture_locked(conn, cursor, statement, parameters, context, executemany):
+            locked_sqls.append(statement)
+
+        sa_event.listen(engine, "before_cursor_execute", _capture_locked)
+        try:
+            locked_count = count_active_registrations(self.db, ev.id, for_update=True)
+            self.db.rollback()
+        finally:
+            sa_event.remove(engine, "before_cursor_execute", _capture_locked)
+
+        unlocked_count = count_active_registrations(self.db, ev.id, for_update=False)
+        self.assertEqual(locked_count, 1)
+        self.assertEqual(unlocked_count, 1)
+        self.assertTrue(
+            any(
+                "event_registrations" in s.lower()
+                and re.search(r"\b(FOR\s+SHARE|LOCK\s+IN\s+SHARE\s+MODE|FOR\s+UPDATE)\b", s, re.I)
+                for s in locked_sqls
+            ),
+            f"Expected locking read on event_registrations when for_update=True, got: {locked_sqls}",
+        )
+
+    def test_p1_btc_update_event_rejects_non_owner_before_for_update_lock(self):
+        import re
+        from sqlalchemy import event as sa_event
+        from app.core.database import engine
+
+        ev = self._create_temp_event(status_val="upcoming", start_offset_hours=4)
+        other_btc = self._create_temp_user(
+            "btc",
+            f"btc_other_{self.tag}",
+            get_password_hash(self.pw_plain),
+        )
+        self.db.commit()
+
+        executed_sql: list[str] = []
+
+        def _capture_sql(conn, cursor, statement, parameters, context, executemany):
+            executed_sql.append(statement)
+
+        sa_event.listen(engine, "before_cursor_execute", _capture_sql)
+        try:
+            r_upd = self.client.put(
+                f"/api/btc/events/{ev.id}",
+                headers=_auth_header(other_btc),
+                json={"title": "Unauthorized Update Attempt"},
+            )
+            self.assertEqual(r_upd.status_code, 403, r_upd.text)
+        finally:
+            sa_event.remove(engine, "before_cursor_execute", _capture_sql)
+
+        for_update_sqls = [s for s in executed_sql if re.search(r"\bFOR\s+UPDATE\b", s, re.I)]
+        self.assertEqual(
+            for_update_sqls,
+            [],
+            f"Non-owner BTC update_event must reject with 403 BEFORE acquiring FOR UPDATE: {for_update_sqls}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

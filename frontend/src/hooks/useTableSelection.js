@@ -1,6 +1,9 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import { DEFAULT_PAGE_SIZE } from '../core/listUtils.js';
 
+const DEFAULT_GET_ID = (item) => item?.id;
+const DEFAULT_IS_SELECTABLE = () => true;
+
 /**
  * Shared client-side pagination + multi-row selection hook.
  * Automatically clamps `page` when the filtered list shrinks and prunes stale IDs from selection.
@@ -8,8 +11,8 @@ import { DEFAULT_PAGE_SIZE } from '../core/listUtils.js';
 export function useTableSelection(
   items = [],
   {
-    getId = (item) => item?.id,
-    isSelectable = () => true,
+    getId = DEFAULT_GET_ID,
+    isSelectable = DEFAULT_IS_SELECTABLE,
     initialPageSize = DEFAULT_PAGE_SIZE,
   } = {}
 ) {
@@ -17,7 +20,7 @@ export function useTableSelection(
   const [pageSize, setPageSizeState] = useState(initialPageSize);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
 
-  const safeItems = Array.isArray(items) ? items : [];
+  const safeItems = useMemo(() => (Array.isArray(items) ? items : []), [items]);
   const totalPages = Math.max(1, Math.ceil(safeItems.length / pageSize));
 
   useEffect(() => {
@@ -36,13 +39,28 @@ export function useTableSelection(
     return safeItems.slice(start, start + pageSize);
   }, [safeItems, page, pageSize]);
 
-  const selectableItems = safeItems.filter((item) => isSelectable(item));
-  const selectablePageItems = pagedItems.filter((item) => isSelectable(item));
+  const selectableItems = useMemo(
+    () => safeItems.filter((item) => isSelectable(item)),
+    [safeItems, isSelectable]
+  );
+  const selectablePageItems = useMemo(
+    () => pagedItems.filter((item) => isSelectable(item)),
+    [pagedItems, isSelectable]
+  );
 
-  const selectableIds = selectableItems.map((item) => getId(item));
-  const selectablePageIds = selectablePageItems.map((item) => getId(item));
+  const selectableIds = useMemo(
+    () => selectableItems.map((item) => getId(item)),
+    [selectableItems, getId]
+  );
+  const selectablePageIds = useMemo(
+    () => selectablePageItems.map((item) => getId(item)),
+    [selectablePageItems, getId]
+  );
 
-  const selectableIdsSignature = selectableIds.join('\u0001');
+  const selectableIdsSignature = useMemo(
+    () => selectableIds.join('\u0001'),
+    [selectableIds]
+  );
 
   useEffect(() => {
     const allowed = new Set(selectableIds);

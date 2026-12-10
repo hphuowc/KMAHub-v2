@@ -1,6 +1,6 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
 import { Link } from 'react-router-dom';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { extractCohort, compareVietnameseNames } from '../../core/listUtils.js';
 import { useTableSelection } from '../../hooks/useTableSelection.js';
 import { useAuth } from '../../context/AuthContext.jsx';
@@ -8,6 +8,7 @@ import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 import ProtectedImage from '../../components/ProtectedImage.jsx';
 import UserFormModal from './users/UserFormModal.jsx';
 import UserImportModal from './users/UserImportModal.jsx';
@@ -42,13 +43,32 @@ function mapApiUser(u) {
 }
 
 export default function UsersPage() {
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, refreshProfile } = useAuth();
   const { toast, confirm } = useFeedback();
 
   const [users, setUsers] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
-  const [busyUserId, setBusyUserId] = useState(null);
+  const [busyUserIds, setBusyUserIds] = useState(() => new Set());
+  const reqSeqRef = useRef(0);
+
+  const addBusyUser = useCallback((id) => {
+    setBusyUserIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+  }, []);
+
+  const removeBusyUser = useCallback((id) => {
+    setBusyUserIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+  }, []);
 
   const [roleFilter, setRoleFilter] = useState('all');
   const [cohortFilter, setCohortFilter] = useState('all');
@@ -58,6 +78,7 @@ export default function UsersPage() {
   const [faceFilter, setFaceFilter] = useState('all');
   const [sortBy, setSortBy] = useState('default');
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
   const [userModalOpen, setUserModalOpen] = useState(false);
@@ -69,16 +90,22 @@ export default function UsersPage() {
   const [faceUser, setFaceUser] = useState(null);
 
   const loadUsersFromBackend = useCallback(async () => {
+    const reqId = ++reqSeqRef.current;
     setLoading(true);
+    setLoadError('');
     try {
       const res = await KmaApi.get('/admin/users');
+      if (reqSeqRef.current !== reqId) return;
       if (Array.isArray(res)) {
         setUsers(res.map(mapApiUser));
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể tải danh sách tài khoản từ hệ thống.');
+      if (isAbortError(err) || reqSeqRef.current !== reqId) return;
+      const msg = err.message || 'Không thể tải danh sách tài khoản từ hệ thống.';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
-      setLoading(false);
+      if (reqSeqRef.current === reqId) setLoading(false);
     }
   }, [toast]);
 
@@ -133,7 +160,7 @@ export default function UsersPage() {
   }, [users]);
 
   const visibleUsers = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase();
+    const q = deferredSearchTerm.trim().toLowerCase();
     const list = users.filter((u) => {
       const roleOk = roleFilter === 'all' || u.role === roleFilter;
       const cohortOk = cohortFilter === 'all' || extractCohort(u) === cohortFilter;
@@ -184,7 +211,7 @@ export default function UsersPage() {
     facultyFilter,
     statusFilter,
     faceFilter,
-    searchTerm,
+    deferredSearchTerm,
     sortBy,
   ]);
 
@@ -331,11 +358,14 @@ export default function UsersPage() {
       setUsers((prev) => [mapped, ...prev.filter((u) => u.dbId !== mapped.dbId)]);
     } else {
       setUsers((prev) => prev.map((u) => (u.dbId === mapped.dbId ? mapped : u)));
+      if (isSelfUser(mapped)) {
+        refreshProfile();
+      }
     }
   };
 
   const handleToggleLock = async (u) => {
-    if (busyUserId === u.dbId) return;
+    if (busyUserIds.has(u.dbId)) return;
     if (isSelfUser(u)) {
       toast.error('Không thể tự khóa tài khoản đang đăng nhập.');
       return;
@@ -351,7 +381,7 @@ export default function UsersPage() {
     });
     if (!ok) return;
 
-    setBusyUserId(u.dbId);
+    addBusyUser(u.dbId);
     try {
       const updated = await KmaApi.put(`/admin/users/${encodeURIComponent(u.dbId)}`, {
         is_active: isLocked,
@@ -362,12 +392,12 @@ export default function UsersPage() {
     } catch (err) {
       toast.error(err.message || 'Không thể cập nhật trạng thái tài khoản.');
     } finally {
-      setBusyUserId(null);
+      removeBusyUser(u.dbId);
     }
   };
 
   const handleResetPassword = async (u) => {
-    if (busyUserId === u.dbId) return;
+    if (busyUserIds.has(u.dbId)) return;
     if (isSelfUser(u)) {
       toast.error('Không thể tự đặt lại mật khẩu cho tài khoản đang đăng nhập tại đây. Hãy dùng mục Hồ sơ cá nhân.');
       return;
@@ -383,7 +413,7 @@ export default function UsersPage() {
     });
     if (!ok) return;
 
-    setBusyUserId(u.dbId);
+    addBusyUser(u.dbId);
     try {
       const res = await KmaApi.post(`/admin/users/${encodeURIComponent(u.dbId || u.id)}/reset-password`);
       const tempPassword = res?.temp_password || res?.data?.temp_password;
@@ -405,12 +435,12 @@ export default function UsersPage() {
     } catch (err) {
       toast.error(err.message || 'Không thể đặt lại mật khẩu.');
     } finally {
-      setBusyUserId(null);
+      removeBusyUser(u.dbId);
     }
   };
 
   const handleDeleteUser = async (u) => {
-    if (busyUserId === u.dbId) return;
+    if (busyUserIds.has(u.dbId)) return;
     if (isSelfUser(u)) {
       toast.error('Không thể tự xóa tài khoản đang đăng nhập.');
       return;
@@ -426,7 +456,7 @@ export default function UsersPage() {
     });
     if (!ok) return;
 
-    setBusyUserId(u.dbId);
+    addBusyUser(u.dbId);
     try {
       const res = await KmaApi.del(`/admin/users/${encodeURIComponent(u.dbId)}`);
       setUsers((prev) => prev.filter((item) => item.dbId !== u.dbId));
@@ -440,7 +470,7 @@ export default function UsersPage() {
     } catch (err) {
       toast.error(err.message || 'Không thể xóa tài khoản khỏi hệ thống.');
     } finally {
-      setBusyUserId(null);
+      removeBusyUser(u.dbId);
     }
   };
 
@@ -680,6 +710,8 @@ export default function UsersPage() {
 
         {loading ? (
           <div className="kma-table-empty">Đang tải danh sách tài khoản...</div>
+        ) : loadError && users.length === 0 ? (
+          <LoadErrorState message={loadError} onRetry={loadUsersFromBackend} />
         ) : pagedUsers.length === 0 ? (
           <div className="kma-table-empty">Không tìm thấy tài khoản nào khớp bộ lọc.</div>
         ) : (
@@ -712,7 +744,7 @@ export default function UsersPage() {
                   const roleInfo = ROLE_LABELS[u.role] || ROLE_LABELS.student;
                   const isLocked = u.status === 'locked';
                   const selfAccount = isSelfUser(u);
-                  const isBusy = busyUserId === u.dbId;
+                  const isBusy = busyUserIds.has(u.dbId);
                   const isSelected = selectedIds.has(u.dbId);
                   return (
                     <tr key={u.dbId} className={isSelected ? 'kma-row-selected' : undefined}>
@@ -772,7 +804,7 @@ export default function UsersPage() {
                           style={{
                             display: 'inline-flex',
                             gap: 4,
-                            flexWrap: 'nowrap',
+                            flexWrap: 'wrap',
                             justifyContent: 'flex-end',
                             alignItems: 'center',
                           }}
@@ -984,6 +1016,7 @@ export default function UsersPage() {
                   <ProtectedImage
                     src={faceUser.faceImageUrl}
                     alt={`Ảnh xác minh ${faceUser.id}`}
+                    thumbSize={512}
                     style={{
                       maxWidth: '100%',
                       maxHeight: '100%',

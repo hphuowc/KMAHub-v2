@@ -3,7 +3,7 @@ KMA Hub — Central Settings (Hardened Fail-Fast Security Config)
 File: backend/app/core/config.py
 """
 
-from typing import List
+from typing import List, Literal
 from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, field_validator
@@ -56,7 +56,7 @@ class Settings(BaseSettings):
 
     # JWT Config (SEC-01: Mandatory strong secret from environment, fail-fast on weak/placeholder)
     JWT_SECRET: str = Field(..., min_length=32)
-    JWT_ALGORITHM: str = "HS256"
+    JWT_ALGORITHM: Literal["HS256", "HS384", "HS512"] = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440  # 24 hours
 
     # Face AI & GPS Defaults (overridden at runtime by MySQL system_configs)

@@ -4,7 +4,7 @@ import { extractCohort } from '../../../core/listUtils.js';
 import { useFeedback } from '../../../context/FeedbackContext.jsx';
 import Modal from '../../../components/Modal.jsx';
 
-export const FACULTY_OPTIONS = [
+const FACULTY_OPTIONS = [
   'An toàn thông tin',
   'Công nghệ thông tin',
   'Điện tử viễn thông',
@@ -80,6 +80,7 @@ export default function UserFormModal({
 
   const handleSaveUser = async (e) => {
     e.preventDefault();
+    if (saving) return;
     const cleanId = stripDomain(formState.id);
     const nameVal = formState.name.trim();
     const facultyVal =

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
+import { isAbortError } from '../core/api.js';
 
 if (typeof maplibregl.setWorkerUrl === 'function') {
   maplibregl.setWorkerUrl(maplibreWorkerUrl);
@@ -352,7 +353,7 @@ export default function TrackAsiaMapPicker({
     map.setStyle(getMapStyle(mapMode));
   }, [mapMode]);
 
-  // Sync external lat/lng updates
+  // Sync external lat/lng & radius updates
   useEffect(() => {
     const map = mapRef.current;
     const marker = markerRef.current;
@@ -362,20 +363,13 @@ export default function TrackAsiaMapPicker({
     const moved = Math.abs(cur.lat - safeLat) > 1e-6 || Math.abs(cur.lng - safeLng) > 1e-6;
     if (moved) {
       marker.setLngLat([safeLng, safeLat]);
-      syncGeofenceLayer(map, safeLat, safeLng, safeRadius);
       map.flyTo({
         center: [safeLng, safeLat],
         zoom: Math.max(map.getZoom(), 16.5),
         duration: 450,
       });
     }
-  }, [safeLat, safeLng, safeRadius, syncGeofenceLayer]);
-
-  // Sync radius changes smoothly
-  useEffect(() => {
-    if (mapRef.current) {
-      syncGeofenceLayer(mapRef.current, safeLat, safeLng, safeRadius);
-    }
+    syncGeofenceLayer(map, safeLat, safeLng, safeRadius);
   }, [safeLat, safeLng, safeRadius, syncGeofenceLayer]);
 
   const runAutocomplete = useCallback(async (rawQuery, { showEmptyMessage = false } = {}) => {
@@ -424,11 +418,14 @@ export default function TrackAsiaMapPicker({
         setSearchError('Không tìm thấy địa điểm khớp. Thử rút gọn từ khóa hoặc chấm trực tiếp lên bản đồ.');
       }
     } catch (err) {
-      if (err?.name !== 'AbortError' && mountedRef.current) {
+      if (!isAbortError(err) && mountedRef.current) {
         setSearchError('Không thể kết nối dịch vụ tìm kiếm bản đồ. Bạn vẫn có thể chấm trực tiếp lên bản đồ.');
       }
     } finally {
-      if (mountedRef.current) setSearching(false);
+      if (searchAbortRef.current === controller) {
+        searchAbortRef.current = null;
+        if (mountedRef.current && !detailsAbortRef.current) setSearching(false);
+      }
     }
   }, []);
 
@@ -500,11 +497,14 @@ export default function TrackAsiaMapPicker({
         setSearchError('Không tìm thấy tọa độ cho địa điểm đã chọn.');
       }
     } catch (err) {
-      if (err?.name !== 'AbortError' && mountedRef.current) {
+      if (!isAbortError(err) && mountedRef.current) {
         setSearchError('Không lấy được tọa độ chi tiết địa điểm từ TrackAsia.');
       }
     } finally {
-      if (mountedRef.current) setSearching(false);
+      if (detailsAbortRef.current === controller) {
+        detailsAbortRef.current = null;
+        if (mountedRef.current && !searchAbortRef.current) setSearching(false);
+      }
     }
   };
 

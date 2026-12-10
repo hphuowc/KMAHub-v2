@@ -30,7 +30,7 @@ export default function BtcEventContextBar({
           },
         ]
       : []),
-    ...(canEdit
+    ...(canEdit || activeTab === 'edit'
       ? [
           {
             key: 'edit',
@@ -44,19 +44,7 @@ export default function BtcEventContextBar({
   return (
     <nav className="kma-event-context-bar" aria-label="Điều hướng sự kiện">
       {eventTitle && (
-        <span
-          style={{
-            fontSize: 13,
-            fontWeight: 700,
-            color: 'var(--color-text-secondary)',
-            marginRight: 6,
-            maxWidth: 280,
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap',
-          }}
-          title={eventTitle}
-        >
+        <span className="kma-event-context-title" title={eventTitle}>
           {eventTitle}
         </span>
       )}

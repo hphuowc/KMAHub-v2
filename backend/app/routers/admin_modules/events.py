@@ -99,7 +99,7 @@ def bulk_action_events_admin(
                 db.add(
                     Notification(
                         user_id=ev.organizer_id,
-                        target_role="btc",
+                        target_role="all",
                         title="Tạm khóa sự kiện vi phạm",
                         content=f"Sự kiện \"{ev.title}\": {detail_msg}",
                         type="danger",
@@ -128,7 +128,7 @@ def bulk_action_events_admin(
                 db.add(
                     Notification(
                         user_id=ev.organizer_id,
-                        target_role="btc",
+                        target_role="all",
                         title="Mở khóa sự kiện",
                         content=f"Sự kiện \"{ev.title}\": {detail_msg}",
                         type="success",
@@ -179,7 +179,7 @@ def update_event_moderation(
     db: Session = Depends(get_db),
 ):
     """Hậu kiểm Admin: locks violating events or restores them to approved."""
-    ev = db.query(Event).filter(Event.id == event_id).first()
+    ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
     if not ev:
         raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
 
@@ -199,17 +199,18 @@ def update_event_moderation(
     detail = payload.reason or ("Khôi phục trạng thái hiển thị công khai." if payload.moderation_status == "approved" else "Khóa bởi Quản trị viên.")
     record_audit_log(db, current_user, action=action, target=ev.title, detail=detail, event_id=ev.id)
 
-    db.add(
-        Notification(
-            user_id=ev.organizer_id,
-            target_role="btc",
-            title=action,
-            content=f"Sự kiện \"{ev.title}\": {detail}",
-            type="danger" if payload.moderation_status == "locked" else "success",
-            link="/btc/events",
-            created_at=now,
+    if ev.organizer_id:
+        db.add(
+            Notification(
+                user_id=ev.organizer_id,
+                target_role="all",
+                title=action,
+                content=f"Sự kiện \"{ev.title}\": {detail}",
+                type="danger" if payload.moderation_status == "locked" else "success",
+                link="/btc/events",
+                created_at=now,
+            )
         )
-    )
     db.commit()
     db.refresh(ev)
     return serialize_event(db, ev, include_delete_meta=True)

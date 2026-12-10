@@ -1,9 +1,11 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { formatEventTimeRange } from '../../core/dataStore.js';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
+import EventStatusBadge from '../../components/EventStatusBadge.jsx';
 
 export default function DashboardPage() {
   const { user } = useAuth();
@@ -11,16 +13,26 @@ export default function DashboardPage() {
 
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const reqSeqRef = useRef(0);
 
   const loadDashboard = useCallback(async () => {
+    const reqId = ++reqSeqRef.current;
     setLoading(true);
+    setLoadError('');
     try {
       const res = await KmaApi.get('/btc/dashboard');
+      if (reqSeqRef.current !== reqId) return;
       setData(res);
     } catch (err) {
-      toast.error(err.message || 'Không thể tải dữ liệu tổng quan BTC.');
+      if (isAbortError(err) || reqSeqRef.current !== reqId) return;
+      const msg = err.message || 'Không thể tải dữ liệu tổng quan BTC.';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
-      setLoading(false);
+      if (reqSeqRef.current === reqId) {
+        setLoading(false);
+      }
     }
   }, [toast]);
 
@@ -66,6 +78,15 @@ export default function DashboardPage() {
         </div>
       </div>
 
+      {loadError && !data && !loading && (
+        <LoadErrorState
+          variant="notice"
+          title="Không thể tải dữ liệu tổng quan Ban Tổ Chức"
+          message={loadError}
+          onRetry={loadDashboard}
+        />
+      )}
+
       <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 28 }}>
         <div className="stat-card">
           <div className="stat-label">Sự kiện đang quản lý</div>
@@ -104,6 +125,8 @@ export default function DashboardPage() {
           </div>
           {loading ? (
             <div className="kma-table-empty">Đang tải dữ liệu sự kiện...</div>
+          ) : loadError && events.length === 0 ? (
+            <LoadErrorState message={loadError} onRetry={loadDashboard} />
           ) : events.length === 0 ? (
             <div className="kma-table-empty">
               <div style={{ marginBottom: 12 }}>
@@ -137,25 +160,12 @@ export default function DashboardPage() {
                         <strong>{ev.current_seats ?? 0}</strong> / {ev.max_seats ?? 0}
                       </td>
                       <td>
-                        <span
-                          className={`badge ${
-                            ev.moderation_status === 'locked'
-                              ? 'badge-error'
-                              : ev.status === 'ongoing'
-                              ? 'badge-success'
-                              : ev.status === 'ended'
-                              ? 'badge-neutral'
-                              : 'badge-primary'
-                          }`}
-                        >
-                          {ev.moderation_status === 'locked'
-                            ? 'Admin khóa'
-                            : ev.status === 'ongoing'
-                            ? 'Đang diễn ra'
-                            : ev.status === 'ended'
-                            ? 'Đã kết thúc'
-                            : 'Sắp diễn ra'}
-                        </span>
+                        <EventStatusBadge
+                          status={ev.status}
+                          moderationStatus={ev.moderation_status}
+                          showLocked
+                          lockedLabel="Admin khóa"
+                        />
                       </td>
                       <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                         <Link

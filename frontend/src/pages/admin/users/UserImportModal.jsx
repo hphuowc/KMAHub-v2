@@ -9,6 +9,7 @@ export default function UserImportModal({ open, onClose, onImported }) {
 
   const [importFile, setImportFile] = useState(null);
   const [importReport, setImportReport] = useState(null);
+  const [importFilter, setImportFilter] = useState('all');
   const [importCredsSaved, setImportCredsSaved] = useState(false);
   const [importing, setImporting] = useState(false);
 
@@ -16,6 +17,7 @@ export default function UserImportModal({ open, onClose, onImported }) {
     if (open) {
       setImportFile(null);
       setImportReport(null);
+      setImportFilter('all');
       setImportCredsSaved(false);
     }
   }, [open]);
@@ -86,6 +88,7 @@ export default function UserImportModal({ open, onClose, onImported }) {
       fd.append('file', importFile, importFile.name);
       const report = await KmaApi.uploadForm('/admin/users/import', fd);
       setImportReport(report);
+      setImportFilter('all');
       setImportFile(null);
       setImportCredsSaved(false);
       if (onImported) {
@@ -239,6 +242,24 @@ export default function UserImportModal({ open, onClose, onImported }) {
               </div>
             )}
 
+            <div className="filter-tabs">
+              {[
+                { key: 'all', label: `Tất cả (${importReport.items.length})` },
+                { key: 'created', label: `Tạo mới (${importReport.created_count})` },
+                { key: 'skipped_duplicate', label: `Trùng (${importReport.skipped_count})` },
+                { key: 'error', label: `Lỗi (${importReport.error_count})` },
+              ].map((t) => (
+                <button
+                  key={t.key}
+                  type="button"
+                  className={`filter-tab${importFilter === t.key ? ' active' : ''}`}
+                  onClick={() => setImportFilter(t.key)}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
             <div className="table-wrapper" style={{ maxHeight: 240, overflowY: 'auto' }}>
               <table>
                 <thead>
@@ -251,7 +272,15 @@ export default function UserImportModal({ open, onClose, onImported }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {importReport.items.map((it) => (
+                  {importReport.items
+                    .filter((it) => {
+                      if (importFilter === 'all') return true;
+                      if (importFilter === 'error') {
+                        return it.status !== 'created' && it.status !== 'skipped_duplicate';
+                      }
+                      return it.status === importFilter;
+                    })
+                    .map((it) => (
                     <tr key={`${it.row_number}-${it.student_code}`}>
                       <td>{it.row_number}</td>
                       <td style={{ fontWeight: 700 }}>{it.student_code}</td>

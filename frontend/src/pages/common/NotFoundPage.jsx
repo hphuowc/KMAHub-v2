@@ -1,9 +1,10 @@
 import { useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuth, getHomePathForRole } from '../../context/AuthContext.jsx';
 
 export default function NotFoundPage() {
   const { user } = useAuth();
+  const navigate = useNavigate();
   const homePath = user.isAuthenticated ? getHomePathForRole(user.role) : '/login';
 
   useEffect(() => {
@@ -36,9 +37,14 @@ export default function NotFoundPage() {
           >
             Đường dẫn bạn truy cập không tồn tại hoặc đã được thay đổi trong hệ thống KMA Hub.
           </p>
-          <Link to={homePath} className="btn btn-primary">
-            {user.isAuthenticated ? 'Quay về trang chính' : 'Về trang đăng nhập'}
-          </Link>
+          <div style={{ display: 'flex', justifyContent: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <Link to={homePath} className="btn btn-primary">
+              {user.isAuthenticated ? 'Quay về trang chính' : 'Về trang đăng nhập'}
+            </Link>
+            <button type="button" className="btn btn-outline" onClick={() => navigate(-1)}>
+              Quay lại trang trước
+            </button>
+          </div>
         </div>
       </div>
     </div>

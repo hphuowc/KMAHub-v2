@@ -186,46 +186,88 @@ function evaluateAttendanceWindow(ev, nowMs, runtimeCfg = null) {
   };
 }
 
-function evaluateMakeupWindow(ev, nowMs, allowedHours = KMA_CONFIG.TIME_WINDOWS.MAKEUP_AFTER_END_HOURS) {
+function evaluateMakeupWindow(
+  ev,
+  nowMs,
+  allowedHours = KMA_CONFIG.TIME_WINDOWS.MAKEUP_AFTER_END_HOURS,
+  checkoutAfterMin = KMA_CONFIG.TIME_WINDOWS.CHECKOUT_AFTER_END_MIN
+) {
   const now = nowMs || Date.now();
   const endMs = toMs(ev?.end_time ?? ev?.endTime);
   if (!endMs) {
+    const msg = 'Vui lòng chọn sự kiện hợp lệ.';
     return {
       allowed: false,
       code: 'INVALID_EVENT',
       deadline: 0,
+      opensAt: null,
       remainingMs: 0,
-      message: 'Vui lòng chọn sự kiện hợp lệ.',
+      message: msg,
+      reason: msg,
     };
   }
-  const makeupDeadline = endMs + allowedHours * HOUR_MS;
+  const safeAllowedHours = Number.isFinite(Number(allowedHours))
+    ? Math.max(0, Number(allowedHours))
+    : KMA_CONFIG.TIME_WINDOWS.MAKEUP_AFTER_END_HOURS;
+  const safeCheckoutAfterMin = Number.isFinite(Number(checkoutAfterMin))
+    ? Math.max(0, Number(checkoutAfterMin))
+    : KMA_CONFIG.TIME_WINDOWS.CHECKOUT_AFTER_END_MIN;
+  const checkoutCloseMs = endMs + safeCheckoutAfterMin * MIN_MS;
+  const makeupDeadline = endMs + safeAllowedHours * HOUR_MS;
 
   if (now <= endMs) {
+    const msg = 'Chưa đến thời gian điểm danh bù (Sự kiện chưa kết thúc).';
     return {
       allowed: false,
       code: 'EVENT_NOT_ENDED',
       deadline: makeupDeadline,
+      opensAt: new Date(checkoutCloseMs),
       remainingMs: 0,
-      message: 'Chưa đến thời gian điểm danh bù (Sự kiện chưa kết thúc).',
+      message: msg,
+      reason: msg,
     };
   }
 
   if (now > makeupDeadline) {
+    const msg = `Sự kiện đã quá hạn ${safeAllowedHours} giờ cho phép gửi yêu cầu điểm danh bù.`;
     return {
       allowed: false,
       code: 'EXPIRED_WINDOW',
       deadline: makeupDeadline,
+      opensAt: new Date(checkoutCloseMs),
       remainingMs: 0,
-      message: `Sự kiện đã quá hạn ${allowedHours} giờ cho phép gửi yêu cầu điểm danh bù.`,
+      message: msg,
+      reason: msg,
     };
   }
 
+  if (now > endMs && now <= checkoutCloseMs) {
+    const p = getVietnamDateParts(checkoutCloseMs);
+    const opensAtLabel = p ? `${p.hourStr}:${p.minuteStr} ngày ${p.dayStr}/${p.monthStr}/${p.yearStr}` : '';
+    const waitLabel = formatDuration(checkoutCloseMs - now);
+    const msg = opensAtLabel
+      ? `Đang trong thời gian Check-out trực tiếp (còn ${waitLabel}). Vui lòng điểm danh trực tiếp; cổng gửi đơn điểm danh bù sẽ mở lúc ${opensAtLabel}.`
+      : `Đang trong thời gian Check-out trực tiếp (còn ${waitLabel}). Vui lòng điểm danh trực tiếp hoặc chờ sau khi đóng cửa sổ Check-out.`;
+    return {
+      allowed: false,
+      code: 'CHECKOUT_WINDOW_ACTIVE',
+      deadline: makeupDeadline,
+      opensAt: new Date(checkoutCloseMs),
+      remainingMs: 0,
+      message: msg,
+      reason: msg,
+    };
+  }
+
+  const msg = `Còn ${formatDuration(makeupDeadline - now)} trong khung ${safeAllowedHours} giờ sau kết thúc sự kiện.`;
   return {
     allowed: true,
     code: 'OPEN_WITHIN_WINDOW',
     deadline: makeupDeadline,
+    opensAt: new Date(checkoutCloseMs),
     remainingMs: makeupDeadline - now,
-    message: `Còn ${formatDuration(makeupDeadline - now)} trong khung ${allowedHours} giờ sau kết thúc sự kiện.`,
+    message: msg,
+    reason: msg,
   };
 }
 

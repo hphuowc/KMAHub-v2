@@ -70,10 +70,127 @@ function extractErrorMessage(data, fallback) {
   return fallback;
 }
 
-function dispatchAuthStatusEvents(status, endpoint, msg) {
-  if (typeof window === 'undefined') return;
-  if (status === 401 && !String(endpoint || '').startsWith('/auth/login')) {
-    window.dispatchEvent(new CustomEvent('kma:unauthorized'));
+let lastUnauthorizedDispatchAt = 0;
+
+export function resetUnauthorizedCooldown() {
+  lastUnauthorizedDispatchAt = 0;
+}
+
+const DEFAULT_JSON_TIMEOUT_MS = 20000;
+const DEFAULT_TRANSFER_TIMEOUT_MS = 120000;
+const DEFAULT_MEDIA_TIMEOUT_MS = 20000;
+const GATEWAY_TUNNEL_ERROR_MSG =
+  'Máy chủ đang khởi động lại hoặc kết nối đường hầm tạm gián đoạn. Vui lòng thử lại sau giây lát.';
+
+function isJsonContentType(contentType) {
+  const lower = String(contentType || '').toLowerCase();
+  return lower.includes('application/json') || lower.includes('+json');
+}
+
+function isGatewayOrTunnelStatus(status) {
+  return status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 526);
+}
+
+function isUnauthorizedExemptEndpoint(endpoint) {
+  const path = String(endpoint || '').split('?')[0];
+  return path === '/auth/login' || path === '/auth/logout' || path === '/auth/logout-all';
+}
+
+export function isAbortError(err) {
+  return Boolean(err && (err.isAbort || err.name === 'AbortError'));
+}
+
+function createAbortError() {
+  const err = new Error('Yêu cầu đã bị hủy.');
+  err.name = 'AbortError';
+  err.isAbort = true;
+  return err;
+}
+
+function createAbortContext(externalSignal, timeoutMs) {
+  const controller = new AbortController();
+  let timedOut = false;
+  let externalAborted = false;
+  let timerId = null;
+
+  const onExternalAbort = () => {
+    externalAborted = true;
+    controller.abort();
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      externalAborted = true;
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  if (!externalAborted && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timerId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
+  const cleanup = () => {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  return {
+    signal: controller.signal,
+    isTimedOut: () => timedOut,
+    isExternalAborted: () => externalAborted || Boolean(externalSignal?.aborted),
+    cleanup,
+  };
+}
+
+function normalizeFetchError(err, abortCtx) {
+  if (abortCtx?.isExternalAborted()) {
+    return createAbortError();
+  }
+  if (abortCtx?.isTimedOut()) {
+    const timeoutErr = new Error('Kết nối tới máy chủ quá thời gian quy định. Vui lòng thử lại.');
+    timeoutErr.isTimeout = true;
+    return timeoutErr;
+  }
+  if (isAbortError(err)) {
+    err.isAbort = true;
+    return err;
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    const offlineErr = new Error('Thiết bị đang ngoại tuyến. Vui lòng kiểm tra kết nối mạng và thử lại.');
+    offlineErr.isOffline = true;
+    return offlineErr;
+  }
+  if (err instanceof TypeError) {
+    const netErr = new Error('Không thể kết nối tới máy chủ. Vui lòng kiểm tra mạng và thử lại.');
+    netErr.isNetworkError = true;
+    return netErr;
+  }
+  return err instanceof Error ? err : new Error(String(err || 'Lỗi kết nối máy chủ.'));
+}
+
+function dispatchAuthStatusEvents(status, endpoint, msg, skipAuthEvents = false) {
+  if (skipAuthEvents || typeof window === 'undefined') return;
+  if (status === 401 && !isUnauthorizedExemptEndpoint(endpoint)) {
+    const now = Date.now();
+    if (now - lastUnauthorizedDispatchAt < 2500) return;
+    lastUnauthorizedDispatchAt = now;
+    window.dispatchEvent(
+      new CustomEvent('kma:unauthorized', {
+        detail: {
+          message: 'Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.',
+        },
+      })
+    );
     return;
   }
   if (status === 403) {
@@ -96,102 +213,238 @@ function resolveMediaFetchUrl(normUrl) {
 
 async function request(endpoint, options = {}) {
   const isFormData = options.body instanceof FormData;
+  const {
+    signal,
+    timeoutMs = isFormData ? DEFAULT_TRANSFER_TIMEOUT_MS : DEFAULT_JSON_TIMEOUT_MS,
+    skipAuthEvents = false,
+    method = 'GET',
+    headers: extraHeaders,
+    body,
+  } = options;
   const defaultHeaders = isFormData ? {} : { 'Content-Type': 'application/json' };
-  const response = await fetch(`${getBaseUrl()}${endpoint}`, {
-    method: options.method || 'GET',
-    headers: getAuthHeaders({ ...defaultHeaders, ...(options.headers || {}) }),
-    body: options.body,
-  });
+  const abortCtx = createAbortContext(signal, timeoutMs);
 
-  const data = await response.json().catch(() => null);
-  if (!response.ok) {
-    const msg = extractErrorMessage(data, `Lỗi kết nối máy chủ (${response.status})`);
-    dispatchAuthStatusEvents(response.status, endpoint, msg);
-    const err = new Error(msg);
-    err.status = response.status;
-    err.data = data;
-    throw err;
+  let response;
+  try {
+    response = await fetch(`${getBaseUrl()}${endpoint}`, {
+      method,
+      headers: getAuthHeaders({ ...defaultHeaders, ...(extraHeaders || {}) }),
+      body,
+      signal: abortCtx.signal,
+    });
+
+    const contentType = response.headers.get('content-type') || '';
+    const isJson = isJsonContentType(contentType);
+
+    if (!response.ok) {
+      if (abortCtx.isExternalAborted()) {
+        throw createAbortError();
+      }
+      const data = isJson ? await response.json().catch(() => null) : null;
+      if (abortCtx.isExternalAborted()) {
+        throw createAbortError();
+      }
+      const fallbackMsg = isGatewayOrTunnelStatus(response.status)
+        ? GATEWAY_TUNNEL_ERROR_MSG
+        : `Lỗi kết nối máy chủ (${response.status})`;
+      const msg = extractErrorMessage(data, fallbackMsg);
+      dispatchAuthStatusEvents(response.status, endpoint, msg, skipAuthEvents);
+      const err = new Error(msg);
+      err.status = response.status;
+      err.data = data;
+      throw err;
+    }
+
+    if (response.status === 204) {
+      return null;
+    }
+
+    if (!isJson) {
+      const err = new Error(
+        'Máy chủ trả về phản hồi không đúng định dạng JSON. Vui lòng kiểm tra kết nối mạng và thử lại.'
+      );
+      err.status = response.status;
+      throw err;
+    }
+
+    let data;
+    try {
+      data = await response.json();
+    } catch (parseErr) {
+      if (abortCtx.isExternalAborted() || abortCtx.isTimedOut()) {
+        throw normalizeFetchError(parseErr, abortCtx);
+      }
+      const err = new Error('Không thể đọc dữ liệu JSON từ máy chủ. Vui lòng thử lại.');
+      err.status = response.status;
+      throw err;
+    }
+    return data;
+  } catch (err) {
+    if (err && typeof err === 'object' && 'status' in err) {
+      throw err;
+    }
+    throw normalizeFetchError(err, abortCtx);
+  } finally {
+    abortCtx.cleanup();
   }
-  return data;
 }
 
 export const KmaApi = {
-  get(endpoint) {
-    return request(endpoint, { method: 'GET' });
+  get(endpoint, options = {}) {
+    return request(endpoint, { ...options, method: 'GET' });
   },
-  post(endpoint, payload = {}) {
-    return request(endpoint, { method: 'POST', body: JSON.stringify(payload) });
+  post(endpoint, payload = {}, options = {}) {
+    return request(endpoint, { ...options, method: 'POST', body: JSON.stringify(payload) });
   },
-  put(endpoint, payload = {}) {
-    return request(endpoint, { method: 'PUT', body: JSON.stringify(payload) });
+  put(endpoint, payload = {}, options = {}) {
+    return request(endpoint, { ...options, method: 'PUT', body: JSON.stringify(payload) });
   },
-  patch(endpoint, payload = {}) {
-    return request(endpoint, { method: 'PATCH', body: JSON.stringify(payload) });
+  patch(endpoint, payload = {}, options = {}) {
+    return request(endpoint, { ...options, method: 'PATCH', body: JSON.stringify(payload) });
   },
-  del(endpoint) {
-    return request(endpoint, { method: 'DELETE' });
+  del(endpoint, options = {}) {
+    return request(endpoint, { ...options, method: 'DELETE' });
   },
-  uploadForm(endpoint, formData) {
-    return request(endpoint, { method: 'POST', body: formData });
-  },
-  async downloadFile(endpoint, fallbackFilename = 'download.xlsx') {
-    const response = await fetch(`${getBaseUrl()}${endpoint}`, {
-      method: 'GET',
-      headers: getAuthHeaders(),
+  uploadForm(endpoint, formData, options = {}) {
+    return request(endpoint, {
+      timeoutMs: DEFAULT_TRANSFER_TIMEOUT_MS,
+      ...options,
+      method: 'POST',
+      body: formData,
     });
-    if (!response.ok) {
-      const data = await response.json().catch(() => null);
-      const msg = extractErrorMessage(data, `Không thể tải tệp (${response.status}).`);
-      dispatchAuthStatusEvents(response.status, endpoint, msg);
-      const err = new Error(msg);
-      err.status = response.status;
-      throw err;
-    }
-    let filename = fallbackFilename;
-    const disposition = response.headers.get('Content-Disposition') || '';
-    const utf8Match = disposition.match(/filename\*\s*=\s*UTF-8''([^;\n]+)/i);
-    const asciiMatch = disposition.match(/filename\s*=\s*"?([^";\n]+)"?/i);
-    if (utf8Match?.[1]) {
-      try {
-        filename = decodeURIComponent(utf8Match[1].trim());
-      } catch {
-        filename = utf8Match[1].trim();
-      }
-    } else if (asciiMatch?.[1]) {
-      filename = asciiMatch[1].trim();
-    }
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
   },
-  async fetchProtectedBlob(rawUrl, signal, thumbSize = null) {
+  async downloadFile(endpoint, fallbackFilename = 'download.xlsx', options = {}) {
+    const {
+      signal,
+      timeoutMs = DEFAULT_TRANSFER_TIMEOUT_MS,
+      skipAuthEvents = false,
+    } = options;
+    const abortCtx = createAbortContext(signal, timeoutMs);
+
+    try {
+      const response = await fetch(`${getBaseUrl()}${endpoint}`, {
+        method: 'GET',
+        headers: getAuthHeaders(),
+        signal: abortCtx.signal,
+      });
+      const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+      if (!response.ok) {
+        if (abortCtx.isExternalAborted()) {
+          throw createAbortError();
+        }
+        const data = isJsonContentType(contentType) ? await response.json().catch(() => null) : null;
+        if (abortCtx.isExternalAborted()) {
+          throw createAbortError();
+        }
+        const fallbackMsg = isGatewayOrTunnelStatus(response.status)
+          ? GATEWAY_TUNNEL_ERROR_MSG
+          : `Không thể tải tệp (${response.status}).`;
+        const msg = extractErrorMessage(data, fallbackMsg);
+        dispatchAuthStatusEvents(response.status, endpoint, msg, skipAuthEvents);
+        const err = new Error(msg);
+        err.status = response.status;
+        throw err;
+      }
+      if (contentType.includes('text/html') || isJsonContentType(contentType)) {
+        const data = isJsonContentType(contentType) ? await response.json().catch(() => null) : null;
+        const fallbackMsg =
+          'Máy chủ trả về phản hồi không phải tệp tải xuống hợp lệ. Vui lòng thử lại hoặc đăng nhập lại.';
+        const err = new Error(extractErrorMessage(data, fallbackMsg));
+        err.status = response.status;
+        err.data = data;
+        throw err;
+      }
+      let filename = fallbackFilename;
+      const disposition = response.headers.get('Content-Disposition') || '';
+      const utf8Match = disposition.match(/filename\*\s*=\s*UTF-8''([^;\n]+)/i);
+      const asciiMatch = disposition.match(/filename\s*=\s*"?([^";\n]+)"?/i);
+      if (utf8Match?.[1]) {
+        try {
+          filename = decodeURIComponent(utf8Match[1].trim());
+        } catch {
+          filename = utf8Match[1].trim();
+        }
+      } else if (asciiMatch?.[1]) {
+        filename = asciiMatch[1].trim();
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    } catch (err) {
+      if (err && typeof err === 'object' && 'status' in err) {
+        throw err;
+      }
+      throw normalizeFetchError(err, abortCtx);
+    } finally {
+      abortCtx.cleanup();
+    }
+  },
+  async fetchProtectedBlob(rawUrl, signalOrOptions = null, thumbSizeArg = null, extraOptions = {}) {
     const norm = normalizeProtectedMediaUrl(rawUrl);
     if (!norm) throw new Error('Đường dẫn ảnh không hợp lệ.');
+
+    const isPlainOptions =
+      Boolean(signalOrOptions) &&
+      typeof signalOrOptions === 'object' &&
+      !(typeof signalOrOptions.aborted === 'boolean' && typeof signalOrOptions.addEventListener === 'function');
+    const opts = isPlainOptions
+      ? signalOrOptions
+      : { ...(extraOptions || {}), signal: signalOrOptions || extraOptions?.signal };
+    const thumbSize = isPlainOptions ? opts.thumbSize ?? thumbSizeArg : thumbSizeArg;
+    const {
+      signal,
+      timeoutMs = DEFAULT_MEDIA_TIMEOUT_MS,
+      skipAuthEvents = false,
+    } = opts;
+
     const baseTarget = resolveMediaFetchUrl(norm);
     const targetUrl =
       thumbSize && !baseTarget.includes('?') ? `${baseTarget}?size=${encodeURIComponent(thumbSize)}` : baseTarget;
-    const response = await fetch(targetUrl, {
-      method: 'GET',
-      headers: getAuthHeaders(),
-      signal,
-    });
-    if (!response.ok) {
-      if (response.status === 401) {
-        dispatchAuthStatusEvents(response.status, norm, '');
+    const abortCtx = createAbortContext(signal, timeoutMs);
+
+    try {
+      const response = await fetch(targetUrl, {
+        method: 'GET',
+        headers: getAuthHeaders(),
+        signal: abortCtx.signal,
+      });
+      if (!response.ok) {
+        if (abortCtx.isExternalAborted()) {
+          throw createAbortError();
+        }
+        if (response.status === 401) {
+          dispatchAuthStatusEvents(response.status, norm, '', skipAuthEvents);
+        }
+        const msg = isGatewayOrTunnelStatus(response.status)
+          ? GATEWAY_TUNNEL_ERROR_MSG
+          : `Không thể tải ảnh bảo mật (${response.status}).`;
+        const err = new Error(msg);
+        err.status = response.status;
+        throw err;
       }
-      const err = new Error(`Không thể tải ảnh bảo mật (${response.status}).`);
-      err.status = response.status;
-      throw err;
+      const contentType = String(response.headers.get('content-type') || '').trim().toLowerCase();
+      if (!contentType.startsWith('image/')) {
+        const err = new Error('Tệp phản hồi không phải định dạng ảnh hợp lệ.');
+        err.status = response.status;
+        throw err;
+      }
+      return await response.blob();
+    } catch (err) {
+      if (err && typeof err === 'object' && 'status' in err) {
+        throw err;
+      }
+      throw normalizeFetchError(err, abortCtx);
+    } finally {
+      abortCtx.cleanup();
     }
-    return response.blob();
   },
-  async openProtectedMedia(rawUrl) {
+  async openProtectedMedia(rawUrl, options = {}) {
     if (!rawUrl || typeof rawUrl !== 'string') return;
     const trimmed = rawUrl.trim();
     if (!isProtectedMediaUrl(trimmed)) {
@@ -211,7 +464,7 @@ export const KmaApi = {
       }
     }
     try {
-      const blob = await KmaApi.fetchProtectedBlob(trimmed);
+      const blob = await KmaApi.fetchProtectedBlob(trimmed, options);
       const objectUrl = URL.createObjectURL(blob);
       if (popup && !popup.closed) {
         popup.location.replace(objectUrl);

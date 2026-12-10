@@ -4,14 +4,71 @@ File: backend/app/services/system_config_service.py
 """
 
 from datetime import datetime
+import math
 import re
+from threading import Lock
+import time
 from typing import Dict, Any, Optional, Tuple
-from sqlalchemy import and_, not_, or_
+from sqlalchemy import and_, event, not_, or_
 from sqlalchemy.orm import Session
 
 from ..core.config import settings
 from ..core.time_utils import vn_now
 from ..models.models import SystemConfig, AuditLog, User
+
+_RUNTIME_CONFIG_TTL_SECONDS = 5.0
+_RUNTIME_CONFIG_CACHE_MAX_KEYS = 64
+_RUNTIME_CONFIG_CACHE_LOCK = Lock()
+_RUNTIME_CONFIG_CACHE: Dict[Tuple[int, str], Tuple[float, Dict[str, Any]]] = {}
+
+
+def invalidate_runtime_config_cache(db: Optional[Session] = None) -> None:
+    """Clears the thread-safe runtime config TTL cache immediately after config mutations."""
+    with _RUNTIME_CONFIG_CACHE_LOCK:
+        if db is None:
+            _RUNTIME_CONFIG_CACHE.clear()
+            return
+        cache_key = _cache_key_for_db(db, check_uncommitted=False)
+        if cache_key is None:
+            _RUNTIME_CONFIG_CACHE.clear()
+        else:
+            _RUNTIME_CONFIG_CACHE.pop(cache_key, None)
+
+
+def _cache_key_for_db(db: Any, check_uncommitted: bool = True) -> Optional[Tuple[int, str]]:
+    if not isinstance(db, Session):
+        return None
+    if check_uncommitted:
+        if db.info.get("_system_config_mutated"):
+            return None
+        if any(isinstance(obj, SystemConfig) for obj in (*db.new, *db.dirty, *db.deleted)):
+            return None
+    try:
+        bind = db.get_bind()
+    except Exception:
+        return None
+    if bind is None:
+        return None
+    engine_obj = getattr(bind, "engine", bind)
+    url_str = str(getattr(engine_obj, "url", ""))
+    return (id(engine_obj), url_str)
+
+
+@event.listens_for(Session, "before_flush")
+def _track_system_config_flush(session: Session, flush_context, instances) -> None:
+    if any(isinstance(obj, SystemConfig) for obj in (*session.new, *session.dirty, *session.deleted)):
+        session.info["_system_config_mutated"] = True
+
+
+@event.listens_for(Session, "after_commit")
+def _invalidate_config_on_commit(session: Session) -> None:
+    if session.info.pop("_system_config_mutated", False):
+        invalidate_runtime_config_cache(session)
+
+
+@event.listens_for(Session, "after_rollback")
+def _clear_config_mutation_flag(session: Session) -> None:
+    session.info.pop("_system_config_mutated", None)
 
 
 def escape_like(value: str) -> str:
@@ -20,20 +77,35 @@ def escape_like(value: str) -> str:
 
 
 def get_runtime_config(db: Session) -> Dict[str, Any]:
-    """Loads live AI, GPS, Time Window, and Home Banner configs from MySQL `system_configs`."""
+    """Loads live AI, GPS, Time Window, and Home Banner configs from MySQL `system_configs` (5s TTL cache)."""
+    cache_key = _cache_key_for_db(db)
+    now_mono = time.monotonic()
+    if cache_key is not None:
+        with _RUNTIME_CONFIG_CACHE_LOCK:
+            cached = _RUNTIME_CONFIG_CACHE.get(cache_key)
+            if cached is not None:
+                expires_at, cached_cfg = cached
+                if now_mono < expires_at:
+                    return dict(cached_cfg)
+                _RUNTIME_CONFIG_CACHE.pop(cache_key, None)
+
     rows = db.query(SystemConfig).all()
     raw = {c.config_key: c.config_value for c in rows}
 
     def as_float(key: str, default: float) -> float:
         try:
-            return float(raw.get(key, default))
-        except (TypeError, ValueError):
+            val = float(raw.get(key, default))
+            return val if math.isfinite(val) else default
+        except (TypeError, ValueError, OverflowError):
             return default
 
     def as_int(key: str, default: int) -> int:
         try:
-            return int(float(raw.get(key, default)))
-        except (TypeError, ValueError):
+            val = float(raw.get(key, default))
+            if not math.isfinite(val):
+                return default
+            return int(val)
+        except (TypeError, ValueError, OverflowError):
             return default
 
     face_threshold = max(50.0, min(60.0, as_float("face_threshold_percent", settings.FACE_MATCH_MIN_PERCENT)))
@@ -55,7 +127,7 @@ def get_runtime_config(db: Session) -> Dict[str, Any]:
     if raw_banner_mode not in ("overlay", "image_only"):
         raw_banner_mode = "overlay"
 
-    return {
+    result = {
         "ai_model": raw.get("ai_model", "InsightFace ArcFace"),
         "face_threshold_percent": face_threshold,
         "min_face_res": raw.get("min_face_res", "150 x 150 px"),
@@ -71,6 +143,21 @@ def get_runtime_config(db: Session) -> Dict[str, Any]:
         "home_banner_url": raw_banner_url,
         "home_banner_mode": raw_banner_mode,
     }
+    if cache_key is not None:
+        with _RUNTIME_CONFIG_CACHE_LOCK:
+            if len(_RUNTIME_CONFIG_CACHE) >= _RUNTIME_CONFIG_CACHE_MAX_KEYS:
+                expired_keys = [
+                    k for k, (exp_ts, _) in _RUNTIME_CONFIG_CACHE.items() if exp_ts <= now_mono
+                ]
+                for k in expired_keys:
+                    _RUNTIME_CONFIG_CACHE.pop(k, None)
+                if len(_RUNTIME_CONFIG_CACHE) >= _RUNTIME_CONFIG_CACHE_MAX_KEYS:
+                    _RUNTIME_CONFIG_CACHE.clear()
+            _RUNTIME_CONFIG_CACHE[cache_key] = (
+                time.monotonic() + _RUNTIME_CONFIG_TTL_SECONDS,
+                dict(result),
+            )
+    return result
 
 
 _SEMESTER_RE = re.compile(r"^(HK[12])\s+(\d{4})-(\d{4})$", re.IGNORECASE)

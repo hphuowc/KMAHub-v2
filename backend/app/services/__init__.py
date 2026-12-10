@@ -2,7 +2,6 @@ from .gps_geofence import calculate_haversine_distance, is_within_geofence
 from .face_ai import (
     verify_attendance_faces_onnx,
     extract_embedding_from_image_hook,
-    cosine_to_calibrated_percent,
     get_ai_engine_status,
 )
 from .kiosk_qr import build_kiosk_qr_payload, verify_kiosk_qr_payload
@@ -13,7 +12,6 @@ __all__ = [
     "is_within_geofence",
     "verify_attendance_faces_onnx",
     "extract_embedding_from_image_hook",
-    "cosine_to_calibrated_percent",
     "get_ai_engine_status",
     "build_kiosk_qr_payload",
     "verify_kiosk_qr_payload",

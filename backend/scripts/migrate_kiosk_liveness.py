@@ -91,6 +91,8 @@ def run_migration() -> None:
             ("frame2_image_url", "ADD COLUMN `frame2_image_url` VARCHAR(255) DEFAULT NULL"),
             ("frame1_sha256", "ADD COLUMN `frame1_sha256` VARCHAR(64) DEFAULT NULL"),
             ("frame1_phash", "ADD COLUMN `frame1_phash` VARCHAR(32) DEFAULT NULL"),
+            ("frame2_sha256", "ADD COLUMN `frame2_sha256` VARCHAR(64) DEFAULT NULL"),
+            ("frame2_phash", "ADD COLUMN `frame2_phash` VARCHAR(16) DEFAULT NULL"),
             ("verification_mode", "ADD COLUMN `verification_mode` VARCHAR(20) NOT NULL DEFAULT 'gps_only'"),
             ("attempt_count", "ADD COLUMN `attempt_count` INT NOT NULL DEFAULT 1"),
         ]
@@ -99,24 +101,35 @@ def run_migration() -> None:
                 conn.execute(text(f"ALTER TABLE `attendances` {ddl}"))
                 print(f"[MIGRATED] attendances.{col} added")
 
-        # AC-05: Allow NULL GPS coordinates/distance for manual makeup approvals
+        # AC-05: Allow NULL GPS coordinates/distance for manual makeup approvals & widen distance_meters
         conn.execute(
             text(
                 "ALTER TABLE `attendances` "
                 "MODIFY COLUMN `user_latitude` DECIMAL(10, 8) DEFAULT NULL, "
                 "MODIFY COLUMN `user_longitude` DECIMAL(11, 8) DEFAULT NULL, "
-                "MODIFY COLUMN `distance_meters` DECIMAL(8, 2) DEFAULT NULL"
+                "MODIFY COLUMN `distance_meters` DECIMAL(10, 2) DEFAULT NULL"
             )
         )
-        print("[MIGRATED] attendances GPS coords/distance set nullable for manual makeup approvals")
+        print("[MIGRATED] attendances GPS coords/distance set nullable and distance_meters widened to DECIMAL(10, 2)")
 
-        # AC-01: Indexes on replay-proof selfie hashes
+        # AC-01: Indexes on replay-proof selfie hashes & unique phase constraint
         if not _index_exists(conn, "attendances", "idx_att_user_sha256"):
             conn.execute(text("ALTER TABLE `attendances` ADD INDEX `idx_att_user_sha256` (`user_id`, `frame1_sha256`)"))
             print("[MIGRATED] attendances.idx_att_user_sha256 added")
         if not _index_exists(conn, "attendances", "idx_att_user_phash"):
             conn.execute(text("ALTER TABLE `attendances` ADD INDEX `idx_att_user_phash` (`user_id`, `frame1_phash`)"))
             print("[MIGRATED] attendances.idx_att_user_phash added")
+        if not _index_exists(conn, "attendances", "idx_att_frame2_sha256"):
+            conn.execute(text("ALTER TABLE `attendances` ADD INDEX `idx_att_frame2_sha256` (`frame2_sha256`)"))
+            print("[MIGRATED] attendances.idx_att_frame2_sha256 added")
+        if not _index_exists(conn, "attendances", "uk_att_event_user_phase"):
+            conn.execute(
+                text(
+                    "ALTER TABLE `attendances` "
+                    "ADD UNIQUE KEY `uk_att_event_user_phase` (`event_id`, `user_id`, `check_type`)"
+                )
+            )
+            print("[MIGRATED] attendances.uk_att_event_user_phase added")
 
         # AC-05: Duplicate evidence image hash on makeup_evidences
         if _table_exists(conn, "makeup_evidences"):
@@ -160,6 +173,23 @@ def run_migration() -> None:
                 )
             )
             print("[MIGRATED] attendance_challenges.attempt_count added")
+
+        # 3b. revoked_tokens table (JWT denylist)
+        if not _table_exists(conn, "revoked_tokens"):
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE `revoked_tokens` (
+                      `jti` VARCHAR(64) NOT NULL PRIMARY KEY COMMENT 'JWT ID (jti) đã bị thu hồi',
+                      `expires_at` DATETIME NOT NULL COMMENT 'Thời điểm hết hạn của JWT',
+                      `revoked_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'Thời điểm thu hồi JWT',
+                      INDEX `idx_revoked_tokens_expires_at` (`expires_at`)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+                    COMMENT='Danh sách JWT đã thu hồi (denylist)'
+                    """
+                )
+            )
+            print("[MIGRATED] Table `revoked_tokens` created")
 
         # 4. Update face_threshold_percent to calibrated 50%-60% range (default 55%)
         cur_th = conn.execute(

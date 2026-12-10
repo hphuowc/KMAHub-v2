@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { KmaApi } from '../../../core/api.js';
 import { describeSemesterMonths } from '../../../core/dataStore.js';
 import { useFeedback } from '../../../context/FeedbackContext.jsx';
+import LoadErrorState from '../../../components/LoadErrorState.jsx';
 
 const MONTH_OPTIONS = Array.from({ length: 12 }, (_, idx) => idx + 1);
 
@@ -59,6 +60,7 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
 
   const handleSaveConfig = async (e) => {
     e.preventDefault();
+    if (saving) return;
     if (!loaded) {
       toast.error('Chưa tải được cấu hình hiện tại. Vui lòng tải lại trước khi lưu.');
       return;
@@ -123,7 +125,11 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
           <h3 style={{ fontSize: 16, margin: 0, color: 'var(--color-primary)' }}>
             1. Cấu hình xác thực khuôn mặt, GPS, khung giờ &amp; học kỳ
           </h3>
-          <button type="submit" className="btn btn-primary btn-sm" disabled={saving || loading || !loaded}>
+          <button
+            type="submit"
+            className="btn btn-primary btn-sm"
+            disabled={saving || loading || !loaded || isHk1FullYear}
+          >
             {saving ? 'Đang lưu...' : 'Lưu cấu hình'}
           </button>
         </div>
@@ -133,29 +139,14 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
               Đang tải cấu hình hệ thống...
             </p>
           ) : !loaded ? (
-            <div
-              className="notice"
-              style={{
-                margin: 0,
-                borderColor: '#FECACA',
-                background: 'var(--color-error-bg)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 12,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div>
-                <div className="notice-title">Không thể tải cấu hình hệ thống hiện tại</div>
-                <p style={{ margin: 0 }}>
-                  Nút lưu đã được khóa an toàn để tránh ghi đè các tham số GPS và thời gian điểm danh hiện có.
-                </p>
-              </div>
-              <button type="button" className="btn btn-outline btn-sm" onClick={onRetryLoad}>
-                Thử tải lại
-              </button>
-            </div>
+            <LoadErrorState
+              variant="notice"
+              title="Không thể tải cấu hình hệ thống hiện tại"
+              message="Nút lưu đã được khóa an toàn để tránh ghi đè các tham số GPS và thời gian điểm danh hiện có."
+              onRetry={onRetryLoad}
+              retryLabel="Thử tải lại"
+              style={{ margin: 0, background: 'var(--color-error-bg)' }}
+            />
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
               {/* Face threshold */}

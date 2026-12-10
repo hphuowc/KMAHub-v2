@@ -1,27 +1,20 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
-import { KmaApi } from '../../core/api.js';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { downloadCsv, formatDateTimeVN } from '../../core/dataStore.js';
 import {
-  DEFAULT_PAGE_SIZE,
+  ACTION_GROUP_OPTIONS,
   formatMetaSeparator,
   classifyActionGroup,
 } from '../../core/listUtils.js';
+import { useClientPagination } from '../../hooks/useClientPagination.js';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 import MonthYearFilter, {
   extractAvailableYears,
   matchesMonthYear,
 } from '../../components/MonthYearFilter.jsx';
-
-const ACTION_GROUP_OPTIONS = [
-  { key: 'all', label: 'Tất cả hành động' },
-  { key: 'account', label: 'Tài khoản & Phân quyền' },
-  { key: 'event', label: 'Sự kiện' },
-  { key: 'attendance', label: 'Điểm danh' },
-  { key: 'makeup', label: 'Điểm danh bù' },
-  { key: 'system', label: 'Hệ thống & Xác thực' },
-];
 
 const ACTION_GROUP_BADGES = {
   account: { label: 'Tài khoản', cls: 'badge-warning' },
@@ -44,25 +37,31 @@ export default function ActivityLogsPage({ roleOverride }) {
   }, [role]);
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const reqSeqRef = useRef(0);
 
   const [actionGroup, setActionGroup] = useState('all');
   const [monthFilter, setMonthFilter] = useState('');
   const [yearFilter, setYearFilter] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
 
   const loadLogs = useCallback(async () => {
+    const reqId = ++reqSeqRef.current;
     setLoading(true);
+    setLoadError('');
     try {
       const res = await KmaApi.get('/auth/my-audit-logs?limit=1000');
+      if (reqSeqRef.current !== reqId) return;
       if (Array.isArray(res)) {
         setLogs(res);
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể tải nhật ký hoạt động cá nhân.');
+      if (isAbortError(err) || reqSeqRef.current !== reqId) return;
+      const msg = err.message || 'Không thể tải nhật ký hoạt động cá nhân.';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
-      setLoading(false);
+      if (reqSeqRef.current === reqId) setLoading(false);
     }
   }, [toast]);
 
@@ -95,17 +94,13 @@ export default function ActivityLogsPage({ roleOverride }) {
     });
   }, [logs, actionGroup, monthFilter, yearFilter, searchTerm]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredLogs.length / pageSize));
-  useEffect(() => {
-    if (page > totalPages) {
-      setPage(totalPages);
-    }
-  }, [page, totalPages]);
-
-  const pagedLogs = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filteredLogs.slice(start, start + pageSize);
-  }, [filteredLogs, page, pageSize]);
+  const {
+    page,
+    setPage,
+    pageSize,
+    setPageSize,
+    pagedItems: pagedLogs,
+  } = useClientPagination(filteredLogs);
 
   const handleExportCsv = () => {
     downloadCsv(
@@ -213,6 +208,8 @@ export default function ActivityLogsPage({ roleOverride }) {
       <div className="card">
         {loading ? (
           <div className="kma-table-empty">Đang tải nhật ký hoạt động...</div>
+        ) : loadError && logs.length === 0 ? (
+          <LoadErrorState message={loadError} onRetry={loadLogs} />
         ) : pagedLogs.length === 0 ? (
           <div className="kma-table-empty">
             {logs.length === 0

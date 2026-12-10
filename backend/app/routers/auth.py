@@ -4,12 +4,13 @@ File: backend/app/routers/auth.py
 """
 
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
-from sqlalchemy import extract, or_
+from sqlalchemy import or_
 
 from ..core.database import get_db
+from ..core.time_utils import apply_year_month_filter
 from ..core.security import (
     DUMMY_PASSWORD_HASH,
     verify_password,
@@ -55,43 +56,60 @@ def _canonicalize_login_identifier(raw_user: str) -> str:
     return cleaned
 
 
-def _check_login_rate_limit(client_ip: str, user_key: str) -> None:
-    _IP_LOGIN_LIMITER.check(
+def _refund_pre_lookup_login_slot(client_ip: str, user_key: str) -> None:
+    _IP_LOGIN_LIMITER.refund_one(client_ip)
+    if user_key:
+        _USER_IP_LOGIN_LIMITER.refund_one((client_ip, user_key))
+        _ACCOUNT_BURST_LIMITER.refund_one(user_key)
+
+
+def _consume_login_rate_limit(client_ip: str, user_key: str) -> None:
+    _IP_LOGIN_LIMITER.consume(
         client_ip,
         "Quá nhiều lần đăng nhập thất bại từ thiết bị này. Vui lòng thử lại sau vài phút.",
     )
-    _USER_IP_LOGIN_LIMITER.check(
-        (client_ip, user_key),
-        "Bạn đã nhập sai mật khẩu quá nhiều lần từ thiết bị này. Vui lòng chờ 5 phút rồi thử lại.",
-    )
-    _ACCOUNT_BURST_LIMITER.check(
-        user_key,
-        "Bạn đã nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau 5 phút.",
-    )
-
-
-def _check_canonical_login_rate_limit(client_ip: str, canonical_key: str) -> None:
-    _USER_IP_LOGIN_LIMITER.check(
-        (client_ip, canonical_key),
-        "Bạn đã nhập sai mật khẩu quá nhiều lần từ thiết bị này. Vui lòng chờ 5 phút rồi thử lại.",
-    )
-    _ACCOUNT_BURST_LIMITER.check(
-        canonical_key,
-        "Bạn đã nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau 5 phút.",
-    )
-
-
-def _record_login_failure(client_ip: str, user_key: str, canonical_key: Optional[str] = None) -> None:
-    _IP_LOGIN_LIMITER.record(client_ip)
     if user_key:
-        _USER_IP_LOGIN_LIMITER.record((client_ip, user_key))
-        _ACCOUNT_BURST_LIMITER.record(user_key)
-    if canonical_key:
-        _USER_IP_LOGIN_LIMITER.record((client_ip, canonical_key))
-        _ACCOUNT_BURST_LIMITER.record(canonical_key)
+        try:
+            _USER_IP_LOGIN_LIMITER.consume(
+                (client_ip, user_key),
+                "Bạn đã nhập sai mật khẩu quá nhiều lần từ thiết bị này. Vui lòng chờ 5 phút rồi thử lại.",
+            )
+        except HTTPException:
+            _IP_LOGIN_LIMITER.refund_one(client_ip)
+            raise
+        try:
+            _ACCOUNT_BURST_LIMITER.consume(
+                user_key,
+                "Bạn đã nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau 5 phút.",
+            )
+        except HTTPException:
+            _USER_IP_LOGIN_LIMITER.refund_one((client_ip, user_key))
+            _IP_LOGIN_LIMITER.refund_one(client_ip)
+            raise
+
+
+def _consume_canonical_login_rate_limit(client_ip: str, user_key: str, canonical_key: str) -> None:
+    try:
+        _USER_IP_LOGIN_LIMITER.consume(
+            (client_ip, canonical_key),
+            "Bạn đã nhập sai mật khẩu quá nhiều lần từ thiết bị này. Vui lòng chờ 5 phút rồi thử lại.",
+        )
+    except HTTPException:
+        _refund_pre_lookup_login_slot(client_ip, user_key)
+        raise
+    try:
+        _ACCOUNT_BURST_LIMITER.consume(
+            canonical_key,
+            "Bạn đã nhập sai mật khẩu quá nhiều lần. Vui lòng thử lại sau 5 phút.",
+        )
+    except HTTPException:
+        _USER_IP_LOGIN_LIMITER.refund_one((client_ip, canonical_key))
+        _refund_pre_lookup_login_slot(client_ip, user_key)
+        raise
 
 
 def _clear_login_failure(client_ip: str, user_key: str, canonical_key: Optional[str] = None) -> None:
+    _IP_LOGIN_LIMITER.refund_one(client_ip)
     if user_key:
         _USER_IP_LOGIN_LIMITER.clear((client_ip, user_key))
         _ACCOUNT_BURST_LIMITER.clear(user_key)
@@ -100,15 +118,15 @@ def _clear_login_failure(client_ip: str, user_key: str, canonical_key: Optional[
         _ACCOUNT_BURST_LIMITER.clear(canonical_key)
 
 
-def _check_change_pw_rate_limit(user_id: str) -> None:
-    _CHANGE_PW_LIMITER.check(
+def _consume_change_pw_rate_limit(user_id: str) -> None:
+    _CHANGE_PW_LIMITER.consume(
         user_id,
         "Bạn đã nhập sai mật khẩu hiện tại quá nhiều lần (tối đa 5 lần / 5 phút). Vui lòng thử lại sau.",
     )
 
 
-def _record_change_pw_failure(user_id: str) -> None:
-    _CHANGE_PW_LIMITER.record(user_id)
+def _refund_change_pw_slot(user_id: str) -> None:
+    _CHANGE_PW_LIMITER.refund_one(user_id)
 
 
 def _clear_change_pw_failure(user_id: str) -> None:
@@ -128,7 +146,7 @@ def _issue_user_token(user: User) -> str:
 
 
 @router.post("/login", response_model=TokenResponse)
-def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)):
+def login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
     """
     Login endpoint supporting student code, username, or @actvn.edu.vn email.
     - SEC-11: Rate-limited per IP and (IP, account); password verified BEFORE checking
@@ -140,7 +158,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     pre_lookup_key = _canonicalize_login_identifier(raw_user)
     client_ip = extract_client_ip(request)
 
-    _check_login_rate_limit(client_ip, pre_lookup_key)
+    _consume_login_rate_limit(client_ip, pre_lookup_key)
 
     user = (
         db.query(User)
@@ -157,7 +175,6 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     if not user:
         # Constant-time dummy bcrypt check to minimize timing enumeration
         verify_password(payload.password, DUMMY_PASSWORD_HASH)
-        _record_login_failure(client_ip, pre_lookup_key)
         record_login_event(
             db,
             user=None,
@@ -173,10 +190,9 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         )
 
     canonical_key = f"uid:{user.id}"
-    _check_canonical_login_rate_limit(client_ip, canonical_key)
+    _consume_canonical_login_rate_limit(client_ip, pre_lookup_key, canonical_key)
 
     if not verify_password(payload.password, user.password_hash):
-        _record_login_failure(client_ip, pre_lookup_key, canonical_key)
         record_login_event(
             db,
             user=user,
@@ -229,6 +245,7 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
     )
     db.commit()
 
+    response.headers["Cache-Control"] = "no-store"
     return TokenResponse(
         access_token=token,
         token_type="Bearer",
@@ -258,6 +275,7 @@ def get_me(current_user: User = Depends(get_current_user)):
 @router.post("/change-password", response_model=MessageResponse)
 def change_password(
     payload: ChangePasswordRequest,
+    response: Response,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -268,14 +286,15 @@ def change_password(
     - SEC-M01: Per-user sliding-window rate limit (5 failed attempts / 5 min).
     - R2-DEC-02: Clears `must_change_password` and rejects reusing the default ID/current password.
     """
-    _check_change_pw_rate_limit(current_user.id)
+    _consume_change_pw_rate_limit(current_user.id)
 
     if not verify_password(payload.old_password, current_user.password_hash):
-        _record_change_pw_failure(current_user.id)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Mật khẩu hiện tại không chính xác.",
         )
+
+    _refund_change_pw_slot(current_user.id)
 
     if payload.new_password == payload.old_password:
         raise HTTPException(
@@ -296,21 +315,36 @@ def change_password(
             detail="Mật khẩu mới không được trùng với mật khẩu mặc định của hệ thống.",
         )
 
-    _clear_change_pw_failure(current_user.id)
-    current_user.password_hash = get_password_hash(payload.new_password)
-    current_user.must_change_password = False
-    current_user.token_version = int(current_user.token_version or 1) + 1
+    new_password_hash = get_password_hash(payload.new_password)
+    locked_user = (
+        db.query(User)
+        .filter(User.id == current_user.id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not locked_user or not locked_user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+        )
+
+    _clear_change_pw_failure(locked_user.id)
+    locked_user.password_hash = new_password_hash
+    locked_user.must_change_password = False
+    locked_user.token_version = int(locked_user.token_version or 1) + 1
     record_audit_log(
         db,
-        current_user,
+        locked_user,
         action="Đổi mật khẩu tài khoản",
-        target=f"{current_user.student_code or current_user.username} ({current_user.full_name})",
+        target=f"{locked_user.student_code or locked_user.username} ({locked_user.full_name})",
         detail="Người dùng tự đổi mật khẩu mới và thu hồi phiên đăng nhập cũ.",
     )
     db.commit()
-    db.refresh(current_user)
+    db.refresh(locked_user)
 
-    fresh_token = _issue_user_token(current_user)
+    fresh_token = _issue_user_token(locked_user)
+    response.headers["Cache-Control"] = "no-store"
     return MessageResponse(
         message="Đổi mật khẩu thành công. Các phiên đăng nhập cũ trên thiết bị khác đã được thu hồi.",
         data={
@@ -326,11 +360,11 @@ def logout_current_session(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """F-02: Revokes the current session JWT immediately via server-side `jti` denylist."""
+    """F-02: Revokes the current session JWT immediately via transactional server-side `jti` denylist."""
     if credentials and credentials.credentials:
         payload = decode_access_token(credentials.credentials)
         if payload:
-            revoke_jti(payload.get("jti"), payload.get("exp"))
+            revoke_jti(payload.get("jti"), payload.get("exp"), db=db)
     record_audit_log(
         db,
         current_user,
@@ -347,13 +381,25 @@ def logout_all_sessions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """SEC-05: Revokes ALL active JWT tokens for the user by incrementing `token_version`."""
-    current_user.token_version = int(current_user.token_version or 1) + 1
+    """SEC-05: Revokes ALL active JWT tokens for the user by atomically incrementing `token_version`."""
+    locked_user = (
+        db.query(User)
+        .filter(User.id == current_user.id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not locked_user or not locked_user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+        )
+    locked_user.token_version = int(locked_user.token_version or 1) + 1
     record_audit_log(
         db,
-        current_user,
+        locked_user,
         action="Đăng xuất tất cả thiết bị",
-        target=f"{current_user.student_code or current_user.username} ({current_user.full_name})",
+        target=f"{locked_user.student_code or locked_user.username} ({locked_user.full_name})",
         detail="Thu hồi toàn bộ phiên đăng nhập trên mọi thiết bị.",
     )
     db.commit()
@@ -376,10 +422,7 @@ def get_my_login_history(
     query = db.query(LoginHistory).filter(LoginHistory.user_id == current_user.id)
     if status_filter and status_filter != "all":
         query = query.filter(LoginHistory.status == status_filter.upper())
-    if year:
-        query = query.filter(extract("year", LoginHistory.logged_in_at) == year)
-    if month:
-        query = query.filter(extract("month", LoginHistory.logged_in_at) == month)
+    query = apply_year_month_filter(query, LoginHistory.logged_in_at, year, month)
     if search and search.strip():
         s = f"%{escape_like(search.strip())}%"
         query = query.filter(
@@ -444,10 +487,7 @@ def get_my_audit_logs(
         query = query.filter(AuditLog.actor_id == current_user.id)
 
     query = apply_audit_action_group_filter(query, action_group)
-    if year:
-        query = query.filter(extract("year", AuditLog.created_at) == year)
-    if month:
-        query = query.filter(extract("month", AuditLog.created_at) == month)
+    query = apply_year_month_filter(query, AuditLog.created_at, year, month)
     if search and search.strip():
         s = f"%{escape_like(search.strip())}%"
         query = query.filter(

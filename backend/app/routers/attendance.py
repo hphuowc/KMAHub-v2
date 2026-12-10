@@ -13,6 +13,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 from starlette.concurrency import run_in_threadpool
 
@@ -37,6 +38,7 @@ from ..schemas.schemas import (
 from ..services.event_helpers import evaluate_student_event_drl
 from ..services.gps_geofence import is_within_geofence
 from ..services.face_ai import (
+    PASSIVE_STRONG_SPOOF_THRESHOLD,
     compute_image_hashes,
     get_ai_engine_status,
     hamming_distance_hex,
@@ -65,6 +67,107 @@ _ATT_VERIFY_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=30, 
 def _is_mobile_user_agent(ua: str) -> bool:
     lowered = (ua or "").lower()
     return any(tok in lowered for tok in _MOBILE_UA_TOKENS)
+
+
+def _assert_mobile_client(request: Request) -> None:
+    if settings.BLOCK_DESKTOP_ATTENDANCE and not _is_mobile_user_agent(request.headers.get("user-agent", "")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chính sách an toàn yêu cầu điểm danh trực tiếp trên điện thoại cá nhân (không dùng trình duyệt máy tính).",
+        )
+
+
+def _assert_phase_open_and_unclaimed(
+    db: Session,
+    event: Event,
+    user: User,
+    phase: Optional[str],
+    cfg: dict,
+    now,
+) -> str:
+    """
+    Validates (or resolves) the attendance phase against the live event window, checks `midcheck_enabled`,
+    and enforces single-phase idempotency + no pending makeup request.
+    """
+    win = evaluate_attendance_window(
+        start_time=event.start_time,
+        end_time=event.end_time,
+        now=now,
+        checkin_before_min=cfg["checkin_window_before"],
+        checkin_after_min=cfg["checkin_window_after"],
+        checkout_before_min=cfg["checkout_window_before"],
+        checkout_after_min=cfg["checkout_window_after"],
+        manual_phase=event.manual_phase,
+        manual_phase_expires_at=event.manual_phase_expires_at,
+    )
+
+    requested_phase = (phase or "").strip().upper()
+    if requested_phase:
+        if requested_phase not in ("CHECKIN", "MIDCHECK", "CHECKOUT"):
+            raise HTTPException(
+                status_code=400,
+                detail="Loại điểm danh phải là CHECKIN, MIDCHECK hoặc CHECKOUT.",
+            )
+        resolved_phase = requested_phase
+    else:
+        if win["active_phase"] == "CLOSED":
+            raise HTTPException(
+                status_code=400,
+                detail="Hiện đang ngoài khung thời gian điểm danh của sự kiện.",
+            )
+        resolved_phase = win["active_phase"]
+
+    if resolved_phase == "MIDCHECK" and not bool(event.midcheck_enabled):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sự kiện này không bật lượt điểm danh giữa giờ (MIDCHECK).",
+        )
+
+    if requested_phase and (
+        (resolved_phase == "CHECKIN" and not win["in_checkin"])
+        or (resolved_phase == "MIDCHECK" and not win["in_midcheck"])
+        or (resolved_phase == "CHECKOUT" and not win["in_checkout"])
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Hiện đang ngoài khung thời gian mở lượt {resolved_phase} của sự kiện.",
+        )
+
+    # Idempotency check (AC-08: also block finalized REJECTED/INVALID)
+    existing_phase = (
+        db.query(Attendance)
+        .filter(
+            Attendance.event_id == event.id,
+            Attendance.user_id == user.id,
+            Attendance.check_type == resolved_phase,
+            Attendance.validation_status.in_(
+                ["VALID", "MANUAL_APPROVED", "PENDING_REVIEW", "REJECTED", "INVALID"]
+            ),
+        )
+        .order_by(Attendance.id.desc())
+        .first()
+    )
+    if existing_phase:
+        if existing_phase.validation_status in ("VALID", "MANUAL_APPROVED"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Bạn đã hoàn tất lượt {resolved_phase} hợp lệ cho sự kiện này rồi.",
+            )
+        if existing_phase.validation_status in ("REJECTED", "INVALID"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Lượt {resolved_phase} của bạn đã bị từ chối hoặc xác định không hợp lệ trước đó. "
+                    "Vui lòng liên hệ BTC nếu cần hỗ trợ."
+                ),
+            )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Lượt {resolved_phase} của bạn đã được ghi nhận và đang chờ BTC xét duyệt.",
+        )
+
+    _assert_no_pending_makeup(db, event, user.id, resolved_phase)
+    return resolved_phase
 
 
 def _assert_student_event_ready(db: Session, event_id: str, current_user: User) -> Event:
@@ -96,6 +199,34 @@ def _assert_student_event_ready(db: Session, event_id: str, current_user: User) 
             detail="Bạn chưa đăng ký tham gia sự kiện này.",
         )
     return event
+
+
+def _assert_no_pending_makeup(
+    db: Session,
+    event: Event,
+    user_id: str,
+    phase: str,
+    for_update: bool = False,
+) -> None:
+    """AC-05: Rejects live attendance when a PENDING_REVIEW makeup request already covers this phase."""
+    covering_types = (
+        [phase, "BOTH"]
+        if phase in ("CHECKIN", "CHECKOUT") or (phase == "MIDCHECK" and bool(event.midcheck_enabled))
+        else [phase]
+    )
+    q = db.query(MakeupRequest.id).filter(
+        MakeupRequest.event_id == event.id,
+        MakeupRequest.user_id == user_id,
+        MakeupRequest.status == "PENDING_REVIEW",
+        MakeupRequest.check_type.in_(covering_types),
+    )
+    if for_update:
+        q = q.with_for_update()
+    if q.first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Bạn đã gửi đơn điểm danh bù đang chờ duyệt cho lượt này.",
+        )
 
 
 @router.get("/window-config")
@@ -139,11 +270,7 @@ def create_attendance_session(
     - Verifies active phase (Check-in / Midcheck / Check-out) and idempotency.
     - Issues a one-time 25s `session_nonce` and a random head-turn direction (`LEFT` or `RIGHT`).
     """
-    if settings.BLOCK_DESKTOP_ATTENDANCE and not _is_mobile_user_agent(request.headers.get("user-agent", "")):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Chính sách an toàn yêu cầu điểm danh trực tiếp trên điện thoại cá nhân (không dùng trình duyệt máy tính).",
-        )
+    _assert_mobile_client(request)
 
     _ATT_SESSION_LIMITER.consume(
         current_user.id,
@@ -153,71 +280,24 @@ def create_attendance_session(
     event = _assert_student_event_ready(db, payload.event_id, current_user)
     cfg = get_runtime_config(db)
     now = vn_now()
-    win = evaluate_attendance_window(
-        start_time=event.start_time,
-        end_time=event.end_time,
-        now=now,
-        checkin_before_min=cfg["checkin_window_before"],
-        checkin_after_min=cfg["checkin_window_after"],
-        checkout_before_min=cfg["checkout_window_before"],
-        checkout_after_min=cfg["checkout_window_after"],
-        manual_phase=event.manual_phase,
-        manual_phase_expires_at=event.manual_phase_expires_at,
-    )
-
-    requested_phase = (payload.check_type or "").strip().upper()
-    if requested_phase:
-        if requested_phase not in ("CHECKIN", "MIDCHECK", "CHECKOUT"):
-            raise HTTPException(status_code=400, detail="Loại điểm danh phải là CHECKIN, MIDCHECK hoặc CHECKOUT.")
-        if (
-            (requested_phase == "CHECKIN" and not win["in_checkin"])
-            or (requested_phase == "MIDCHECK" and not win["in_midcheck"])
-            or (requested_phase == "CHECKOUT" and not win["in_checkout"])
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Hiện đang ngoài khung thời gian mở lượt {requested_phase} của sự kiện.",
-            )
-        phase = requested_phase
-    else:
-        if win["active_phase"] == "CLOSED":
-            raise HTTPException(status_code=400, detail="Hiện đang ngoài khung thời gian điểm danh của sự kiện.")
-        phase = win["active_phase"]
-
-    # Idempotency check before issuing session nonce (AC-08: also block finalized REJECTED/INVALID)
-    existing_phase = (
-        db.query(Attendance)
-        .filter(
-            Attendance.event_id == event.id,
-            Attendance.user_id == current_user.id,
-            Attendance.check_type == phase,
-            Attendance.validation_status.in_(["VALID", "MANUAL_APPROVED", "PENDING_REVIEW", "REJECTED", "INVALID"]),
-        )
-        .order_by(Attendance.id.desc())
-        .first()
-    )
-    if existing_phase:
-        if existing_phase.validation_status in ("VALID", "MANUAL_APPROVED"):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Bạn đã hoàn tất lượt {phase} hợp lệ cho sự kiện này rồi.",
-            )
-        if existing_phase.validation_status in ("REJECTED", "INVALID"):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Lượt {phase} của bạn đã bị từ chối hoặc xác định không hợp lệ trước đó. Vui lòng liên hệ BTC nếu cần hỗ trợ.",
-            )
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Lượt {phase} của bạn đã được ghi nhận và đang chờ BTC xét duyệt.",
-        )
+    phase = _assert_phase_open_and_unclaimed(db, event, current_user, payload.check_type, cfg, now)
 
     mode = event.attendance_mode or "kiosk_qr"
     qr_verified = False
     if mode == "kiosk_qr":
         if not event.kiosk_secret:
-            event.kiosk_secret = generate_kiosk_secret()
-            db.flush()
+            locked_ev = (
+                db.query(Event)
+                .filter(Event.id == event.id)
+                .populate_existing()
+                .with_for_update()
+                .first()
+            )
+            if locked_ev and not locked_ev.kiosk_secret:
+                locked_ev.kiosk_secret = generate_kiosk_secret()
+                db.flush()
+            if locked_ev:
+                event = locked_ev
         ok_qr, qr_msg = verify_kiosk_qr_payload(
             payload=payload.qr_payload or "",
             expected_event_id=event.id,
@@ -259,6 +339,7 @@ def create_attendance_session(
             AttendanceChallenge.created_at >= window_start,
         )
         .order_by(AttendanceChallenge.created_at.desc())
+        .with_for_update()
         .all()
     )
 
@@ -339,11 +420,7 @@ async def verify_attendance(
     - Routes blatant fraud/spoofing/replay/far-GPS directly to INVALID without polluting BTC queue (AC-04).
     - Omits numeric biometric score oracles from RETRY messages & audit logs (AC-07).
     """
-    if settings.BLOCK_DESKTOP_ATTENDANCE and not _is_mobile_user_agent(request.headers.get("user-agent", "")):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Chính sách an toàn yêu cầu điểm danh trực tiếp trên điện thoại cá nhân (không dùng trình duyệt máy tính).",
-        )
+    _assert_mobile_client(request)
 
     _ATT_VERIFY_LIMITER.consume(
         current_user.id,
@@ -351,8 +428,8 @@ async def verify_attendance(
     )
 
     event = _assert_student_event_ready(db, event_id, current_user)
-    phase = check_type.strip().upper()
-    if phase not in ("CHECKIN", "MIDCHECK", "CHECKOUT"):
+    raw_phase = check_type.strip().upper()
+    if raw_phase not in ("CHECKIN", "MIDCHECK", "CHECKOUT"):
         raise HTTPException(status_code=400, detail="Loại điểm danh phải là CHECKIN, MIDCHECK hoặc CHECKOUT.")
 
     # SEC-M03: Validate finite GPS coordinates within Earth bounds before claiming attempt or running AI
@@ -371,57 +448,10 @@ async def verify_attendance(
 
     mode = event.attendance_mode or "kiosk_qr"
     now = vn_now()
-
-    # 1. Idempotency check BEFORE saving files (AC-08: also block finalized REJECTED/INVALID)
-    existing_phase = (
-        db.query(Attendance)
-        .filter(
-            Attendance.event_id == event.id,
-            Attendance.user_id == current_user.id,
-            Attendance.check_type == phase,
-            Attendance.validation_status.in_(["VALID", "MANUAL_APPROVED", "PENDING_REVIEW", "REJECTED", "INVALID"]),
-        )
-        .order_by(Attendance.id.desc())
-        .first()
-    )
-    if existing_phase:
-        if existing_phase.validation_status in ("VALID", "MANUAL_APPROVED"):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Bạn đã hoàn tất lượt {phase} hợp lệ cho sự kiện này rồi.",
-            )
-        if existing_phase.validation_status in ("REJECTED", "INVALID"):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Lượt {phase} của bạn đã bị từ chối hoặc xác định không hợp lệ trước đó. Vui lòng liên hệ BTC nếu cần hỗ trợ.",
-            )
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Lượt {phase} của bạn đã được ghi nhận và đang chờ BTC xét duyệt.",
-        )
-
-    # 2. Enforce live attendance window (supports BTC 1-click manual_phase)
     cfg = get_runtime_config(db)
-    win = evaluate_attendance_window(
-        start_time=event.start_time,
-        end_time=event.end_time,
-        now=now,
-        checkin_before_min=cfg["checkin_window_before"],
-        checkin_after_min=cfg["checkin_window_after"],
-        checkout_before_min=cfg["checkout_window_before"],
-        checkout_after_min=cfg["checkout_window_after"],
-        manual_phase=event.manual_phase,
-        manual_phase_expires_at=event.manual_phase_expires_at,
-    )
-    if (
-        (phase == "CHECKIN" and not win["in_checkin"])
-        or (phase == "MIDCHECK" and not win["in_midcheck"])
-        or (phase == "CHECKOUT" and not win["in_checkout"])
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Hiện đang ngoài khung thời gian mở {phase} của sự kiện.",
-        )
+
+    # 1-2. Enforce live attendance window + idempotency + no pending makeup BEFORE saving files
+    phase = _assert_phase_open_and_unclaimed(db, event, current_user, raw_phase, cfg, now)
 
     # 3. Validate mandatory one-time session nonce (required for BOTH kiosk_qr and gps_only — SEC-AUD-05)
     cleaned_nonce = (session_nonce or "").strip()
@@ -486,7 +516,7 @@ async def verify_attendance(
     frame1_bytes, frame1_name = await read_and_validate_uploaded_image(face_image)
     frame2_bytes, frame2_name = await read_and_validate_uploaded_image(face_image_2)
 
-    # AC-08: Lock AttendanceChallenge row FOR UPDATE to serialize concurrent /verify calls on the same nonce
+    # AC-08: Lock AttendanceChallenge row FOR UPDATE with populate_existing() to bypass identity-map cache
     locked_challenge = (
         db.query(AttendanceChallenge)
         .filter(
@@ -495,6 +525,7 @@ async def verify_attendance(
             AttendanceChallenge.event_id == event.id,
             AttendanceChallenge.check_type == phase,
         )
+        .populate_existing()
         .with_for_update()
         .first()
     )
@@ -516,35 +547,54 @@ async def verify_attendance(
 
     # AC-01: Compute SHA-256 & 64-bit dHash for replay detection before running ONNX
     frame1_sha256, frame1_phash = await run_in_threadpool(compute_image_hashes, frame1_bytes)
-    frame2_sha256, _ = await run_in_threadpool(compute_image_hashes, frame2_bytes)
+    frame2_sha256, frame2_phash = await run_in_threadpool(compute_image_hashes, frame2_bytes)
 
     is_replay = (frame1_sha256 == frame2_sha256)
-    if not is_replay:
-        prior_hashes = (
-            db.query(Attendance.frame1_sha256, Attendance.frame1_phash)
+    submitted_shas = [s for s in {frame1_sha256, frame2_sha256} if s]
+    if not is_replay and submitted_shas:
+        exact_sha_hit = (
+            db.query(Attendance.id)
             .filter(
                 Attendance.user_id == current_user.id,
                 or_(
-                    Attendance.frame1_sha256.isnot(None),
+                    Attendance.frame1_sha256.in_(submitted_shas),
+                    Attendance.frame2_sha256.in_(submitted_shas),
+                ),
+            )
+            .first()
+        )
+        if exact_sha_hit is not None:
+            is_replay = True
+
+    submitted_phashes = [p for p in (frame1_phash, frame2_phash) if p]
+    if not is_replay and submitted_phashes:
+        prior_phashes = (
+            db.query(Attendance.frame1_phash, Attendance.frame2_phash)
+            .filter(
+                Attendance.user_id == current_user.id,
+                or_(
                     Attendance.frame1_phash.isnot(None),
+                    Attendance.frame2_phash.isnot(None),
                 ),
             )
             .all()
         )
-        for prior_sha, prior_phash in prior_hashes:
-            if prior_sha and prior_sha == frame1_sha256:
-                is_replay = True
-                break
-            if frame1_phash and prior_phash and hamming_distance_hex(frame1_phash, prior_phash) <= 6:
-                is_replay = True
+        for prior_phash1, prior_phash2 in prior_phashes:
+            for sub_ph in submitted_phashes:
+                if (prior_phash1 and hamming_distance_hex(sub_ph, prior_phash1) <= 6) or (
+                    prior_phash2 and hamming_distance_hex(sub_ph, prior_phash2) <= 6
+                ):
+                    is_replay = True
+                    break
+            if is_replay:
                 break
 
     # 5. Save validated Frame 1 & Frame 2 safely under protected `/api/media/attendance/`
     captured_url = None
     frame2_url = None
     try:
-        captured_url, _ = save_image_bytes(frame1_bytes, frame1_name, "attendance")
-        frame2_url, _ = save_image_bytes(frame2_bytes, frame2_name, "attendance")
+        captured_url, _ = await run_in_threadpool(save_image_bytes, frame1_bytes, frame1_name, "attendance")
+        frame2_url, _ = await run_in_threadpool(save_image_bytes, frame2_bytes, frame2_name, "attendance")
 
         # 5. GPS Geofencing + Accuracy check (AC-02: require strictly positive gps_accuracy > 0)
         base_radius = int(event.radius_meters or cfg["default_radius"])
@@ -566,7 +616,9 @@ async def verify_attendance(
             and math.isfinite(gps_accuracy)
             and float(gps_accuracy) > 0.0
         )
-        stored_gps_accuracy = round(float(gps_accuracy), 2) if valid_acc_value else None
+        stored_gps_accuracy = (
+            min(round(float(gps_accuracy), 2), 999999.99) if valid_acc_value else None
+        )
         acc_ok = bool(valid_acc_value and float(gps_accuracy) <= max_acc)
         gps_valid = bool(gps_in_radius and acc_ok)
 
@@ -579,7 +631,16 @@ async def verify_attendance(
         if is_replay:
             outcome = None
         else:
-            async with _FACE_AI_SEMAPHORE:
+            sem_acquired = False
+            try:
+                await asyncio.wait_for(_FACE_AI_SEMAPHORE.acquire(), timeout=15.0)
+                sem_acquired = True
+            except asyncio.TimeoutError:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Hệ thống nhận diện khuôn mặt đang bận xử lý nhiều yêu cầu. Vui lòng thử lại sau vài giây.",
+                )
+            try:
                 outcome = await run_in_threadpool(
                     verify_attendance_faces_onnx,
                     user_id=current_user.id,
@@ -594,6 +655,9 @@ async def verify_attendance(
                     max_attempts=3,
                     allow_demo_auto_pass=settings.ALLOW_DEMO_FACE_AUTO_PASS,
                 )
+            finally:
+                if sem_acquired:
+                    _FACE_AI_SEMAPHORE.release()
 
         # Zone 2 (RETRY): Return immediately on attempts 1..2 without polluting DB or BTC queue
         # (AC-01 / AC-04: never retry on replay detection; AC-07: no numeric score oracle in message/audit_logs)
@@ -689,7 +753,7 @@ async def verify_attendance(
             # (never allow far-GPS, strong passive spoof, or <25% stranger face into BTC PENDING_REVIEW on any attempt)
             is_hard_invalid = (not is_valid) and (
                 (not gps_valid and distance_meters > allowed_radius * 2)
-                or (outcome.fas_score is not None and outcome.fas_score < 0.28)
+                or (outcome.fas_score is not None and outcome.fas_score < PASSIVE_STRONG_SPOOF_THRESHOLD)
                 or (
                     has_registered_profile
                     and outcome.raw_cosine is not None
@@ -721,15 +785,21 @@ async def verify_attendance(
         clean_note = note_str.rstrip(".")
 
         # SEC-AUD-03: Lock student's EventRegistration row & atomically consume session nonce
-        (
+        locked_reg = (
             db.query(EventRegistration)
             .filter(
                 EventRegistration.event_id == event.id,
                 EventRegistration.user_id == current_user.id,
+                EventRegistration.status == "registered",
             )
             .with_for_update()
             .first()
         )
+        if locked_reg is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Trạng thái đăng ký sự kiện của bạn không còn hợp lệ.",
+            )
         dup_phase = (
             db.query(Attendance.id)
             .filter(
@@ -738,6 +808,7 @@ async def verify_attendance(
                 Attendance.check_type == phase,
                 Attendance.validation_status.in_(["VALID", "MANUAL_APPROVED", "PENDING_REVIEW", "REJECTED", "INVALID"]),
             )
+            .with_for_update()
             .first()
         )
         if dup_phase:
@@ -745,6 +816,8 @@ async def verify_attendance(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Lượt {phase} của bạn đã được ghi nhận trước đó.",
             )
+
+        _assert_no_pending_makeup(db, event, current_user.id, phase, for_update=True)
 
         consumed_rows = (
             db.query(AttendanceChallenge)
@@ -777,6 +850,8 @@ async def verify_attendance(
             frame2_image_url=frame2_url,
             frame1_sha256=frame1_sha256,
             frame1_phash=frame1_phash,
+            frame2_sha256=frame2_sha256,
+            frame2_phash=frame2_phash,
             liveness_passed=liveness_passed_final,
             liveness_score=liveness_score_final,
             liveness_challenge=challenge_dir,
@@ -817,6 +892,16 @@ async def verify_attendance(
         )
         db.commit()
         db.refresh(record)
+    except IntegrityError:
+        db.rollback()
+        if captured_url:
+            delete_uploaded_file(captured_url)
+        if frame2_url:
+            delete_uploaded_file(frame2_url)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Lượt {phase} của bạn đã được ghi nhận trước đó.",
+        )
     except Exception:
         db.rollback()
         if captured_url:

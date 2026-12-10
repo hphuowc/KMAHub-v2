@@ -1,5 +1,5 @@
-import { createContext, useContext, useState, useCallback, useEffect, useMemo } from 'react';
-import { KmaApi } from '../core/api.js';
+import { createContext, useContext, useState, useCallback, useEffect, useMemo, useRef } from 'react';
+import { KmaApi, isAbortError } from '../core/api.js';
 import { formatRelativeTimeVN } from '../core/dataStore.js';
 import { useAuth } from './AuthContext.jsx';
 
@@ -45,25 +45,58 @@ function mapApiNotification(n, role) {
 export function NotificationProvider({ children }) {
   const { user } = useAuth();
   const [items, setItems] = useState([]);
+  const reqSeqRef = useRef(0);
+  const abortRef = useRef(null);
+
+  const abortInFlight = useCallback(() => {
+    reqSeqRef.current += 1;
+    if (abortRef.current) {
+      try {
+        abortRef.current.abort();
+      } catch {
+        // ignore abort errors
+      }
+      abortRef.current = null;
+    }
+  }, []);
 
   const refreshNotifications = useCallback(async () => {
+    abortInFlight();
     if (!user?.isAuthenticated || user?.mustChangePassword) {
       setItems([]);
       return;
     }
+    const reqId = reqSeqRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
-      const res = await KmaApi.get('/notifications');
+      const res = await KmaApi.get('/notifications', { signal: controller.signal });
+      if (reqSeqRef.current !== reqId) return;
       if (Array.isArray(res)) {
         setItems(res.map((n) => mapApiNotification(n, user.role)));
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || reqSeqRef.current !== reqId) {
+        return;
+      }
       // Giữ trạng thái hiện tại nếu lỗi mạng tạm thời
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+      }
     }
-  }, [user?.isAuthenticated, user?.role, user?.dbUserId, user?.mustChangePassword]);
+  }, [user?.isAuthenticated, user?.role, user?.dbUserId, user?.mustChangePassword, abortInFlight]);
 
   useEffect(() => {
-    refreshNotifications();
-  }, [refreshNotifications]);
+    abortInFlight();
+    setItems([]);
+    if (user?.isAuthenticated && !user?.mustChangePassword) {
+      refreshNotifications();
+    }
+    return () => {
+      abortInFlight();
+    };
+  }, [user?.dbUserId, user?.isAuthenticated, user?.mustChangePassword, refreshNotifications, abortInFlight]);
 
   useEffect(() => {
     if (!user?.isAuthenticated || user?.mustChangePassword) return undefined;
@@ -72,7 +105,16 @@ export function NotificationProvider({ children }) {
         refreshNotifications();
       }
     }, 60000);
-    return () => clearInterval(pollId);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        refreshNotifications();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      clearInterval(pollId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [user?.isAuthenticated, user?.mustChangePassword, refreshNotifications]);
 
   const getItems = useCallback(() => items, [items]);
@@ -95,8 +137,10 @@ export function NotificationProvider({ children }) {
     setItems((prev) => prev.map((i) => ({ ...i, unread: false })));
     try {
       await KmaApi.post('/notifications/read-all');
+      return true;
     } catch {
       await refreshNotifications();
+      return false;
     }
   }, [refreshNotifications]);
 

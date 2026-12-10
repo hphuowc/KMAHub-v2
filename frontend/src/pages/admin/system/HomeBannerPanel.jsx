@@ -52,6 +52,7 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
   };
 
   const handleUploadBanner = async () => {
+    if (bannerBusy) return;
     if (!bannerFile) {
       toast.warning('Vui lòng chọn tệp ảnh banner (JPG/PNG/WEBP) trước.');
       return;
@@ -76,6 +77,7 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
   };
 
   const handleSaveBannerMode = async () => {
+    if (bannerBusy) return;
     setBannerBusy(true);
     try {
       const res = await KmaApi.patch('/admin/system-config/home-banner', { mode: bannerMode });
@@ -91,6 +93,7 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
   };
 
   const handleResetDefaultBanner = async () => {
+    if (bannerBusy) return;
     const ok = await confirm({
       title: 'Khôi phục banner mặc định',
       message:

@@ -1,7 +1,8 @@
-import { Suspense, useState } from 'react';
-import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { Suspense, useEffect, useState } from 'react';
+import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import LiveClock from '../components/LiveClock.jsx';
 import NotificationPopover from '../components/NotificationPopover.jsx';
+import RouteLoader from '../components/RouteLoader.jsx';
 import { useAuth } from '../context/AuthContext.jsx';
 
 export default function DashboardSidebarLayout({
@@ -17,11 +18,25 @@ export default function DashboardSidebarLayout({
 }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const { logout } = useAuth();
+  const location = useLocation();
   const navigate = useNavigate();
+
+  useEffect(() => {
+    setSidebarOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!sidebarOpen) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setSidebarOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sidebarOpen]);
 
   const handleLogout = (e) => {
     e.preventDefault();
-    logout(false);
+    logout();
     navigate('/login');
   };
 
@@ -35,7 +50,7 @@ export default function DashboardSidebarLayout({
       <aside className={`sidebar${sidebarOpen ? ' open' : ''}`}>
         <div className="sidebar-brand">
           <img
-            src="/images/kma-logo.png"
+            src="/images/kma-logo.webp"
             alt="Logo Học viện Kỹ thuật Mật mã"
             className="sidebar-brand-logo"
           />
@@ -114,6 +129,7 @@ export default function DashboardSidebarLayout({
               className="mobile-menu-btn"
               onClick={() => setSidebarOpen((prev) => !prev)}
               aria-label="Mở thanh điều hướng"
+              aria-expanded={sidebarOpen}
             >
               <svg
                 width="22"
@@ -158,14 +174,7 @@ export default function DashboardSidebarLayout({
         </div>
 
         <div className="btc-content">
-          <Suspense
-            fallback={
-              <div className="kma-route-loader" role="status" aria-live="polite">
-                <span className="kma-route-spinner" aria-hidden="true" />
-                <span>Đang tải...</span>
-              </div>
-            }
-          >
+          <Suspense fallback={<RouteLoader />}>
             <Outlet />
           </Suspense>
         </div>

@@ -1,24 +1,33 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { formatDateTimeVN } from '../../core/dataStore.js';
 import { formatMetaSeparator } from '../../core/listUtils.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 
 export default function DashboardPage() {
   const { toast } = useFeedback();
   const [stats, setStats] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const reqSeqRef = useRef(0);
 
   const loadDashboard = useCallback(async () => {
+    const reqId = ++reqSeqRef.current;
     setLoading(true);
+    setLoadError('');
     try {
       const res = await KmaApi.get('/admin/dashboard');
+      if (reqSeqRef.current !== reqId) return;
       setStats(res);
     } catch (err) {
-      toast.error(err.message || 'Không thể tải dữ liệu tổng quan Quản trị.');
+      if (isAbortError(err) || reqSeqRef.current !== reqId) return;
+      const msg = err.message || 'Không thể tải dữ liệu tổng quan Quản trị.';
+      setLoadError(msg);
+      toast.error(msg);
     } finally {
-      setLoading(false);
+      if (reqSeqRef.current === reqId) setLoading(false);
     }
   }, [toast]);
 
@@ -36,6 +45,15 @@ export default function DashboardPage() {
           Tổng quan quản trị
         </h1>
       </div>
+
+      {loadError && !stats && !loading && (
+        <LoadErrorState
+          variant="notice"
+          title="Không thể tải dữ liệu tổng quan Quản trị"
+          message={loadError}
+          onRetry={loadDashboard}
+        />
+      )}
 
       <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 28 }}>
         <div className="stat-card">
@@ -76,6 +94,8 @@ export default function DashboardPage() {
           </div>
           {loading ? (
             <div className="kma-table-empty">Đang tải nhật ký hệ thống...</div>
+          ) : loadError && recentLogs.length === 0 ? (
+            <LoadErrorState message={loadError} onRetry={loadDashboard} />
           ) : recentLogs.length === 0 ? (
             <div className="kma-table-empty">Chưa có nhật ký thao tác nào.</div>
           ) : (

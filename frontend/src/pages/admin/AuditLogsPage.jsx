@@ -1,13 +1,16 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
-import { KmaApi } from '../../core/api.js';
+import { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { downloadCsv, formatDateTimeVN } from '../../core/dataStore.js';
 import {
+  LOGIN_STATUS_META,
+  ACTION_GROUP_OPTIONS,
   formatMetaSeparator,
   classifyActionGroup,
 } from '../../core/listUtils.js';
-import { useTableSelection } from '../../hooks/useTableSelection.js';
+import { useClientPagination } from '../../hooks/useClientPagination.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 import MonthYearFilter, {
   extractAvailableYears,
   matchesMonthYear,
@@ -21,21 +24,6 @@ const ROLE_META = {
   unknown: { label: 'Không xác định', badge: 'badge-neutral' },
 };
 
-const LOGIN_STATUS_META = {
-  SUCCESS: { label: 'Thành công', badge: 'badge-success' },
-  FAILED: { label: 'Thất bại', badge: 'badge-error' },
-  LOCKED: { label: 'Tài khoản khóa', badge: 'badge-warning' },
-};
-
-const ACTION_GROUP_OPTIONS = [
-  { key: 'all', label: 'Tất cả hành động' },
-  { key: 'account', label: 'Tài khoản & Phân quyền' },
-  { key: 'event', label: 'Sự kiện' },
-  { key: 'attendance', label: 'Điểm danh' },
-  { key: 'makeup', label: 'Điểm danh bù' },
-  { key: 'system', label: 'Hệ thống & Cấu hình' },
-];
-
 export default function AuditLogsPage() {
   const { toast } = useFeedback();
 
@@ -44,7 +32,14 @@ export default function AuditLogsPage() {
   const [loginRows, setLoginRows] = useState([]);
   const [auditLoaded, setAuditLoaded] = useState(false);
   const [loginsLoaded, setLoginsLoaded] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [auditLoading, setAuditLoading] = useState(true);
+  const [auditError, setAuditError] = useState('');
+  const [loginLoading, setLoginLoading] = useState(false);
+  const [loginError, setLoginError] = useState('');
+  const auditReqSeqRef = useRef(0);
+  const loginReqSeqRef = useRef(0);
+  const auditAbortRef = useRef(null);
+  const loginAbortRef = useRef(null);
 
   const [roleFilter, setRoleFilter] = useState('all');
   const [actionGroupFilter, setActionGroupFilter] = useState('all');
@@ -52,27 +47,60 @@ export default function AuditLogsPage() {
   const [monthFilter, setMonthFilter] = useState('');
   const [yearFilter, setYearFilter] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
+  const deferredSearchTerm = useDeferredValue(searchTerm);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
   const loadTab = useCallback(
     async (tab, force = false) => {
-      if (!force && ((tab === 'audit' && auditLoaded) || (tab === 'logins' && loginsLoaded))) {
-        return;
-      }
-      setLoading(true);
-      try {
-        if (tab === 'audit') {
-          const auditRes = await KmaApi.get('/admin/audit-logs?limit=1000');
+      if (tab === 'audit') {
+        if (!force && auditLoaded) return;
+        if (auditAbortRef.current) auditAbortRef.current.abort();
+        const controller = new AbortController();
+        auditAbortRef.current = controller;
+        const reqId = ++auditReqSeqRef.current;
+        setAuditLoading(true);
+        setAuditError('');
+        try {
+          const auditRes = await KmaApi.get('/admin/audit-logs?limit=1000', {
+            signal: controller.signal,
+          });
+          if (auditReqSeqRef.current !== reqId) return;
           if (Array.isArray(auditRes)) setLogs(auditRes);
           setAuditLoaded(true);
-        } else {
-          const loginRes = await KmaApi.get('/admin/login-history?limit=1000');
-          if (Array.isArray(loginRes)) setLoginRows(loginRes);
-          setLoginsLoaded(true);
+        } catch (err) {
+          if (isAbortError(err) || auditReqSeqRef.current !== reqId) return;
+          const msg = err.message || 'Không thể tải nhật ký hệ thống.';
+          setAuditError(msg);
+          toast.error(msg);
+        } finally {
+          if (auditReqSeqRef.current === reqId) setAuditLoading(false);
+          if (auditAbortRef.current === controller) auditAbortRef.current = null;
         }
+        return;
+      }
+
+      if (!force && loginsLoaded) return;
+      if (loginAbortRef.current) loginAbortRef.current.abort();
+      const controller = new AbortController();
+      loginAbortRef.current = controller;
+      const reqId = ++loginReqSeqRef.current;
+      setLoginLoading(true);
+      setLoginError('');
+      try {
+        const loginRes = await KmaApi.get('/admin/login-history?limit=1000', {
+          signal: controller.signal,
+        });
+        if (loginReqSeqRef.current !== reqId) return;
+        if (Array.isArray(loginRes)) setLoginRows(loginRes);
+        setLoginsLoaded(true);
       } catch (err) {
-        toast.error(err.message || 'Không thể tải nhật ký hệ thống.');
+        if (isAbortError(err) || loginReqSeqRef.current !== reqId) return;
+        const msg = err.message || 'Không thể tải lịch sử phiên đăng nhập.';
+        setLoginError(msg);
+        toast.error(msg);
       } finally {
-        setLoading(false);
+        if (loginReqSeqRef.current === reqId) setLoginLoading(false);
+        if (loginAbortRef.current === controller) loginAbortRef.current = null;
       }
     },
     [auditLoaded, loginsLoaded, toast]
@@ -80,11 +108,18 @@ export default function AuditLogsPage() {
 
   useEffect(() => {
     document.title = 'Nhật ký hệ thống & Lịch sử đăng nhập — KMA Hub';
+    return () => {
+      if (auditAbortRef.current) auditAbortRef.current.abort();
+      if (loginAbortRef.current) loginAbortRef.current.abort();
+    };
   }, []);
 
   useEffect(() => {
     loadTab(viewMode, false);
   }, [viewMode, loadTab]);
+
+  const activeLoading = viewMode === 'audit' ? auditLoading : loginLoading;
+  const activeError = viewMode === 'audit' ? auditError : loginError;
 
   const availableYears = useMemo(() => {
     const items = viewMode === 'audit' ? logs : loginRows;
@@ -92,7 +127,7 @@ export default function AuditLogsPage() {
   }, [viewMode, logs, loginRows]);
 
   const filteredAudit = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase();
+    const q = deferredSearchTerm.trim().toLowerCase();
     return logs.filter((l) => {
       const roleOk = roleFilter === 'all' || l.actor_role === roleFilter;
       const groupOk = actionGroupFilter === 'all' || classifyActionGroup(l) === actionGroupFilter;
@@ -106,10 +141,10 @@ export default function AuditLogsPage() {
         formattedDetail.toLowerCase().includes(q);
       return roleOk && groupOk && dateOk && qOk;
     });
-  }, [logs, roleFilter, actionGroupFilter, monthFilter, yearFilter, searchTerm]);
+  }, [logs, roleFilter, actionGroupFilter, monthFilter, yearFilter, deferredSearchTerm]);
 
   const filteredLogins = useMemo(() => {
-    const q = searchTerm.trim().toLowerCase();
+    const q = deferredSearchTerm.trim().toLowerCase();
     return loginRows.filter((r) => {
       const roleOk = roleFilter === 'all' || r.actor_role === roleFilter;
       const statusOk = loginStatusFilter === 'all' || r.status === loginStatusFilter;
@@ -124,7 +159,7 @@ export default function AuditLogsPage() {
         formatMetaSeparator(r.detail || '').toLowerCase().includes(q);
       return roleOk && statusOk && dateOk && qOk;
     });
-  }, [loginRows, roleFilter, loginStatusFilter, monthFilter, yearFilter, searchTerm]);
+  }, [loginRows, roleFilter, loginStatusFilter, monthFilter, yearFilter, deferredSearchTerm]);
 
   const activeList = viewMode === 'audit' ? filteredAudit : filteredLogins;
   const {
@@ -133,7 +168,7 @@ export default function AuditLogsPage() {
     pageSize,
     setPageSize,
     pagedItems: paged,
-  } = useTableSelection(activeList, { getId: (item) => item.id });
+  } = useClientPagination(activeList);
 
   const handleExport = () => {
     if (viewMode === 'audit') {
@@ -168,6 +203,12 @@ export default function AuditLogsPage() {
       toast.success(`Đã xuất ${filteredLogins.length} dòng lịch sử đăng nhập.`);
     }
   };
+
+  const activeFilterCount = [
+    viewMode === 'audit' ? actionGroupFilter !== 'all' : loginStatusFilter !== 'all',
+    Boolean(monthFilter),
+    Boolean(yearFilter),
+  ].filter(Boolean).length;
 
   return (
     <>
@@ -274,64 +315,80 @@ export default function AuditLogsPage() {
             />
           </div>
 
-          <div className="kma-filter-controls">
-            {viewMode === 'audit' ? (
-              <select
-                className="form-select"
-                style={{ width: 215 }}
-                aria-label="Lọc nhóm hành động"
-                value={actionGroupFilter}
-                onChange={(e) => {
-                  setActionGroupFilter(e.target.value);
-                  setPage(1);
-                }}
-              >
-                {ACTION_GROUP_OPTIONS.map((opt) => (
-                  <option key={opt.key} value={opt.key}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <select
-                className="form-select"
-                style={{ width: 165 }}
-                aria-label="Lọc trạng thái đăng nhập"
-                value={loginStatusFilter}
-                onChange={(e) => {
-                  setLoginStatusFilter(e.target.value);
-                  setPage(1);
-                }}
-              >
-                <option value="all">Mọi trạng thái</option>
-                <option value="SUCCESS">Thành công</option>
-                <option value="FAILED">Thất bại</option>
-                <option value="LOCKED">Tài khoản khóa</option>
-              </select>
-            )}
+          <div>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm kma-mobile-filter-toggle"
+              aria-expanded={mobileFiltersOpen}
+              onClick={() => setMobileFiltersOpen((prev) => !prev)}
+            >
+              <span>{mobileFiltersOpen ? 'Ẩn bộ lọc' : 'Bộ lọc'}</span>
+              {activeFilterCount > 0 && (
+                <span className="kma-filter-count-badge">{activeFilterCount}</span>
+              )}
+            </button>
 
-            <MonthYearFilter
-              month={monthFilter}
-              year={yearFilter}
-              years={availableYears}
-              onMonthChange={(v) => {
-                setMonthFilter(v);
-                setPage(1);
-              }}
-              onYearChange={(v) => {
-                setYearFilter(v);
-                setPage(1);
-              }}
-            />
+            <div className={`kma-mobile-filter-panel${mobileFiltersOpen ? ' is-open' : ''}`}>
+              {viewMode === 'audit' ? (
+                <select
+                  className="form-select"
+                  style={{ width: 215 }}
+                  aria-label="Lọc nhóm hành động"
+                  value={actionGroupFilter}
+                  onChange={(e) => {
+                    setActionGroupFilter(e.target.value);
+                    setPage(1);
+                  }}
+                >
+                  {ACTION_GROUP_OPTIONS.map((opt) => (
+                    <option key={opt.key} value={opt.key}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <select
+                  className="form-select"
+                  style={{ width: 165 }}
+                  aria-label="Lọc trạng thái đăng nhập"
+                  value={loginStatusFilter}
+                  onChange={(e) => {
+                    setLoginStatusFilter(e.target.value);
+                    setPage(1);
+                  }}
+                >
+                  <option value="all">Mọi trạng thái</option>
+                  <option value="SUCCESS">Thành công</option>
+                  <option value="FAILED">Thất bại</option>
+                  <option value="LOCKED">Tài khoản khóa</option>
+                </select>
+              )}
+
+              <MonthYearFilter
+                month={monthFilter}
+                year={yearFilter}
+                years={availableYears}
+                onMonthChange={(v) => {
+                  setMonthFilter(v);
+                  setPage(1);
+                }}
+                onYearChange={(v) => {
+                  setYearFilter(v);
+                  setPage(1);
+                }}
+              />
+            </div>
           </div>
         </div>
       </div>
 
       <div className="card">
-        {loading ? (
+        {activeLoading ? (
           <div className="kma-table-empty">
             {viewMode === 'audit' ? 'Đang tải nhật ký hệ thống...' : 'Đang tải lịch sử phiên đăng nhập...'}
           </div>
+        ) : activeError && activeList.length === 0 ? (
+          <LoadErrorState message={activeError} onRetry={() => loadTab(viewMode, true)} />
         ) : paged.length === 0 ? (
           <div className="kma-table-empty">
             {viewMode === 'audit'

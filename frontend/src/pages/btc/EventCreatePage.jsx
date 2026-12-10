@@ -1,11 +1,12 @@
-import { lazy, Suspense, useState, useEffect, useCallback } from 'react';
+import { lazy, Suspense, useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { normalizeVietnamIso } from '../../core/config.js';
 import { getSafeBannerUrl, resolvePublicBannerSrc } from '../../core/dataStore.js';
 import { broadcastEventsChanged } from '../../core/listUtils.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import BtcEventContextBar from '../../components/BtcEventContextBar.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
 
 const TrackAsiaMapPicker = lazy(() => import('../../components/TrackAsiaMapPicker.jsx'));
 
@@ -49,9 +50,10 @@ export default function EventCreatePage() {
   const [locations, setLocations] = useState([]);
   const [categories, setCategories] = useState([]);
   const [loadingInit, setLoadingInit] = useState(true);
-  const [editError, setEditError] = useState('');
+  const [loadError, setLoadError] = useState('');
   const [isLockedEvent, setIsLockedEvent] = useState(false);
   const [hasAttendanceActivity, setHasAttendanceActivity] = useState(false);
+  const [currentSeats, setCurrentSeats] = useState(0);
   const [formError, setFormError] = useState('');
 
   const [title, setTitle] = useState('');
@@ -74,25 +76,50 @@ export default function EventCreatePage() {
   const [uploadingBanner, setUploadingBanner] = useState(false);
   const [agenda, setAgenda] = useState(() => [createAgendaRow()]);
   const [submitting, setSubmitting] = useState(false);
+  const [showMapPicker, setShowMapPicker] = useState(false);
+  const formErrorRef = useRef(null);
+  const reqSeqRef = useRef(0);
+  const loadAbortRef = useRef(null);
 
   const loadFormData = useCallback(async () => {
+    if (loadAbortRef.current) {
+      loadAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const reqId = ++reqSeqRef.current;
+
     setLoadingInit(true);
-    setEditError('');
+    setLoadError('');
+    setFormError('');
+    setShowMapPicker(false);
     setIsLockedEvent(false);
     setHasAttendanceActivity(false);
+    setCurrentSeats(0);
     try {
-      const catalog = await KmaApi.get('/events/meta/catalog');
+      let catalog;
+      let ev = null;
+      if (isEditMode) {
+        [catalog, ev] = await Promise.all([
+          KmaApi.get('/events/meta/catalog', { signal: controller.signal }),
+          KmaApi.get(`/events/${encodeURIComponent(editId)}`, { signal: controller.signal }),
+        ]);
+      } else {
+        catalog = await KmaApi.get('/events/meta/catalog', { signal: controller.signal });
+      }
+      if (reqSeqRef.current !== reqId) return;
+
       const catList = Array.isArray(catalog?.categories) ? catalog.categories : [];
       const locList = Array.isArray(catalog?.locations) ? catalog.locations : [];
       setCategories(catList);
       setLocations(locList);
 
-      if (isEditMode) {
-        const ev = await KmaApi.get(`/events/${encodeURIComponent(editId)}`);
+      if (isEditMode && ev) {
         setIsLockedEvent(ev.moderation_status === 'locked');
         setHasAttendanceActivity(
           Boolean(ev.has_attendance_activity || (ev.attended_count ?? 0) > 0)
         );
+        setCurrentSeats(Number(ev.current_seats ?? 0) || 0);
         setTitle(ev.title || '');
         const resolvedCatId = String(ev.category_id || catList[0]?.id || '');
         const resolvedCat = catList.find((c) => String(c.id) === resolvedCatId);
@@ -119,12 +146,15 @@ export default function EventCreatePage() {
               })
             )
           );
+        } else {
+          setAgenda([createAgendaRow()]);
         }
         const matchedLoc =
           locList.find((l) => l.id === ev.location_id) ||
           locList.find((l) => l.name === ev.location_name);
         if (matchedLoc) {
           setLocationIdChoice(String(matchedLoc.id));
+          setCustomLocationName('');
         } else {
           setLocationIdChoice('custom');
           setCustomLocationName(ev.location_name || '');
@@ -135,29 +165,63 @@ export default function EventCreatePage() {
         setAttendanceMode(ev.attendance_mode || 'kiosk_qr');
         setHasMidcheck(Boolean(ev.midcheck_enabled));
       } else {
+        setTitle('');
+        setMaxSeats('120');
+        setTargetAudience('');
+        setStartTimeInput('');
+        setEndTimeInput('');
+        setDeadlineInput('');
+        setCustomLocationName('');
+        setDescription('');
+        setBannerUrl('');
+        setAttendanceMode('kiosk_qr');
+        setHasMidcheck(false);
+        setAgenda([createAgendaRow()]);
+        setShowMapPicker(false);
+        setFormError('');
         if (catList[0]) {
           setCategoryId(String(catList[0].id));
           setDrlPoints(String(catList[0].min_drl ?? 5));
+        } else {
+          setCategoryId('');
+          setDrlPoints('10');
         }
         if (locList[0]) {
           setLocationIdChoice(String(locList[0].id));
           setLat(String(locList[0].latitude));
           setLng(String(locList[0].longitude));
           setRadius(String(locList[0].default_radius));
+        } else {
+          setLocationIdChoice('custom');
+          setLat('20.980833');
+          setLng('105.795833');
+          setRadius('50');
         }
       }
     } catch (err) {
+      if (isAbortError(err) || reqSeqRef.current !== reqId) return;
       const msg = err.message || 'Không thể tải dữ liệu biểu mẫu sự kiện.';
-      if (isEditMode) setEditError(msg);
+      setLoadError(msg);
       toast.error(msg);
     } finally {
-      setLoadingInit(false);
+      if (reqSeqRef.current === reqId) {
+        setLoadingInit(false);
+      }
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = null;
+      }
     }
   }, [editId, isEditMode, toast]);
 
   useEffect(() => {
     document.title = isEditMode ? 'Chỉnh sửa sự kiện BTC — KMA Hub' : 'Tạo sự kiện mới BTC — KMA Hub';
     loadFormData();
+    return () => {
+      if (loadAbortRef.current) {
+        loadAbortRef.current.abort();
+        loadAbortRef.current = null;
+      }
+    };
   }, [isEditMode, loadFormData]);
 
   const handleLocationSelect = (val) => {
@@ -213,10 +277,14 @@ export default function EventCreatePage() {
   const failValidation = (msg) => {
     setFormError(msg);
     toast.error(msg);
+    window.requestAnimationFrame(() => {
+      formErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
   };
 
   const handlePublish = async (e) => {
     e.preventDefault();
+    if (submitting) return;
     setFormError('');
     if (isLockedEvent) {
       failValidation('Sự kiện đang bị Quản trị viên tạm khóa kiểm duyệt, không thể chỉnh sửa.');
@@ -283,6 +351,10 @@ export default function EventCreatePage() {
       failValidation('Số lượng chỗ tối đa phải từ 1 đến 5.000.');
       return;
     }
+    if (isEditMode && currentSeats > 0 && parsedSeats < currentSeats) {
+      failValidation(`Số lượng chỗ tối đa không thể nhỏ hơn số sinh viên đã đăng ký (${currentSeats}).`);
+      return;
+    }
     const safeBanner = getSafeBannerUrl(bannerUrl);
 
     const cleanAgendas = agenda
@@ -346,21 +418,20 @@ export default function EventCreatePage() {
     );
   }
 
-  if (isEditMode && editError) {
+  if (loadError) {
     return (
-      <div className="card" style={{ maxWidth: 920 }}>
-        <div className="card-body" style={{ textAlign: 'center', padding: 40 }}>
-          <h2 style={{ marginBottom: 8 }}>Không tải được thông tin sự kiện</h2>
-          <p style={{ color: 'var(--color-text-muted)', marginBottom: 20 }}>{editError}</p>
-          <div style={{ display: 'inline-flex', gap: 10 }}>
-            <Link to="/btc/events" className="btn btn-outline btn-sm">
-              ← Quay lại danh sách
-            </Link>
-            <button type="button" className="btn btn-primary btn-sm" onClick={loadFormData}>
-              Thử lại
-            </button>
-          </div>
+      <div style={{ maxWidth: 920 }}>
+        <div style={{ marginBottom: 12 }}>
+          <Link to="/btc/events" className="action-link" style={{ fontSize: 13 }}>
+            ← Quay lại danh sách sự kiện
+          </Link>
         </div>
+        <LoadErrorState
+          variant="card"
+          title={isEditMode ? 'Không tải được thông tin sự kiện' : 'Không tải được danh mục biểu mẫu'}
+          message={loadError}
+          onRetry={loadFormData}
+        />
       </div>
     );
   }
@@ -405,7 +476,12 @@ export default function EventCreatePage() {
       )}
 
       {formError && (
-        <div className="kma-inline-error" role="alert" style={{ marginBottom: 16 }}>
+        <div
+          ref={formErrorRef}
+          className="kma-inline-error"
+          role="alert"
+          style={{ marginBottom: 16, scrollMarginTop: 84 }}
+        >
           {formError}
         </div>
       )}
@@ -427,6 +503,7 @@ export default function EventCreatePage() {
                 placeholder="Nhập tên sự kiện"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
+                disabled={isLockedEvent}
                 required
               />
             </div>
@@ -526,13 +603,17 @@ export default function EventCreatePage() {
                 <input
                   id="evSeats"
                   type="number"
-                  min={1}
+                  min={isEditMode && currentSeats > 0 ? currentSeats : 1}
                   max={5000}
                   className="form-input"
                   value={maxSeats}
                   onChange={(e) => setMaxSeats(e.target.value)}
+                  disabled={isLockedEvent}
                   required
                 />
+                {isEditMode && currentSeats > 0 && (
+                  <div className="form-hint">Đã có {currentSeats} sinh viên đăng ký (tối thiểu {currentSeats}).</div>
+                )}
               </div>
               <div className="form-group">
                 <label className="form-label" htmlFor="evAudience">
@@ -545,6 +626,7 @@ export default function EventCreatePage() {
                   placeholder="Nhập đối tượng tham gia"
                   value={targetAudience}
                   onChange={(e) => setTargetAudience(e.target.value)}
+                  disabled={isLockedEvent}
                 />
               </div>
             </div>
@@ -560,6 +642,7 @@ export default function EventCreatePage() {
                   className="form-input"
                   value={startTimeInput}
                   onChange={(e) => setStartTimeInput(e.target.value)}
+                  disabled={isLockedEvent}
                   required
                 />
               </div>
@@ -573,6 +656,7 @@ export default function EventCreatePage() {
                   className="form-input"
                   value={endTimeInput}
                   onChange={(e) => setEndTimeInput(e.target.value)}
+                  disabled={isLockedEvent}
                   required
                 />
               </div>
@@ -586,6 +670,7 @@ export default function EventCreatePage() {
                   className="form-input"
                   value={deadlineInput}
                   onChange={(e) => setDeadlineInput(e.target.value)}
+                  disabled={isLockedEvent}
                 />
               </div>
             </div>
@@ -593,13 +678,19 @@ export default function EventCreatePage() {
             <div className="form-group">
               <label className="form-label">Ảnh bìa sự kiện (Tùy chọn, JPG/PNG/WEBP ≤ 5MB)</label>
               <div style={{ display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' }}>
-                <label className="btn btn-outline btn-sm" style={{ cursor: 'pointer' }}>
+                <label
+                  className="btn btn-outline btn-sm"
+                  style={{
+                    cursor: isLockedEvent || uploadingBanner || submitting ? 'not-allowed' : 'pointer',
+                    opacity: isLockedEvent || uploadingBanner || submitting ? 0.6 : 1,
+                  }}
+                >
                   {uploadingBanner ? 'Đang tải ảnh...' : 'Chọn ảnh bìa'}
                   <input
                     type="file"
                     accept="image/jpeg,image/png,image/webp"
                     style={{ display: 'none' }}
-                    disabled={uploadingBanner}
+                    disabled={isLockedEvent || uploadingBanner || submitting}
                     onChange={handleBannerUpload}
                   />
                 </label>
@@ -619,6 +710,7 @@ export default function EventCreatePage() {
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
+                      disabled={isLockedEvent || uploadingBanner || submitting}
                       onClick={() => setBannerUrl('')}
                     >
                       Xóa ảnh
@@ -639,6 +731,7 @@ export default function EventCreatePage() {
                 placeholder="Nhập mô tả chi tiết sự kiện"
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
+                disabled={isLockedEvent}
               />
             </div>
           </div>
@@ -659,6 +752,7 @@ export default function EventCreatePage() {
                   className="form-select"
                   value={locationIdChoice}
                   onChange={(e) => handleLocationSelect(e.target.value)}
+                  disabled={isLockedEvent}
                 >
                   {locations.map((loc) => (
                     <option key={loc.id} value={String(loc.id)}>
@@ -681,6 +775,7 @@ export default function EventCreatePage() {
                   className="form-input"
                   value={radius}
                   onChange={(e) => setRadius(e.target.value)}
+                  disabled={isLockedEvent}
                 />
               </div>
             </div>
@@ -697,38 +792,107 @@ export default function EventCreatePage() {
                   placeholder="Nhập tên địa điểm tổ chức"
                   value={customLocationName}
                   onChange={(e) => setCustomLocationName(e.target.value)}
+                  disabled={isLockedEvent}
                   required
                 />
               </div>
             )}
 
             <div className="form-group" style={{ marginBottom: 0 }}>
-              <label className="form-label">Vị trí &amp; vùng phủ sóng điểm danh trên bản đồ</label>
-              <Suspense
-                fallback={
-                  <div style={{ padding: 20, textAlign: 'center', color: 'var(--color-text-muted)' }}>
-                    Đang tải bản đồ TrackAsia...
-                  </div>
-                }
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  flexWrap: 'wrap',
+                  marginBottom: 8,
+                }}
               >
-                <TrackAsiaMapPicker
-                  lat={lat}
-                  lng={lng}
-                  radius={Number(radius) || 50}
-                  height={280}
-                  readOnly={isLockedEvent}
-                  onChange={({ lat: nextLat, lng: nextLng }) => {
-                    setLocationIdChoice('custom');
-                    setLat(nextLat);
-                    setLng(nextLng);
-                  }}
-                  onAddressSuggest={(addr) => {
-                    if (addr) {
-                      setCustomLocationName((prev) => (prev.trim() ? prev : addr));
-                    }
-                  }}
-                />
-              </Suspense>
+                <label className="form-label" style={{ marginBottom: 0 }}>
+                  Vị trí &amp; vùng phủ sóng điểm danh trên bản đồ
+                </label>
+                {locationIdChoice !== 'custom' && showMapPicker && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    disabled={isLockedEvent}
+                    onClick={() => setShowMapPicker(false)}
+                  >
+                    Thu gọn bản đồ
+                  </button>
+                )}
+              </div>
+              {locationIdChoice === 'custom' || showMapPicker ? (
+                <Suspense
+                  fallback={
+                    <div style={{ padding: 20, textAlign: 'center', color: 'var(--color-text-muted)' }}>
+                      Đang tải bản đồ TrackAsia...
+                    </div>
+                  }
+                >
+                  <TrackAsiaMapPicker
+                    lat={lat}
+                    lng={lng}
+                    radius={Number(radius) || 50}
+                    height={280}
+                    readOnly={isLockedEvent}
+                    onChange={({ lat: nextLat, lng: nextLng }) => {
+                      if (locationIdChoice !== 'custom') {
+                        const prevPreset = locations.find((l) => String(l.id) === locationIdChoice);
+                        if (prevPreset?.name) {
+                          setCustomLocationName((prev) => (prev.trim() ? prev : prevPreset.name));
+                        }
+                        setLocationIdChoice('custom');
+                      }
+                      setLat(nextLat);
+                      setLng(nextLng);
+                    }}
+                    onAddressSuggest={(addr) => {
+                      if (addr) {
+                        setCustomLocationName((prev) => (prev.trim() ? prev : addr));
+                      }
+                    }}
+                  />
+                </Suspense>
+              ) : (
+                (() => {
+                  const presetLoc = locations.find((l) => String(l.id) === locationIdChoice);
+                  return (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 12,
+                        flexWrap: 'wrap',
+                        padding: '12px 14px',
+                        borderRadius: 'var(--radius-md)',
+                        border: '1px solid var(--color-border)',
+                        background: 'var(--color-bg-muted)',
+                      }}
+                    >
+                      <div style={{ fontSize: 13, lineHeight: 1.55 }}>
+                        <div style={{ fontWeight: 600, color: 'var(--color-text-primary)' }}>
+                          {presetLoc?.name || 'Địa điểm đã cấu hình'}
+                        </div>
+                        <div style={{ color: 'var(--color-text-secondary)', fontSize: 12.5 }}>
+                          Tọa độ GPS: <span style={{ fontFamily: 'monospace' }}>{lat}, {lng}</span> · Bán kính{' '}
+                          <strong>{Number(radius) || 50}m</strong>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        disabled={isLockedEvent}
+                        onClick={() => setShowMapPicker(true)}
+                      >
+                        Mở bản đồ chỉnh tọa độ
+                      </button>
+                    </div>
+                  );
+                })()
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-4" style={{ marginTop: 16 }}>
@@ -741,6 +905,7 @@ export default function EventCreatePage() {
                   className="form-select"
                   value={attendanceMode}
                   onChange={(e) => setAttendanceMode(e.target.value)}
+                  disabled={isLockedEvent}
                 >
                   <option value="kiosk_qr">
                     Kiosk QR động 5s + GPS khuôn viên (Hội trường)
@@ -752,11 +917,21 @@ export default function EventCreatePage() {
               </div>
               <div className="form-group" style={{ marginBottom: 0, display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
                 <label className="form-label">Chống trốn về sớm (Sự kiện ĐRL cao)</label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13.5, cursor: 'pointer' }}>
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    fontSize: 13.5,
+                    cursor: isLockedEvent ? 'not-allowed' : 'pointer',
+                    opacity: isLockedEvent ? 0.65 : 1,
+                  }}
+                >
                   <input
                     type="checkbox"
                     checked={hasMidcheck}
                     onChange={(e) => setHasMidcheck(e.target.checked)}
+                    disabled={isLockedEvent}
                     style={{ width: 16, height: 16, accentColor: 'var(--color-primary)' }}
                   />
                   <span>Bật mốc điểm danh giữa giờ (BTC bấm mở nhanh 3 phút)</span>
@@ -769,7 +944,12 @@ export default function EventCreatePage() {
         <div className="card" style={{ marginBottom: 24 }}>
           <div className="card-header">
             <h3 style={{ fontSize: 16, margin: 0 }}>3. Lịch trình chi tiết (Agenda)</h3>
-            <button type="button" className="btn btn-outline btn-sm" onClick={addAgendaRow}>
+            <button
+              type="button"
+              className="btn btn-outline btn-sm"
+              disabled={isLockedEvent}
+              onClick={addAgendaRow}
+            >
               + Thêm mốc thời gian
             </button>
           </div>
@@ -782,6 +962,7 @@ export default function EventCreatePage() {
                   placeholder="Khung giờ"
                   value={row.time_slot}
                   onChange={(e) => updateAgendaRow(row.id, 'time_slot', e.target.value)}
+                  disabled={isLockedEvent}
                 />
                 <input
                   type="text"
@@ -789,6 +970,7 @@ export default function EventCreatePage() {
                   placeholder="Tên hoạt động"
                   value={row.title}
                   onChange={(e) => updateAgendaRow(row.id, 'title', e.target.value)}
+                  disabled={isLockedEvent}
                 />
                 <input
                   type="text"
@@ -796,11 +978,13 @@ export default function EventCreatePage() {
                   placeholder="Mô tả ngắn"
                   value={row.description}
                   onChange={(e) => updateAgendaRow(row.id, 'description', e.target.value)}
+                  disabled={isLockedEvent}
                 />
                 <button
                   type="button"
                   className="btn btn-danger btn-sm"
                   aria-label="Xóa mốc lịch trình"
+                  disabled={isLockedEvent}
                   onClick={() => removeAgendaRow(row.id)}
                 >
                   Xóa

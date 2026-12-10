@@ -1,16 +1,19 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { normalizeVietnamIso } from '../../core/config.js';
 import { formatDateTimeVN, formatEventTimeRange } from '../../core/dataStore.js';
 import {
-  DEFAULT_PAGE_SIZE,
+  broadcastEventsChanged,
   subscribeEventsChanged,
   isManualPhaseActive,
   canCancelRegistration,
 } from '../../core/listUtils.js';
+import { useClientPagination } from '../../hooks/useClientPagination.js';
 import Pagination from '../../components/Pagination.jsx';
+import LoadErrorState from '../../components/LoadErrorState.jsx';
+import EventStatusBadge from '../../components/EventStatusBadge.jsx';
 
 export default function MyEventsPage() {
   const { toast, confirm } = useFeedback();
@@ -18,26 +21,35 @@ export default function MyEventsPage() {
 
   const [myEvents, setMyEvents] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [busyEventIds, setBusyEventIds] = useState(() => new Set());
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
-  const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
+  const reqSeqRef = useRef(0);
 
   const loadMyEvents = useCallback(
     async (silent = false) => {
-      if (!silent) setLoading(true);
+      const reqId = ++reqSeqRef.current;
+      if (!silent) {
+        setLoading(true);
+        setLoadError('');
+      }
       try {
         const res = await KmaApi.get('/events?registered_only=true');
+        if (reqSeqRef.current !== reqId) return;
         if (Array.isArray(res)) {
           setMyEvents(res);
         }
+        setLoadError('');
       } catch (err) {
+        if (isAbortError(err) || reqSeqRef.current !== reqId) return;
+        const msg = err.message || 'Không thể tải danh sách sự kiện đã đăng ký.';
         if (!silent) {
-          toast.error(err.message || 'Không thể tải danh sách sự kiện đã đăng ký.');
+          setLoadError(msg);
+          toast.error(msg);
         }
       } finally {
-        if (!silent) setLoading(false);
+        if (!silent && reqSeqRef.current === reqId) setLoading(false);
       }
     },
     [toast]
@@ -71,15 +83,13 @@ export default function MyEventsPage() {
     });
   }, [myEvents, statusFilter, searchTerm]);
 
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
-  }, [page, totalPages]);
-
-  const paged = useMemo(() => {
-    const start = (page - 1) * pageSize;
-    return filtered.slice(start, start + pageSize);
-  }, [filtered, page, pageSize]);
+  const {
+    page,
+    setPage,
+    pageSize,
+    setPageSize,
+    pagedItems: paged,
+  } = useClientPagination(filtered);
 
   const handleCancelRegistration = async (ev) => {
     if (busyEventIds.has(ev.id)) return;
@@ -97,6 +107,7 @@ export default function MyEventsPage() {
       const res = await KmaApi.del(`/events/${encodeURIComponent(ev.id)}/register`);
       setMyEvents((prev) => prev.filter((item) => item.id !== ev.id));
       toast.success(res?.message || `Đã hủy đăng ký sự kiện "${ev.title}".`);
+      broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể hủy đăng ký sự kiện.');
     } finally {
@@ -106,12 +117,6 @@ export default function MyEventsPage() {
         return next;
       });
     }
-  };
-
-  const renderStatusBadge = (status) => {
-    if (status === 'ongoing') return <span className="badge badge-success">Đang diễn ra</span>;
-    if (status === 'ended') return <span className="badge badge-neutral">Đã kết thúc</span>;
-    return <span className="badge badge-primary">Sắp diễn ra</span>;
   };
 
   return (
@@ -173,6 +178,8 @@ export default function MyEventsPage() {
       <div className="card">
         {loading ? (
           <div className="kma-table-empty">Đang tải danh sách sự kiện của bạn...</div>
+        ) : loadError && myEvents.length === 0 ? (
+          <LoadErrorState message={loadError} onRetry={() => loadMyEvents(false)} />
         ) : paged.length === 0 ? (
           <div className="kma-table-empty">
             {myEvents.length === 0 ? (
@@ -251,7 +258,7 @@ export default function MyEventsPage() {
                         <td>
                           <span className="badge badge-warning">+{ev.drl_points} ĐRL</span>
                         </td>
-                        <td>{renderStatusBadge(ev.status)}</td>
+                        <td><EventStatusBadge status={ev.status} /></td>
                         <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                           <div style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
                             <Link
@@ -316,7 +323,7 @@ export default function MyEventsPage() {
                       >
                         {ev.title}
                       </Link>
-                      {renderStatusBadge(ev.status)}
+                      <EventStatusBadge status={ev.status} />
                     </div>
 
                     <div className="kma-mobile-card-meta">
@@ -384,10 +391,7 @@ export default function MyEventsPage() {
           totalItems={filtered.length}
           pageSize={pageSize}
           onPageChange={setPage}
-          onPageSizeChange={(nextSize) => {
-            setPageSize(nextSize);
-            setPage(1);
-          }}
+          onPageSizeChange={setPageSize}
           itemLabel="sự kiện"
         />
       </div>

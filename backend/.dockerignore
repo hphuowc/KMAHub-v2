@@ -1,0 +1,15 @@
+.venv
+venv
+uploads
+models
+.env
+.env.*
+tests
+__pycache__
+**/__pycache__
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache
+.git
+.gitignore
