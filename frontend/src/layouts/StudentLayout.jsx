@@ -33,18 +33,6 @@ export default function StudentLayout() {
 
   return (
     <div className="student-shell">
-      <div className="student-top-strip">
-        <div className="student-top-strip-inner">
-          <div className="student-top-strip-brand">
-            <span className="student-top-strip-desktop">
-              HỌC VIỆN KỸ THUẬT MẬT MÃ · Cổng Sự kiện &amp; Điểm danh Sinh viên
-            </span>
-            <span className="student-top-strip-mobile">Học viện Kỹ thuật Mật mã</span>
-          </div>
-          <LiveClock />
-        </div>
-      </div>
-
       <header className={`navbar${mobileMenuOpen ? ' open' : ''}`}>
         <div className="navbar-inner">
           <div className="navbar-left">
@@ -56,7 +44,7 @@ export default function StudentLayout() {
               />
               <div>
                 KMA Hub
-                <div className="navbar-brand-sub">Cổng Sinh viên</div>
+                <div className="navbar-brand-sub">Học viện Kỹ thuật Mật mã</div>
               </div>
             </Link>
 
@@ -107,6 +95,7 @@ export default function StudentLayout() {
           </nav>
 
           <div className="navbar-user">
+            <LiveClock />
             <NotificationPopover role="student" />
             <NavLink
               to="/student/account"

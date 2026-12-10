@@ -226,40 +226,24 @@
 }
 
 /* ============================================================================
- * 2. Student Home Page (Option B: Full-Bleed Hero + Docked 3-Stat Strip + Wide 3-Col Grid)
+ * 2. Student Home Page (Framed Burgundy Hero + Compact Toolbar + Wide 4-Col Grid)
  * ============================================================================ */
-.student-home-hero-band {
-  width: 100vw;
-  margin-left: calc(50% - 50vw);
-  margin-top: -24px;
-  margin-bottom: 28px;
-}
-
 .student-hero {
   background: linear-gradient(130deg, #6E1115 0%, #9B1B1E 100%);
-  border-radius: 0;
-  padding: 0;
-  margin: 0;
+  border-radius: var(--radius-lg);
+  padding: 56px 48px;
+  margin: 0 0 28px 0;
   position: relative;
   overflow: hidden;
-  border: none;
-  box-shadow: none;
+  border: 1px solid #6E1115;
+  box-shadow: var(--shadow-md);
   color: #ffffff;
-}
-
-.student-hero-inner {
-  width: 100%;
-  max-width: 1400px;
-  margin: 0 auto;
-  padding: 56px 28px;
-  position: relative;
-  z-index: 2;
 }
 
 .student-hero::after {
   content: '';
   position: absolute;
-  right: max(48px, calc((100vw - 1400px) / 2 + 48px));
+  right: 48px;
   top: 50%;
   transform: translateY(-50%);
   width: 240px;
@@ -354,11 +338,11 @@
 
 .student-hero-with-image {
   position: relative;
-  border-radius: 0;
-  padding: 0;
-  margin: 0;
+  border-radius: var(--radius-lg);
+  padding: 56px 48px;
+  margin: 0 0 28px 0;
   overflow: hidden;
-  border: none;
+  border: 1px solid var(--color-border);
   background-color: var(--color-sidebar);
   background-size: cover;
   background-position: center;
@@ -401,12 +385,12 @@
 
 .student-hero-image-only {
   position: relative;
-  border-radius: 0;
-  margin: 0;
+  border-radius: var(--radius-lg);
+  margin: 0 0 28px 0;
   overflow: hidden;
-  border: none;
+  border: 1px solid var(--color-border);
   background-color: var(--color-bg-muted);
-  box-shadow: none;
+  box-shadow: var(--shadow-sm);
 }
 
 .student-hero-image-only img {
@@ -416,131 +400,11 @@
   display: block;
 }
 
-/* Docked 3-item Quick-Stats Strip directly beneath the Hero Banner */
-.student-quick-bar {
-  background: var(--color-bg-white);
-  border-bottom: 1px solid var(--color-border);
-  box-shadow: var(--shadow-sm);
-}
-
-.student-quick-bar-inner {
-  width: 100%;
-  max-width: 1400px;
-  margin: 0 auto;
-  padding: 0 28px;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.student-quick-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 14px 22px;
-  border-right: 1px solid var(--color-border);
-  min-width: 0;
-  transition: background-color 0.16s ease;
-}
-
-.student-quick-item:first-child {
-  padding-left: 0;
-}
-
-.student-quick-item:last-child {
-  padding-right: 0;
-  border-right: none;
-}
-
-.student-quick-item-live {
-  background: var(--color-success-bg);
-  padding-left: 18px;
-  padding-right: 18px;
-}
-
-.student-quick-item-live .student-quick-label {
-  color: var(--color-success);
-}
-
-.student-quick-item-main {
-  min-width: 0;
-  flex: 1;
-}
-
-.student-quick-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--color-text-muted);
-  margin-bottom: 3px;
-}
-
-.student-quick-value {
-  font-size: 16px;
-  font-weight: 700;
-  color: var(--color-text-primary);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.student-quick-sub {
-  font-size: 12.5px;
-  color: var(--color-text-secondary);
-  margin-top: 2px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-@media (max-width: 960px) {
-  .student-quick-bar-inner {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    padding: 0 16px;
-  }
-  .student-quick-item {
-    padding: 12px 12px;
-    border-bottom: 1px solid var(--color-border);
-  }
-  .student-quick-item:first-child {
-    padding-left: 0;
-  }
-  .student-quick-item:nth-child(2) {
-    border-right: none;
-    padding-right: 0;
-  }
-  .student-quick-item:nth-child(3) {
-    grid-column: 1 / -1;
-    padding: 10px 0;
-    border-right: none;
-    border-bottom: none;
-  }
-  .student-quick-item-live {
-    padding: 12px 12px;
-    border-radius: var(--radius-md);
-  }
-}
-
-@media (max-width: 560px) {
-  .student-quick-bar-inner {
-    grid-template-columns: 1fr;
-  }
-  .student-quick-item {
-    padding: 11px 0;
-    border-right: none;
-  }
-  .student-quick-item:nth-child(3) {
-    grid-column: auto;
-  }
-}
-
 @media (max-width: 768px) {
-  .student-home-hero-band {
-    margin-top: -16px;
-    margin-bottom: 18px;
-  }
-  .student-hero-inner {
-    padding: 32px 16px;
+  .student-hero,
+  .student-hero-with-image {
+    padding: 28px 20px;
+    margin: 0 0 20px 0;
   }
   .student-hero::after {
     display: none;
@@ -616,8 +480,15 @@
 
 .student-events-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 22px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 20px;
+}
+
+@media (max-width: 1439px) {
+  .student-events-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 20px;
+  }
 }
 
 @media (max-width: 1023px) {

@@ -6,20 +6,18 @@ import {
   formatShortDate,
   getEventHeaderClass,
   resolvePublicBannerSrc,
-  deriveSemester,
 } from '../../core/dataStore.js';
 import {
   subscribeEventsChanged,
   isManualPhaseActive,
   canCancelRegistration,
 } from '../../core/listUtils.js';
-import { useAuth } from '../../context/AuthContext.jsx';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
 
-const INITIAL_VISIBLE_COUNT = 9;
-const SKELETON_PLACEHOLDERS = [0, 1, 2, 3, 4, 5];
+const INITIAL_VISIBLE_COUNT = 12;
+const SKELETON_PLACEHOLDERS = [0, 1, 2, 3, 4, 5, 6, 7];
 
 function parseStartMs(iso) {
   const ts = iso ? Date.parse(iso) : NaN;
@@ -33,15 +31,12 @@ function getEventPriorityRank(ev) {
 }
 
 export default function HomePage() {
-  const { user } = useAuth();
   const { refreshNotifications } = useNotifications();
   const { toast, confirm } = useFeedback();
   const navigate = useNavigate();
 
   const [events, setEvents] = useState([]);
   const [categories, setCategories] = useState([]);
-  const [summaryItems, setSummaryItems] = useState([]);
-  const [semesterBounds, setSemesterBounds] = useState({ hk1Start: 8, hk1End: 12 });
   const [homeBannerUrl, setHomeBannerUrl] = useState('');
   const [homeBannerMode, setHomeBannerMode] = useState('overlay');
   const [loading, setLoading] = useState(true);
@@ -57,26 +52,16 @@ export default function HomePage() {
     async (silent = false) => {
       if (!silent) setLoading(true);
       try {
-        const [evRes, catRes, summaryRes] = await Promise.all([
+        const [evRes, catRes] = await Promise.all([
           KmaApi.get('/events'),
           KmaApi.get('/events/meta/catalog').catch(() => null),
-          KmaApi.get('/attendance/my-summary').catch(() => null),
         ]);
         if (Array.isArray(evRes)) {
           setEvents(evRes);
         }
-        if (Array.isArray(summaryRes)) {
-          setSummaryItems(summaryRes);
-        }
         if (catRes) {
           if (Array.isArray(catRes.categories)) {
             setCategories(catRes.categories);
-          }
-          if (catRes.hk1_start_month && catRes.hk1_end_month) {
-            setSemesterBounds({
-              hk1Start: Number(catRes.hk1_start_month),
-              hk1End: Number(catRes.hk1_end_month),
-            });
           }
           setHomeBannerUrl(catRes.home_banner_url || '');
           setHomeBannerMode(catRes.home_banner_mode || 'overlay');
@@ -164,43 +149,6 @@ export default function HomePage() {
     [visibleEvents, visibleCount]
   );
   const remainingCount = Math.max(0, visibleEvents.length - pagedEvents.length);
-
-  const drlSnapshot = useMemo(() => {
-    const currentSem = deriveSemester(
-      new Date().toISOString(),
-      semesterBounds.hk1Start,
-      semesterBounds.hk1End
-    );
-    let semDrl = 0;
-    let semCompleted = 0;
-    let totalDrl = 0;
-    summaryItems.forEach((item) => {
-      const earned = Number(item.earned_drl) || 0;
-      totalDrl += earned;
-      const itemSem = deriveSemester(
-        item.start_time,
-        semesterBounds.hk1Start,
-        semesterBounds.hk1End
-      );
-      if (itemSem === currentSem) {
-        semDrl += earned;
-        if (earned > 0 || item.status === 'completed') {
-          semCompleted += 1;
-        }
-      }
-    });
-    return { currentSem, semDrl, semCompleted, totalDrl };
-  }, [summaryItems, semesterBounds]);
-
-  const upcomingRegistered = useMemo(() => {
-    return events
-      .filter((ev) => ev.is_registered && ev.status !== 'ended')
-      .sort((a, b) => {
-        const rankDiff = getEventPriorityRank(a) - getEventPriorityRank(b);
-        if (rankDiff !== 0) return rankDiff;
-        return parseStartMs(a.start_time) - parseStartMs(b.start_time);
-      });
-  }, [events]);
 
   const handleStudentCheckin = (ev) => {
     if (ev.is_registered) {
@@ -309,125 +257,43 @@ export default function HomePage() {
   };
 
   const safeHomeBanner = resolvePublicBannerSrc(homeBannerUrl);
-  const nearestEvent = upcomingRegistered[0] || null;
-  const nearestCanAttend = nearestEvent
-    ? nearestEvent.status === 'ongoing' || isManualPhaseActive(nearestEvent)
-    : false;
 
   const heroContent = (
-    <div className="student-hero-inner">
-      <div className="student-hero-content">
-        <div className="student-hero-copy">
-          <div className="student-hero-headline">Học viện Kỹ thuật Mật mã</div>
-          <h1 className="student-hero-title">Sự kiện &amp; Điểm danh sinh viên</h1>
-          <div className="student-hero-desc">
-            Đăng ký tham gia hoạt động, điểm danh sự kiện và theo dõi điểm rèn luyện theo học kỳ.
-          </div>
+    <div className="student-hero-content">
+      <div className="student-hero-copy">
+        <div className="student-hero-headline">Học viện Kỹ thuật Mật mã</div>
+        <h1 className="student-hero-title">Sự kiện &amp; Điểm danh sinh viên</h1>
+        <div className="student-hero-desc">
+          Đăng ký tham gia hoạt động, điểm danh sự kiện và theo dõi điểm rèn luyện theo học kỳ.
         </div>
-        <div className="hero-actions">
-          <Link to="/student/attendance" className="btn btn-hero-light">
-            Vào điểm danh
-          </Link>
-          <Link to="/student/my-events" className="btn btn-hero-ghost">
-            Sự kiện của tôi
-          </Link>
-        </div>
+      </div>
+      <div className="hero-actions">
+        <Link to="/student/attendance" className="btn btn-hero-light">
+          Vào điểm danh
+        </Link>
+        <Link to="/student/my-events" className="btn btn-hero-ghost">
+          Sự kiện của tôi
+        </Link>
       </div>
     </div>
   );
 
   return (
     <>
-      <section className="student-home-hero-band">
-        {safeHomeBanner && homeBannerMode === 'image_only' ? (
-          <div className="student-hero student-hero-image-only">
-            <img src={safeHomeBanner} alt="Banner KMA Hub" />
-          </div>
-        ) : safeHomeBanner ? (
-          <div
-            className="student-hero student-hero-with-image"
-            style={{ backgroundImage: `url("${safeHomeBanner}")` }}
-          >
-            {heroContent}
-          </div>
-        ) : (
-          <div className="student-hero">{heroContent}</div>
-        )}
-
-        <div className="student-quick-bar" aria-label="Tóm tắt cá nhân">
-          <div className="student-quick-bar-inner">
-            <div className="student-quick-item">
-              <div className="student-quick-item-main">
-                <div className="student-quick-label">Điểm rèn luyện · {drlSnapshot.currentSem}</div>
-                <div className="student-quick-value">
-                  <span style={{ color: 'var(--color-primary)' }}>+{drlSnapshot.semDrl} ĐRL</span>
-                  <span
-                    style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--color-text-muted)' }}
-                  >
-                    ({drlSnapshot.semCompleted} sự kiện · Tổng +{drlSnapshot.totalDrl})
-                  </span>
-                </div>
-              </div>
-              <Link to="/student/history" className="action-link" style={{ flexShrink: 0 }}>
-                Lịch sử →
-              </Link>
-            </div>
-
-            <div className={`student-quick-item${nearestCanAttend ? ' student-quick-item-live' : ''}`}>
-              <div className="student-quick-item-main">
-                <div className="student-quick-label">
-                  {nearestCanAttend ? 'Đang mở điểm danh' : 'Sự kiện sắp tham gia'}
-                </div>
-                <div className="student-quick-value">
-                  {nearestCanAttend
-                    ? nearestEvent.title
-                    : upcomingRegistered.length > 0
-                    ? `${upcomingRegistered.length} sự kiện đã đăng ký`
-                    : 'Chưa có lịch sắp tới'}
-                </div>
-                {nearestEvent && !nearestCanAttend && (
-                  <div className="student-quick-sub" title={nearestEvent.title}>
-                    Gần nhất: {nearestEvent.title}
-                  </div>
-                )}
-              </div>
-              {nearestCanAttend ? (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  style={{ flexShrink: 0 }}
-                  onClick={() => handleStudentCheckin(nearestEvent)}
-                >
-                  Điểm danh ngay
-                </button>
-              ) : (
-                <Link to="/student/my-events" className="action-link" style={{ flexShrink: 0 }}>
-                  Xem lịch →
-                </Link>
-              )}
-            </div>
-
-            <div className="student-quick-item">
-              <div className="student-quick-item-main">
-                <div className="student-quick-label">Xác minh khuôn mặt</div>
-                <div className="student-quick-value">
-                  <span
-                    className={`badge ${user.hasFaceProfile ? 'badge-success' : 'badge-warning'}`}
-                  >
-                    {user.hasFaceProfile ? 'Đã xác minh' : 'Chưa cập nhật'}
-                  </span>
-                </div>
-                {!user.hasFaceProfile && (
-                  <div className="student-quick-sub">Cần có ảnh xác minh trước khi điểm danh</div>
-                )}
-              </div>
-              <Link to="/student/account" className="action-link" style={{ flexShrink: 0 }}>
-                Hồ sơ →
-              </Link>
-            </div>
-          </div>
+      {safeHomeBanner && homeBannerMode === 'image_only' ? (
+        <div className="student-hero student-hero-image-only">
+          <img src={safeHomeBanner} alt="Banner KMA Hub" />
         </div>
-      </section>
+      ) : safeHomeBanner ? (
+        <div
+          className="student-hero student-hero-with-image"
+          style={{ backgroundImage: `url("${safeHomeBanner}")` }}
+        >
+          {heroContent}
+        </div>
+      ) : (
+        <div className="student-hero">{heroContent}</div>
+      )}
 
       <div id="featured-events" className="student-events-toolbar">
         <div

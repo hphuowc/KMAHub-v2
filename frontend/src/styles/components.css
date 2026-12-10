@@ -634,11 +634,11 @@ tbody tr:hover {
 
 /* ---- Page Section ---- */
 .page-content {
-  padding: 24px 28px 40px;
-  max-width: 1400px;
+  padding: 24px 32px 44px;
+  max-width: 1680px;
   margin: 0 auto;
   min-width: 0;
-  overflow-x: visible;
+  overflow-x: clip;
 }
 
 .section-header {
