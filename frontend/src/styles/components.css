@@ -599,7 +599,7 @@ tbody tr:hover {
 }
 
 .kma-status-tab:hover {
-  color: var(--color-text-primary);
+  color: var(--color-primary);
 }
 
 .kma-status-tab.active {
@@ -617,8 +617,10 @@ tbody tr:hover {
   border-radius: var(--radius-sm);
   background: var(--color-neutral-bg);
   color: var(--color-text-secondary);
+  transition: background-color 0.16s ease, color 0.16s ease;
 }
 
+.kma-status-tab:hover .kma-status-tab-count,
 .kma-status-tab.active .kma-status-tab-count {
   background: var(--color-bg-rose);
   color: var(--color-primary);
