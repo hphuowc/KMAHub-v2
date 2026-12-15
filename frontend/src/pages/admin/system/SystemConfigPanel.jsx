@@ -7,7 +7,7 @@ import LoadErrorState from '../../../components/LoadErrorState.jsx';
 const MONTH_OPTIONS = Array.from({ length: 12 }, (_, idx) => idx + 1);
 
 const CONFIG_RULES = [
-  { key: 'face_threshold_percent', label: 'Ngưỡng trùng khớp khuôn mặt', min: 50, max: 60, unit: '%' },
+  { key: 'face_threshold_percent', label: 'Ngưỡng trùng khớp khuôn mặt', min: 0, max: 100, unit: '%' },
   { key: 'default_radius', label: 'Bán kính GPS mặc định', min: 20, max: 500, unit: 'm' },
   { key: 'max_gps_acc', label: 'Sai số GPS tối đa cho phép', min: 10, max: 500, unit: 'm' },
   { key: 'checkin_window_before', label: 'Mở Check-in trước giờ bắt đầu', min: 5, max: 180, unit: 'phút' },
@@ -152,14 +152,14 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
               {/* Face threshold */}
               <div className="form-group" style={{ maxWidth: 540, marginBottom: 0 }}>
                 <label className="form-label" htmlFor="faceThresholdInput">
-                  Ngưỡng trùng khớp tối thiểu ({faceThreshold}% — trong khoảng 50%–60%)
+                  Ngưỡng trùng khớp tối thiểu ({faceThreshold}%)
                 </label>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
                   <input
                     id="faceThresholdInput"
                     type="range"
-                    min={50}
-                    max={60}
+                    min={0}
+                    max={100}
                     step={1}
                     value={faceThreshold}
                     onChange={(e) => setFaceThreshold(Number(e.target.value))}
@@ -168,9 +168,6 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
                   <span className="badge badge-primary" style={{ minWidth: 56, justifyContent: 'center' }}>
                     {faceThreshold}%
                   </span>
-                </div>
-                <div className="form-hint">
-                  Mặc định 55%. Ngưỡng cao hơn yêu cầu độ trùng khớp khuôn mặt chặt hơn khi sinh viên điểm danh.
                 </div>
               </div>
 

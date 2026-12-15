@@ -654,7 +654,7 @@ class SystemConfigUpdate(BaseModel):
     ai_model: Optional[str] = Field(default=None, exclude=True)
     min_face_res: Optional[str] = Field(default=None, exclude=True)
 
-    face_threshold_percent: float = Field(default=55.0, ge=50.0, le=60.0)
+    face_threshold_percent: float = Field(default=55.0, ge=0.0, le=100.0)
     default_radius: int = Field(default=50, ge=20, le=500)
     max_gps_acc: float = Field(default=100.0, ge=10.0, le=500.0)
     checkin_window_before: int = Field(default=30, ge=5, le=180)
@@ -680,7 +680,7 @@ class SystemConfigUpdate(BaseModel):
 
 class SystemConfigResponse(BaseModel):
     ai_model: Optional[str] = "InsightFace ArcFace"
-    face_threshold_percent: float = Field(default=55.0, ge=50.0, le=60.0)
+    face_threshold_percent: float = Field(default=55.0, ge=0.0, le=100.0)
     min_face_res: Optional[str] = "150 x 150 px"
     default_radius: int = Field(default=50, ge=20, le=500)
     max_gps_acc: float = Field(default=100.0, ge=10.0, le=500.0)

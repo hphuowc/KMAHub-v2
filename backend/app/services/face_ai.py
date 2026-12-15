@@ -1058,8 +1058,9 @@ def verify_attendance_faces_onnx(
     # same_person_cos >= 0.35, and active head-turn passed!
     if emb2 is not None:
         ref_cos2 = calculate_cosine_similarity(emb2, ref_emb)
-        min_ref_cos2 = max(0.32, min_cos - 0.08)
-        if ref_cos2 < 0.26:
+        min_ref_cos2 = max(0.0, min_cos - 0.08)
+        hard_ref_cos2 = max(0.0, min_cos - 0.16)
+        if ref_cos2 < hard_ref_cos2:
             liveness_passed = False
             borderline_liveness = False
             liveness_retry_code = liveness_retry_code or "GENERIC"
@@ -1087,7 +1088,7 @@ def verify_attendance_faces_onnx(
                     "Khuôn mặt ở Bước 2 (quay đầu) không khớp với hồ sơ đăng ký."
                 )
 
-    border_low = max(38.0, float(min_match_percent) - 13.0)
+    border_low = max(0.0, float(min_match_percent) - 13.0)
 
     face_valid = match_pct >= float(min_match_percent)
     borderline_face = (not face_valid) and (match_pct >= border_low)

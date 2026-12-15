@@ -1137,8 +1137,8 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         mock_db.query.return_value.all.return_value = fake_rows
 
         cfg = get_runtime_config(mock_db)
-        self.assertGreaterEqual(cfg["face_threshold_percent"], 50.0)
-        self.assertLessEqual(cfg["face_threshold_percent"], 60.0)
+        self.assertGreaterEqual(cfg["face_threshold_percent"], 0.0)
+        self.assertLessEqual(cfg["face_threshold_percent"], 100.0)
         self.assertGreaterEqual(cfg["default_radius"], 20)
         self.assertLessEqual(cfg["default_radius"], 500)
         self.assertEqual(cfg["max_gps_acc"], 100.0)

@@ -108,7 +108,7 @@ def get_runtime_config(db: Session) -> Dict[str, Any]:
         except (TypeError, ValueError, OverflowError):
             return default
 
-    face_threshold = max(50.0, min(60.0, as_float("face_threshold_percent", settings.FACE_MATCH_MIN_PERCENT)))
+    face_threshold = max(0.0, min(100.0, as_float("face_threshold_percent", settings.FACE_MATCH_MIN_PERCENT)))
     default_radius = max(20, min(500, as_int("default_radius", settings.DEFAULT_GPS_RADIUS_METERS)))
     max_gps_acc = max(10.0, min(500.0, as_float("max_gps_acc", 100.0)))
     checkin_window_before = max(5, min(180, as_int("checkin_window_before", settings.CHECKIN_BEFORE_START_MIN)))
