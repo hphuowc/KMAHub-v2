@@ -12,9 +12,10 @@ from sqlalchemy.orm import Session
 from ...models.models import Category, Event, Location, SystemConfig, User
 from ...services.rate_limiter import SlidingWindowLimiter
 
-# SEC-L03, F-04 & F-09: Shared per-user sliding-window rate limiters
+# SEC-L03, F-04, F-09 & OPS-01b: Shared per-user sliding-window rate limiters
 _BANNER_UPLOAD_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=20, max_keys=2000)
 _EVENT_CREATE_LIMITER = SlidingWindowLimiter(window_seconds=600, max_requests=15, max_keys=2000)
+_EXCEL_EXPORT_LIMITER = SlidingWindowLimiter(window_seconds=60, max_requests=20, max_keys=2000)
 
 
 def phase_label_vn(phase: str) -> str:
@@ -29,6 +30,13 @@ def _enforce_banner_upload_rate_limit(user_id: str) -> None:
     _BANNER_UPLOAD_LIMITER.consume(
         user_id,
         "Bạn tải ảnh bìa quá nhiều lần liên tiếp (tối đa 20 lần / 5 phút). Vui lòng thử lại sau.",
+    )
+
+
+def _enforce_excel_export_rate_limit(user_id: str) -> None:
+    _EXCEL_EXPORT_LIMITER.consume(
+        user_id,
+        "Bạn xuất báo cáo Excel quá nhiều lần liên tiếp (tối đa 20 lần / phút). Vui lòng thử lại sau.",
     )
 
 
@@ -81,6 +89,28 @@ def _owned_events_query(db: Session, current_user: User):
 
 def _assert_event_access(db: Session, event_id: str, current_user: User) -> Event:
     ev = db.query(Event).filter(Event.id == event_id).first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+    if current_user.role == "btc" and ev.organizer_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
+        )
+    return ev
+
+
+def _lock_owned_event_for_update(db: Session, event_id: str, current_user: User) -> Event:
+    """CLN-03: Non-locking ownership pre-check followed by `FOR UPDATE` row lock + re-verification."""
+    meta = db.query(Event.id, Event.organizer_id).filter(Event.id == event_id).first()
+    if not meta:
+        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+    if current_user.role == "btc" and meta.organizer_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
+        )
+
+    ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
     if not ev:
         raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
     if current_user.role == "btc" and ev.organizer_id != current_user.id:

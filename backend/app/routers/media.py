@@ -3,18 +3,22 @@ KMA Hub â€” Protected Media Router (RBAC + Ownership Gate for Sensitive Images â
 File: backend/app/routers/media.py
 """
 
+from datetime import timedelta
 import os
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from ..core.database import get_db
 from ..core.dependencies import get_current_user
+from ..core.time_utils import vn_now
 from ..models.models import (
     User,
     StudentFaceProfile,
     Attendance,
+    EventRegistration,
     MakeupEvidence,
     MakeupRequest,
     Event,
@@ -73,13 +77,40 @@ def get_protected_media(
             if fp.user_id == current_user.id:
                 authorized = True
             elif current_user.role == "btc":
-                # BTC may view a student's reference photo only if the student attended or filed makeup for BTC's event
+                # SEC-04: BTC may view a student's reference photo ONLY if the student has a
+                # registration/attendance/makeup on a BTC-owned event that is NOT cancelled/locked
+                # AND either ended within the last 90 days OR has a PENDING_REVIEW item.
+                recent_cutoff = vn_now() - timedelta(days=90)
+                non_blocked_event_cond = and_(
+                    Event.status != "cancelled",
+                    Event.moderation_status != "locked",
+                )
+                active_event_cond = and_(
+                    non_blocked_event_cond,
+                    Event.end_time >= recent_cutoff,
+                )
+                has_reg = (
+                    db.query(EventRegistration.id)
+                    .join(Event, EventRegistration.event_id == Event.id)
+                    .filter(
+                        EventRegistration.user_id == fp.user_id,
+                        EventRegistration.status == "registered",
+                        Event.organizer_id == current_user.id,
+                        active_event_cond,
+                    )
+                    .first()
+                )
                 has_att = (
                     db.query(Attendance.id)
                     .join(Event, Attendance.event_id == Event.id)
                     .filter(
                         Attendance.user_id == fp.user_id,
                         Event.organizer_id == current_user.id,
+                        non_blocked_event_cond,
+                        or_(
+                            Attendance.validation_status == "PENDING_REVIEW",
+                            Event.end_time >= recent_cutoff,
+                        ),
                     )
                     .first()
                 )
@@ -89,10 +120,15 @@ def get_protected_media(
                     .filter(
                         MakeupRequest.user_id == fp.user_id,
                         Event.organizer_id == current_user.id,
+                        non_blocked_event_cond,
+                        or_(
+                            MakeupRequest.status == "PENDING_REVIEW",
+                            Event.end_time >= recent_cutoff,
+                        ),
                     )
                     .first()
                 )
-                authorized = bool(has_att or has_mk)
+                authorized = bool(has_reg or has_att or has_mk)
     elif category == "attendance":
         att = (
             db.query(Attendance)
@@ -105,7 +141,12 @@ def get_protected_media(
         if att:
             if att.user_id == current_user.id:
                 authorized = True
-            elif current_user.role == "btc" and att.event and att.event.organizer_id == current_user.id:
+            elif (
+                current_user.role == "btc"
+                and att.event
+                and att.event.organizer_id == current_user.id
+                and att.event.moderation_status != "locked"
+            ):
                 authorized = True
     elif category == "evidences":
         evd = (
@@ -117,7 +158,12 @@ def get_protected_media(
             mk = evd.makeup_request
             if mk.user_id == current_user.id:
                 authorized = True
-            elif current_user.role == "btc" and mk.event and mk.event.organizer_id == current_user.id:
+            elif (
+                current_user.role == "btc"
+                and mk.event
+                and mk.event.organizer_id == current_user.id
+                and mk.event.moderation_status != "locked"
+            ):
                 authorized = True
 
     if not authorized:

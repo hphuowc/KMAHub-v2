@@ -3,10 +3,10 @@ KMA Hub — Central Settings (Hardened Fail-Fast Security Config)
 File: backend/app/core/config.py
 """
 
-from typing import List, Literal
+from typing import List, Literal, Optional
 from urllib.parse import quote_plus
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 _DISALLOWED_JWT_SECRETS = {
     "",
@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
-        extra="allow",
+        extra="ignore",
     )
 
     APP_ENV: str = "development"
@@ -54,10 +54,14 @@ class Settings(BaseSettings):
             return f"mysql+pymysql://{self.DB_USER}:{encoded_pwd}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}?charset=utf8mb4"
         return f"mysql+pymysql://{self.DB_USER}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}?charset=utf8mb4"
 
-    # JWT Config (SEC-01: Mandatory strong secret from environment, fail-fast on weak/placeholder)
+    # JWT & HttpOnly Refresh Cookie Config (SEC-01: Mandatory strong secret from environment)
     JWT_SECRET: str = Field(..., min_length=32)
     JWT_ALGORITHM: Literal["HS256", "HS384", "HS512"] = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440  # 24 hours
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    REFRESH_SESSION_EXPIRE_HOURS: int = 12
+    REFRESH_COOKIE_NAME: str = "kma_refresh_token"
+    COOKIE_DOMAIN: Optional[str] = None
 
     # Face AI & GPS Defaults (overridden at runtime by MySQL system_configs)
     FACE_MATCH_MIN_PERCENT: float = 55.0
@@ -65,9 +69,9 @@ class Settings(BaseSettings):
     # Real ONNX Face AI + Anti-Spoofing + Kiosk QR settings (ATT-DEC-01..05)
     ALLOW_DEMO_FACE_AUTO_PASS: bool = False
     BLOCK_DESKTOP_ATTENDANCE: bool = False
-    KIOSK_QR_STEP_SECONDS: int = 5
+    KIOSK_QR_STEP_SECONDS: int = 7
     KIOSK_CAMPUS_GPS_RADIUS_METERS: float = 150.0
-    SESSION_NONCE_TTL_SECONDS: int = 25
+    SESSION_NONCE_TTL_SECONDS: int = 45
     FACE_AI_MAX_CONCURRENCY: int = 4
 
     # Time Windows (in minutes / hours)
@@ -86,6 +90,8 @@ class Settings(BaseSettings):
     ]
     # SEC-AUD-01: Reverse proxy IPs/CIDRs trusted to supply X-Forwarded-For (empty = never trust XFF)
     TRUSTED_PROXY_IPS: List[str] = []
+    # Trust CF-Connecting-IP header when request peer IP is in TRUSTED_PROXY_IPS
+    TRUST_CF_CONNECTING_IP: bool = False
 
     @field_validator("TRUSTED_PROXY_IPS", "CORS_ORIGINS", mode="before")
     @classmethod
@@ -135,6 +141,23 @@ class Settings(BaseSettings):
             "http://localhost:4173",
             "http://127.0.0.1:4173",
         ]
+
+
+    @field_validator("COOKIE_DOMAIN", mode="before")
+    @classmethod
+    def normalize_cookie_domain(cls, value):
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+    @model_validator(mode="after")
+    def validate_production_safety(self) -> "Settings":
+        if (self.APP_ENV or "").strip().lower() == "production" and bool(self.ALLOW_DEMO_FACE_AUTO_PASS):
+            raise ValueError(
+                "ALLOW_DEMO_FACE_AUTO_PASS không được phép bật (True) trong môi trường production."
+            )
+        return self
 
 
 settings = Settings()

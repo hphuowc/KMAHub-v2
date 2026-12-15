@@ -7,7 +7,7 @@ from collections import defaultdict
 from datetime import timedelta
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from fastapi import HTTPException
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from ..core.time_utils import vn_now
@@ -47,6 +47,61 @@ def safe_delete_event_banner(db: Session, banner_url: Optional[str]) -> None:
     )
     if not still_referenced_home:
         delete_uploaded_file(banner_url)
+
+
+LOCKED_AFTER_ACTIVITY_FIELDS: Tuple[str, ...] = (
+    "title",
+    "category_id",
+    "location_name",
+    "registration_deadline",
+    "drl_points",
+    "start_time",
+    "end_time",
+    "midcheck_enabled",
+    "attendance_mode",
+    "latitude",
+    "longitude",
+    "radius_meters",
+    "status",
+)
+
+LOCKED_DURING_LIVE_WINDOW_FIELDS: Tuple[str, ...] = (
+    "start_time",
+    "end_time",
+    "drl_points",
+    "midcheck_enabled",
+    "attendance_mode",
+)
+
+
+def compute_event_locked_fields(
+    event: Event,
+    has_attendance_activity: bool,
+    effective_status: str,
+    *,
+    now=None,
+    checkin_window_before: int = 30,
+) -> List[str]:
+    """
+    Canonical lock-field calculation matching `btc_modules/events.py` `update_event`:
+    - 13 core fields locked when ended/cancelled or any attendance/makeup activity exists.
+    - 5 live-window fields locked when ongoing or inside the check-in window.
+    """
+    if effective_status in ("ended", "cancelled") or bool(has_attendance_activity):
+        return list(LOCKED_AFTER_ACTIVITY_FIELDS)
+
+    ref_now = now or vn_now()
+    checkin_open = (
+        event.start_time - timedelta(minutes=int(checkin_window_before))
+        if getattr(event, "start_time", None) is not None
+        else None
+    )
+    in_live_window = effective_status == "ongoing" or (
+        checkin_open is not None and ref_now >= checkin_open
+    )
+    if in_live_window:
+        return list(LOCKED_DURING_LIVE_WINDOW_FIELDS)
+    return []
 
 
 def compute_effective_status(ev: Event, now=None) -> str:
@@ -173,26 +228,23 @@ def perform_event_deletion(
         .all()
     ]
 
-    # MED-02: Escape SQL LIKE wildcards (\, %, _) before matching stale event notifications
-    escaped_id = ev_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    # OPS-07: Prefer indexed Notification.event_id lookup, with exact-link fallback for legacy NULL rows
     old_notif_ids = [
         r[0]
         for r in db.query(Notification.id)
         .filter(
             or_(
-                Notification.link == f"/student/events/{ev_id}",
-                Notification.link == f"/events/{ev_id}",
-                Notification.link.like(f"%/events/{escaped_id}", escape="\\"),
-                Notification.link.like(f"%/events/{escaped_id}?%", escape="\\"),
-                Notification.link.like(f"%/events/{escaped_id}/%", escape="\\"),
-                Notification.link.like(f"%?event={escaped_id}", escape="\\"),
-                Notification.link.like(f"%?event={escaped_id}&%", escape="\\"),
-                Notification.link.like(f"%&event={escaped_id}", escape="\\"),
-                Notification.link.like(f"%&event={escaped_id}&%", escape="\\"),
-                Notification.link.like(f"%?eventId={escaped_id}", escape="\\"),
-                Notification.link.like(f"%?eventId={escaped_id}&%", escape="\\"),
-                Notification.link.like(f"%&eventId={escaped_id}", escape="\\"),
-                Notification.link.like(f"%&eventId={escaped_id}&%", escape="\\"),
+                Notification.event_id == ev_id,
+                and_(
+                    Notification.event_id.is_(None),
+                    Notification.link.in_(
+                        [
+                            f"/student/events/{ev_id}",
+                            f"/events/{ev_id}",
+                            f"/btc/attendance?eventId={ev_id}",
+                        ]
+                    ),
+                ),
             )
         )
         .all()
@@ -403,18 +455,78 @@ def serialize_events_batch(
         .all()
     }
 
-    # 3. Batch valid attendance phase sets per (event_id, user_id) via SQL GROUP BY
-    valid_phases_by_event_user: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
-    for eid, uid, ctype in (
-        db.query(Attendance.event_id, Attendance.user_id, Attendance.check_type)
-        .filter(
-            Attendance.event_id.in_(event_ids),
-            Attendance.is_valid == True,  # noqa: E712
+    # 3. OPS-01b: Batch completed attendance counts directly in SQL via GROUP BY + HAVING
+    #    (avoids pulling every (event_id, user_id, check_type) row into Python).
+    attended_map: Dict[str, int] = {}
+    two_phase_ids: List[str] = []
+    three_phase_ids: List[str] = []
+    for ev in events:
+        if ev.moderation_status == "locked" or compute_effective_status(ev, now) == "cancelled":
+            continue
+        if bool(getattr(ev, "midcheck_enabled", False)):
+            three_phase_ids.append(ev.id)
+        else:
+            two_phase_ids.append(ev.id)
+
+    if two_phase_ids:
+        subq_2 = (
+            db.query(
+                Attendance.event_id.label("event_id"),
+                Attendance.user_id.label("user_id"),
+            )
+            .join(
+                EventRegistration,
+                and_(
+                    EventRegistration.event_id == Attendance.event_id,
+                    EventRegistration.user_id == Attendance.user_id,
+                    EventRegistration.status == "registered",
+                ),
+            )
+            .filter(
+                Attendance.event_id.in_(two_phase_ids),
+                Attendance.is_valid == True,  # noqa: E712
+                Attendance.check_type.in_(["CHECKIN", "CHECKOUT"]),
+            )
+            .group_by(Attendance.event_id, Attendance.user_id)
+            .having(func.count(func.distinct(Attendance.check_type)) == 2)
+            .subquery()
         )
-        .group_by(Attendance.event_id, Attendance.user_id, Attendance.check_type)
-        .all()
-    ):
-        valid_phases_by_event_user[eid][uid].add(ctype)
+        for eid, cnt in (
+            db.query(subq_2.c.event_id, func.count(subq_2.c.user_id))
+            .group_by(subq_2.c.event_id)
+            .all()
+        ):
+            attended_map[eid] = int(cnt or 0)
+
+    if three_phase_ids:
+        subq_3 = (
+            db.query(
+                Attendance.event_id.label("event_id"),
+                Attendance.user_id.label("user_id"),
+            )
+            .join(
+                EventRegistration,
+                and_(
+                    EventRegistration.event_id == Attendance.event_id,
+                    EventRegistration.user_id == Attendance.user_id,
+                    EventRegistration.status == "registered",
+                ),
+            )
+            .filter(
+                Attendance.event_id.in_(three_phase_ids),
+                Attendance.is_valid == True,  # noqa: E712
+                Attendance.check_type.in_(["CHECKIN", "MIDCHECK", "CHECKOUT"]),
+            )
+            .group_by(Attendance.event_id, Attendance.user_id)
+            .having(func.count(func.distinct(Attendance.check_type)) == 3)
+            .subquery()
+        )
+        for eid, cnt in (
+            db.query(subq_3.c.event_id, func.count(subq_3.c.user_id))
+            .group_by(subq_3.c.event_id)
+            .all()
+        ):
+            attended_map[eid] = int(cnt or 0)
 
     # 4. Batch current user registration membership
     user_reg_eids: set[str] = set()
@@ -448,53 +560,48 @@ def serialize_events_batch(
                 )
             )
 
-    # 6. Optional batch delete eligibility checks
-    has_att_eids: set[str] = set()
-    has_mk_eids: set[str] = set()
-    runtime_cfg: Optional[Dict[str, Any]] = None
-    if include_delete_meta:
-        runtime_cfg = get_runtime_config(db)
-        has_att_eids = {
-            row[0]
-            for row in db.query(Attendance.event_id)
-            .filter(Attendance.event_id.in_(event_ids))
-            .distinct()
-            .all()
-        }
-        has_mk_eids = {
-            row[0]
-            for row in db.query(MakeupRequest.event_id)
-            .filter(MakeupRequest.event_id.in_(event_ids))
-            .distinct()
-            .all()
-        }
+    # 6. Batch attendance/makeup activity & runtime config (used by locked_fields and optional delete meta)
+    runtime_cfg: Dict[str, Any] = get_runtime_config(db)
+    checkin_window_before = int(runtime_cfg.get("checkin_window_before", 30))
+    has_att_eids: set[str] = {
+        row[0]
+        for row in db.query(Attendance.event_id)
+        .filter(Attendance.event_id.in_(event_ids))
+        .distinct()
+        .all()
+    }
+    has_mk_eids: set[str] = {
+        row[0]
+        for row in db.query(MakeupRequest.event_id)
+        .filter(MakeupRequest.event_id.in_(event_ids))
+        .distinct()
+        .all()
+    }
 
     results: List[EventResponse] = []
     for ev in events:
         effective_status = compute_effective_status(ev, now)
         live_seats = seat_map.get(ev.id, 0)
         midcheck = bool(getattr(ev, "midcheck_enabled", False))
-        required = {"CHECKIN", "MIDCHECK", "CHECKOUT"} if midcheck else {"CHECKIN", "CHECKOUT"}
-        user_phases = valid_phases_by_event_user.get(ev.id)
         ev_disqualified = (ev.moderation_status == "locked") or (effective_status == "cancelled")
-        attended = (
-            0
-            if ev_disqualified
-            else (
-                sum(1 for phases in user_phases.values() if required.issubset(phases))
-                if user_phases
-                else 0
-            )
+        attended = 0 if ev_disqualified else attended_map.get(ev.id, 0)
+        has_activity = (ev.id in has_att_eids) or (ev.id in has_mk_eids)
+        locked_fields = compute_event_locked_fields(
+            ev,
+            has_activity,
+            effective_status,
+            now=now,
+            checkin_window_before=checkin_window_before,
         )
 
         can_delete_val = None
         delete_block_reason_val = None
         if include_delete_meta:
-            window_block_reason = _get_live_window_delete_block_reason(ev, now, runtime_cfg or {})
+            window_block_reason = _get_live_window_delete_block_reason(ev, now, runtime_cfg)
             if window_block_reason:
                 can_delete_val = False
                 delete_block_reason_val = window_block_reason
-            elif ev.id in has_att_eids or ev.id in has_mk_eids:
+            elif has_activity:
                 can_delete_val = False
                 delete_block_reason_val = (
                     "Không thể xóa sự kiện đã phát sinh dữ liệu điểm danh hoặc đơn điểm danh bù (bảo toàn lịch sử ĐRL)."
@@ -553,6 +660,7 @@ def serialize_events_batch(
                 is_registered=(ev.id in user_reg_eids),
                 can_delete=can_delete_val,
                 delete_block_reason=delete_block_reason_val,
+                locked_fields=locked_fields,
                 agendas=agendas_by_event.get(ev.id, []) if include_agendas else [],
             )
         )

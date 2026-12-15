@@ -1,7 +1,126 @@
 import { useState, useEffect, useRef } from 'react';
+import { unzip } from 'fflate';
 import { KmaApi } from '../../../core/api.js';
+import { downloadCsv } from '../../../core/dataStore.js';
 import { useFeedback } from '../../../context/FeedbackContext.jsx';
 import Modal from '../../../components/Modal.jsx';
+
+const IMAGE_CHUNK_SIZE = 20;
+const MAX_CLIENT_UNZIP_BYTES = 180 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+function isImageFilename(name) {
+  const lower = String(name || '').toLowerCase();
+  return (
+    lower.endsWith('.jpg') ||
+    lower.endsWith('.jpeg') ||
+    lower.endsWith('.png') ||
+    lower.endsWith('.webp')
+  );
+}
+
+function getImageMimeType(name) {
+  const lower = String(name || '').toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return 'image/jpeg';
+}
+
+function getBaseFilename(entryPath) {
+  const normalized = String(entryPath || '').replace(/\\/g, '/');
+  const idx = normalized.lastIndexOf('/');
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+function isIgnoredZipEntry(entryPath) {
+  const normalized = String(entryPath || '').replace(/\\/g, '/');
+  if (!normalized || normalized.endsWith('/')) return true;
+  if (normalized.startsWith('__MACOSX/') || normalized.includes('/__MACOSX/')) return true;
+  const base = getBaseFilename(normalized);
+  if (!base || base.startsWith('.') || base.startsWith('._')) return true;
+  return !isImageFilename(base);
+}
+
+async function unpackZipToImageFiles(zipFile) {
+  if (zipFile.size > MAX_CLIENT_UNZIP_BYTES) {
+    return { files: [], oversizedItems: [], fallbackToServer: true };
+  }
+  try {
+    const arrayBuffer = await zipFile.arrayBuffer();
+    const zipBytes = new Uint8Array(arrayBuffer);
+    const unzipped = await new Promise((resolve, reject) => {
+      unzip(
+        zipBytes,
+        {
+          filter: (entry) => !isIgnoredZipEntry(entry.name),
+        },
+        (err, data) => {
+          if (err) reject(err);
+          else resolve(data || {});
+        }
+      );
+    });
+
+    const files = [];
+    const oversizedItems = [];
+    const entries = Object.entries(unzipped);
+    for (let i = 0; i < entries.length; i += 1) {
+      const [entryPath, bytes] = entries[i];
+      if (!bytes || bytes.byteLength === 0) continue;
+      const baseName = getBaseFilename(entryPath);
+      if (!isImageFilename(baseName)) continue;
+      if (bytes.byteLength > MAX_IMAGE_BYTES) {
+        oversizedItems.push({
+          file_name: baseName,
+          student_code: baseName.replace(/\.[^.]+$/, '').toUpperCase(),
+          status: 'invalid_file',
+          message: 'Ảnh trong file ZIP vượt quá giới hạn 10MB.',
+        });
+        continue;
+      }
+      files.push(
+        new window.File([bytes], baseName, {
+          type: getImageMimeType(baseName),
+        })
+      );
+    }
+    return { files, oversizedItems, fallbackToServer: false };
+  } catch {
+    return { files: [], oversizedItems: [], fallbackToServer: true };
+  }
+}
+
+function createEmptyReport() {
+  return {
+    total_files: 0,
+    success_count: 0,
+    skipped_existing_count: 0,
+    not_found_count: 0,
+    no_face_count: 0,
+    error_count: 0,
+    items: [],
+  };
+}
+
+function mergeReport(base, report) {
+  return {
+    total_files: base.total_files + (report.total_files || 0),
+    success_count: base.success_count + (report.success_count || 0),
+    skipped_existing_count: base.skipped_existing_count + (report.skipped_existing_count || 0),
+    not_found_count: base.not_found_count + (report.not_found_count || 0),
+    no_face_count: base.no_face_count + (report.no_face_count || 0),
+    error_count: base.error_count + (report.error_count || 0),
+    items: [...base.items, ...(Array.isArray(report.items) ? report.items : [])],
+  };
+}
+
+function statusLabelVN(status) {
+  if (status === 'success') return 'Thành công';
+  if (status === 'skipped_existing') return 'Bỏ qua';
+  if (status === 'not_found') return 'Không khớp MSSV';
+  if (status === 'no_face') return 'Không thấy mặt';
+  return 'Lỗi tệp';
+}
 
 export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
   const { toast } = useFeedback();
@@ -11,15 +130,19 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
   const [bulkOverwrite, setBulkOverwrite] = useState(true);
   const [bulkUploading, setBulkUploading] = useState(false);
   const [bulkProgressText, setBulkProgressText] = useState('');
+  const [bulkProgressPercent, setBulkProgressPercent] = useState(0);
   const [bulkReport, setBulkReport] = useState(null);
+  const [failedChunks, setFailedChunks] = useState([]);
   const [bulkFilterStatus, setBulkFilterStatus] = useState('all');
 
   useEffect(() => {
     if (open) {
       setBulkFiles([]);
       setBulkReport(null);
+      setFailedChunks([]);
       setBulkFilterStatus('all');
       setBulkProgressText('');
+      setBulkProgressPercent(0);
       if (folderInputRef.current) {
         folderInputRef.current.setAttribute('webkitdirectory', '');
         folderInputRef.current.setAttribute('directory', '');
@@ -34,18 +157,11 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
 
   const handlePickBulkFiles = (e) => {
     const MAX_ZIP_BYTES = 500 * 1024 * 1024;
-    const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
     const MAX_TOTAL_BYTES = 500 * 1024 * 1024;
 
     const selected = Array.from(e.target.files || []).filter((f) => {
       const n = (f.name || '').toLowerCase();
-      return (
-        n.endsWith('.jpg') ||
-        n.endsWith('.jpeg') ||
-        n.endsWith('.png') ||
-        n.endsWith('.webp') ||
-        n.endsWith('.zip')
-      );
+      return isImageFilename(n) || n.endsWith('.zip');
     });
     e.target.value = '';
 
@@ -80,6 +196,51 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
 
     setBulkFiles(selected);
     setBulkReport(null);
+    setFailedChunks([]);
+    setBulkProgressPercent(0);
+  };
+
+  const executeChunkBatches = async (chunks, initialReport) => {
+    let merged = initialReport ? { ...initialReport, items: [...initialReport.items] } : createEmptyReport();
+    const nextFailedChunks = [];
+    const totalFilesCount = chunks.reduce((sum, b) => sum + b.length, 0);
+    let completedFiles = 0;
+
+    for (let cIdx = 0; cIdx < chunks.length; cIdx += 1) {
+      const batch = chunks[cIdx];
+      const isServerZipBatch =
+        batch.length === 1 && (batch[0]?.name || '').toLowerCase().endsWith('.zip');
+      const pctStart = totalFilesCount > 0 ? Math.round((completedFiles / totalFilesCount) * 100) : 0;
+      setBulkProgressPercent(pctStart);
+      setBulkProgressText(
+        isServerZipBatch
+          ? `Đang gửi tệp ZIP lên máy chủ (${batch[0]?.name || ''})...`
+          : `Đang xử lý đợt ${cIdx + 1}/${chunks.length} (${completedFiles}/${totalFilesCount} ảnh — ${pctStart}%)...`
+      );
+
+      try {
+        const fd = new FormData();
+        fd.append('overwrite', bulkOverwrite ? 'true' : 'false');
+        batch.forEach((f) => {
+          fd.append('files', f, f.name);
+        });
+        const report = await KmaApi.uploadForm('/admin/faces/bulk', fd);
+        merged = mergeReport(merged, report);
+      } catch (err) {
+        nextFailedChunks.push({
+          chunkIndex: cIdx + 1,
+          files: batch,
+          error: err?.message || 'Lỗi kết nối mạng hoặc quá thời gian chờ máy chủ.',
+        });
+      }
+
+      completedFiles += batch.length;
+      const pctDone = totalFilesCount > 0 ? Math.round((completedFiles / totalFilesCount) * 100) : 100;
+      setBulkProgressPercent(pctDone);
+      setBulkReport(merged);
+    }
+
+    return { merged, nextFailedChunks };
   };
 
   const handleRunBulkFaceUpload = async () => {
@@ -87,61 +248,68 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
       toast.warning('Vui lòng chọn danh sách ảnh, thư mục ảnh hoặc file .zip trước khi tải lên.');
       return;
     }
+
     setBulkUploading(true);
-    setBulkProgressText('');
-    const merged = {
-      total_files: 0,
-      success_count: 0,
-      skipped_existing_count: 0,
-      not_found_count: 0,
-      no_face_count: 0,
-      error_count: 0,
-      items: [],
-    };
+    setFailedChunks([]);
+    setBulkProgressPercent(0);
+    setBulkProgressText('Đang chuẩn bị danh sách tệp...');
+
+    let initialReport = createEmptyReport();
     try {
-      const hasZip = bulkFiles.some((f) => (f.name || '').toLowerCase().endsWith('.zip'));
-      const CHUNK_SIZE = 25;
+      const expandedImages = [];
+      const fallbackZipFiles = [];
+
+      for (let i = 0; i < bulkFiles.length; i += 1) {
+        const f = bulkFiles[i];
+        if ((f.name || '').toLowerCase().endsWith('.zip')) {
+          setBulkProgressText(`Đang giải nén tệp ZIP trên trình duyệt (${f.name})...`);
+          const unpacked = await unpackZipToImageFiles(f);
+          if (unpacked.fallbackToServer) {
+            fallbackZipFiles.push(f);
+          } else {
+            expandedImages.push(...unpacked.files);
+            if (unpacked.oversizedItems.length > 0) {
+              initialReport = mergeReport(initialReport, {
+                total_files: unpacked.oversizedItems.length,
+                error_count: unpacked.oversizedItems.length,
+                items: unpacked.oversizedItems,
+              });
+            }
+          }
+        } else {
+          expandedImages.push(f);
+        }
+      }
+
+      if (expandedImages.length === 0 && fallbackZipFiles.length === 0) {
+        setBulkReport(initialReport.items.length > 0 ? initialReport : null);
+        toast.warning('Không tìm thấy ảnh hợp lệ (.jpg/.png/.webp) bên trong tệp đã chọn.');
+        return;
+      }
+
       const chunks = [];
-      if (hasZip || bulkFiles.length <= CHUNK_SIZE) {
-        chunks.push(bulkFiles);
-      } else {
-        for (let i = 0; i < bulkFiles.length; i += CHUNK_SIZE) {
-          chunks.push(bulkFiles.slice(i, i + CHUNK_SIZE));
-        }
+      for (let i = 0; i < expandedImages.length; i += IMAGE_CHUNK_SIZE) {
+        chunks.push(expandedImages.slice(i, i + IMAGE_CHUNK_SIZE));
       }
+      fallbackZipFiles.forEach((zf) => {
+        chunks.push([zf]);
+      });
 
-      let processed = 0;
-      for (let cIdx = 0; cIdx < chunks.length; cIdx += 1) {
-        const batch = chunks[cIdx];
-        setBulkProgressText(
-          hasZip
-            ? `Đang giải nén & phân tích tệp ZIP (${batch[0]?.name || ''})...`
-            : `Đang xử lý đợt ${cIdx + 1}/${chunks.length} (${processed}/${bulkFiles.length} ảnh)...`
-        );
-        const fd = new FormData();
-        fd.append('overwrite', bulkOverwrite ? 'true' : 'false');
-        batch.forEach((f) => {
-          fd.append('files', f, f.name);
-        });
-        const report = await KmaApi.uploadForm('/admin/faces/bulk', fd);
-        merged.total_files += report.total_files || 0;
-        merged.success_count += report.success_count || 0;
-        merged.skipped_existing_count += report.skipped_existing_count || 0;
-        merged.not_found_count += report.not_found_count || 0;
-        merged.no_face_count += report.no_face_count || 0;
-        merged.error_count += report.error_count || 0;
-        if (Array.isArray(report.items)) {
-          merged.items.push(...report.items);
-        }
-        processed += batch.length;
-      }
-
+      const { merged, nextFailedChunks } = await executeChunkBatches(chunks, initialReport);
       setBulkReport(merged);
+      setFailedChunks(nextFailedChunks);
       setBulkFiles([]);
-      if (onCompleted) {
+
+      if (onCompleted && merged.items.length > 0) {
         await onCompleted();
       }
-      if (merged.success_count > 0) {
+
+      if (nextFailedChunks.length > 0) {
+        const failedFileCount = nextFailedChunks.reduce((sum, c) => sum + c.files.length, 0);
+        toast.warning(
+          `Đã hoàn tất một phần (${merged.success_count} ảnh thành công), còn ${nextFailedChunks.length} đợt (${failedFileCount} tệp) gặp lỗi mạng. Bạn có thể bấm "Thử lại các đợt lỗi".`
+        );
+      } else if (merged.success_count > 0) {
         toast.success(
           `Đã gán thành công ${merged.success_count}/${merged.total_files} ảnh khuôn mặt sinh viên.`
         );
@@ -149,18 +317,78 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
         toast.warning('Hoàn tất quét danh sách ảnh — không có ảnh mới nào được lưu (xem bảng chi tiết).');
       }
     } catch (err) {
-      if (merged.items.length > 0) {
-        setBulkReport(merged);
-        if (onCompleted) {
-          await onCompleted();
-        }
-      }
       toast.error(err.message || 'Không thể xử lý tải ảnh khuôn mặt hàng loạt.');
     } finally {
       setBulkUploading(false);
       setBulkProgressText('');
     }
   };
+
+  const handleRetryFailedChunks = async () => {
+    if (failedChunks.length === 0 || bulkUploading) return;
+    setBulkUploading(true);
+    setBulkProgressPercent(0);
+    setBulkProgressText('Đang thử lại các đợt gặp lỗi...');
+    try {
+      const batchesToRetry = failedChunks.map((c) => c.files);
+      const { merged, nextFailedChunks } = await executeChunkBatches(batchesToRetry, bulkReport);
+      setBulkReport(merged);
+      setFailedChunks(nextFailedChunks);
+
+      if (onCompleted) {
+        await onCompleted();
+      }
+
+      if (nextFailedChunks.length > 0) {
+        const remainingFiles = nextFailedChunks.reduce((sum, c) => sum + c.files.length, 0);
+        toast.warning(
+          `Vẫn còn ${nextFailedChunks.length} đợt (${remainingFiles} tệp) chưa thể tải lên. Kiểm tra kết nối mạng rồi thử lại.`
+        );
+      } else {
+        toast.success('Đã xử lý lại thành công toàn bộ các đợt gặp lỗi!');
+      }
+    } catch (err) {
+      toast.error(err.message || 'Không thể thử lại các đợt tải lên bị lỗi.');
+    } finally {
+      setBulkUploading(false);
+      setBulkProgressText('');
+    }
+  };
+
+  const failedReportItems = Array.isArray(bulkReport?.items)
+    ? bulkReport.items.filter(
+        (it) => it.status !== 'success' && it.status !== 'skipped_existing'
+      )
+    : [];
+
+  const failedChunkFileRows = failedChunks.flatMap((c) =>
+    c.files.map((f) => ({
+      file_name: f.name,
+      student_code: (f.name || '').replace(/\.[^.]+$/, '').toUpperCase(),
+      status: 'network_error',
+      message: c.error || 'Lỗi mạng khi tải lên đợt ảnh',
+    }))
+  );
+
+  const totalFailedExportCount = failedReportItems.length + failedChunkFileRows.length;
+
+  const handleDownloadFailedImagesCsv = () => {
+    if (totalFailedExportCount === 0) return;
+    const allFailed = [...failedReportItems, ...failedChunkFileRows];
+    downloadCsv(
+      'anh_loi_khuon_mat_kma.csv',
+      ['Tên tệp', 'MSSV', 'Kết quả', 'Chi tiết lỗi'],
+      allFailed.map((it) => [
+        it.file_name || '',
+        it.student_code || '',
+        it.status === 'network_error' ? 'Lỗi kết nối' : statusLabelVN(it.status),
+        it.message || '',
+      ])
+    );
+    toast.success(`Đã tải CSV ${allFailed.length} ảnh lỗi để kiểm tra và tải lại.`);
+  };
+
+  const failedChunkTotalFiles = failedChunks.reduce((sum, c) => sum + c.files.length, 0);
 
   return (
     <Modal
@@ -178,6 +406,16 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
           >
             Đóng
           </button>
+          {failedChunks.length > 0 && (
+            <button
+              type="button"
+              className="btn btn-outline btn-sm"
+              disabled={bulkUploading}
+              onClick={handleRetryFailedChunks}
+            >
+              Thử lại các đợt lỗi ({failedChunks.length} đợt)
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-primary btn-sm"
@@ -202,8 +440,8 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
           }}
         >
           <strong>Quy ước tên file:</strong> <code>&lt;MSSV&gt;.jpg</code> / <code>.png</code> /{' '}
-          <code>.webp</code> (không phân biệt chữ hoa/thường). Với số lượng lớn (1.000+ sinh viên), khuyên dùng{' '}
-          <strong>Chọn cả thư mục</strong> hoặc nén tất cả vào <strong>1 file .zip</strong> để tải lên 1 lần.
+          <code>.webp</code> (không phân biệt chữ hoa/thường). Với số lượng lớn (500–1.000+ sinh viên), khuyên dùng{' '}
+          <strong>Chọn cả thư mục</strong> hoặc nén vào <strong>1 file .zip</strong> — trình duyệt sẽ tự giải nén và tải lên theo từng đợt 20 ảnh kèm thanh tiến độ trực tiếp.
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -252,7 +490,21 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
           <span>Ghi đè ảnh cũ nếu sinh viên đã có ảnh khuôn mặt 1:1</span>
         </label>
 
-        {bulkFiles.length > 0 && !bulkReport && (
+        {bulkUploading && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, fontWeight: 600 }}>
+              <span style={{ color: 'var(--color-text-secondary)' }}>
+                {bulkProgressText || 'Đang xử lý...'}
+              </span>
+              <span style={{ color: 'var(--color-primary)' }}>{bulkProgressPercent}%</span>
+            </div>
+            <div className="progress-bar" role="progressbar" aria-valuenow={bulkProgressPercent} aria-valuemin={0} aria-valuemax={100}>
+              <div className="progress-fill" style={{ width: `${bulkProgressPercent}%` }} />
+            </div>
+          </div>
+        )}
+
+        {bulkFiles.length > 0 && !bulkReport && !bulkUploading && (
           <div style={{ fontSize: 13, color: 'var(--color-primary)', fontWeight: 700 }}>
             Đã chọn {bulkFiles.length} tệp sẵn sàng tải lên:{' '}
             <span style={{ fontWeight: 500, color: 'var(--color-text-muted)' }}>
@@ -265,90 +517,146 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
           </div>
         )}
 
-        {bulkReport && (
+        {failedChunks.length > 0 && !bulkUploading && (
+          <div
+            className="notice"
+            style={{
+              margin: 0,
+              borderColor: '#FECACA',
+              background: '#FEF2F2',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 12,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ flex: 1, minWidth: 220 }}>
+              <div className="notice-title" style={{ color: 'var(--color-error)' }}>
+                Có {failedChunks.length} đợt ({failedChunkTotalFiles} tệp) bị gián đoạn khi tải lên
+              </div>
+              <p style={{ margin: 0, fontSize: 12.5 }}>
+                Các đợt thành công đã được lưu. Bấm &quot;Thử lại các đợt lỗi&quot; để tiếp tục mà không cần chọn lại ảnh.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={handleRetryFailedChunks}
+            >
+              Thử lại các đợt lỗi ({failedChunks.length})
+            </button>
+          </div>
+        )}
+
+        {(bulkReport || failedChunkFileRows.length > 0) && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <span className="badge badge-success">Thành công: {bulkReport.success_count}</span>
-              <span className="badge badge-neutral">Bỏ qua đã có: {bulkReport.skipped_existing_count}</span>
-              <span className="badge badge-warning">Không khớp MSSV: {bulkReport.not_found_count}</span>
-              <span className="badge badge-error">Không thấy mặt: {bulkReport.no_face_count}</span>
-              {bulkReport.error_count > 0 && (
-                <span className="badge badge-error">Lỗi tệp: {bulkReport.error_count}</span>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <span className="badge badge-success">Thành công: {bulkReport?.success_count || 0}</span>
+                <span className="badge badge-neutral">
+                  Bỏ qua đã có: {bulkReport?.skipped_existing_count || 0}
+                </span>
+                <span className="badge badge-warning">
+                  Không khớp MSSV: {bulkReport?.not_found_count || 0}
+                </span>
+                <span className="badge badge-error">Không thấy mặt: {bulkReport?.no_face_count || 0}</span>
+                {(bulkReport?.error_count || 0) > 0 && (
+                  <span className="badge badge-error">Lỗi tệp: {bulkReport.error_count}</span>
+                )}
+              </div>
+
+              {totalFailedExportCount > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={handleDownloadFailedImagesCsv}
+                >
+                  Tải CSV ảnh lỗi ({totalFailedExportCount})
+                </button>
               )}
             </div>
 
-            <div className="filter-tabs">
-              {[
-                { key: 'all', label: `Tất cả (${bulkReport.items.length})` },
-                { key: 'success', label: 'Thành công' },
-                { key: 'not_found', label: 'Không khớp MSSV' },
-                { key: 'no_face', label: 'Không thấy mặt' },
-                { key: 'skipped_existing', label: 'Đã bỏ qua' },
-                { key: 'invalid_file', label: `Lỗi tệp (${bulkReport.error_count || 0})` },
-              ].map((t) => (
-                <button
-                  key={t.key}
-                  type="button"
-                  className={`filter-tab${bulkFilterStatus === t.key ? ' active' : ''}`}
-                  onClick={() => setBulkFilterStatus(t.key)}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
+            {bulkReport && bulkReport.items.length > 0 && (
+              <>
+                <div className="filter-tabs">
+                  {[
+                    { key: 'all', label: `Tất cả (${bulkReport.items.length})` },
+                    { key: 'success', label: 'Thành công' },
+                    { key: 'not_found', label: 'Không khớp MSSV' },
+                    { key: 'no_face', label: 'Không thấy mặt' },
+                    { key: 'skipped_existing', label: 'Đã bỏ qua' },
+                    { key: 'invalid_file', label: `Lỗi tệp (${bulkReport.error_count || 0})` },
+                  ].map((t) => (
+                    <button
+                      key={t.key}
+                      type="button"
+                      className={`filter-tab${bulkFilterStatus === t.key ? ' active' : ''}`}
+                      onClick={() => setBulkFilterStatus(t.key)}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
 
-            <div className="table-wrapper" style={{ maxHeight: 260, overflowY: 'auto' }}>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Tên tệp</th>
-                    <th>MSSV</th>
-                    <th>Kết quả</th>
-                    <th>Chi tiết</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {bulkReport.items
-                    .filter((it) => {
-                      if (bulkFilterStatus === 'all') return true;
-                      if (bulkFilterStatus === 'invalid_file') {
-                        return !['success', 'skipped_existing', 'not_found', 'no_face'].includes(it.status);
-                      }
-                      return it.status === bulkFilterStatus;
-                    })
-                    .map((it, idx) => (
-                      <tr key={`${it.file_name}-${idx}`}>
-                        <td style={{ fontSize: 12.5 }}>{it.file_name}</td>
-                        <td style={{ fontWeight: 700 }}>{it.student_code}</td>
-                        <td>
-                          <span
-                            className={`badge ${
-                              it.status === 'success'
-                                ? 'badge-success'
-                                : it.status === 'skipped_existing'
-                                ? 'badge-neutral'
-                                : it.status === 'not_found'
-                                ? 'badge-warning'
-                                : 'badge-error'
-                            }`}
-                          >
-                            {it.status === 'success'
-                              ? 'Thành công'
-                              : it.status === 'skipped_existing'
-                              ? 'Bỏ qua'
-                              : it.status === 'not_found'
-                              ? 'Không khớp MSSV'
-                              : it.status === 'no_face'
-                              ? 'Không thấy mặt'
-                              : 'Lỗi tệp'}
-                          </span>
-                        </td>
-                        <td style={{ fontSize: 12.5, color: 'var(--color-text-secondary)' }}>{it.message}</td>
+                <div className="table-wrapper" style={{ maxHeight: 260, overflowY: 'auto' }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Tên tệp</th>
+                        <th>MSSV</th>
+                        <th>Kết quả</th>
+                        <th>Chi tiết</th>
                       </tr>
-                    ))}
-                </tbody>
-              </table>
-            </div>
+                    </thead>
+                    <tbody>
+                      {bulkReport.items
+                        .filter((it) => {
+                          if (bulkFilterStatus === 'all') return true;
+                          if (bulkFilterStatus === 'invalid_file') {
+                            return !['success', 'skipped_existing', 'not_found', 'no_face'].includes(
+                              it.status
+                            );
+                          }
+                          return it.status === bulkFilterStatus;
+                        })
+                        .map((it, idx) => (
+                          <tr key={`${it.file_name}-${idx}`}>
+                            <td style={{ fontSize: 12.5 }}>{it.file_name}</td>
+                            <td style={{ fontWeight: 700 }}>{it.student_code}</td>
+                            <td>
+                              <span
+                                className={`badge ${
+                                  it.status === 'success'
+                                    ? 'badge-success'
+                                    : it.status === 'skipped_existing'
+                                    ? 'badge-neutral'
+                                    : it.status === 'not_found'
+                                    ? 'badge-warning'
+                                    : 'badge-error'
+                                }`}
+                              >
+                                {statusLabelVN(it.status)}
+                              </span>
+                            </td>
+                            <td style={{ fontSize: 12.5, color: 'var(--color-text-secondary)' }}>
+                              {it.message}
+                            </td>
+                          </tr>
+                        ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
           </div>
         )}
       </div>

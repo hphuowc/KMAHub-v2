@@ -35,7 +35,7 @@ function mapApiNotification(n, role) {
     id: n.id,
     type: n.type === 'danger' ? 'error' : n.type || 'info',
     title: n.title || 'Thông báo',
-    desc: String(n.content || '').replace(/<\/?[^>]+(>|$)/g, ''),
+    desc: String(n.content || ''),
     time: formatRelativeTimeVN(n.created_at),
     unread: !n.is_read,
     targetRoute: resolveNotificationRoute(n.link, role),

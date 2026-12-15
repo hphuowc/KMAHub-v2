@@ -1,16 +1,54 @@
 /**
- * KMA Hub — HTTP Client dùng chung cho toàn bộ Frontend (Hardened SEC-03 & SEC-15)
+ * KMA Hub — HTTP Client dùng chung cho toàn bộ Frontend (Hardened SEC-03, SEC-15, PUB-01a)
+ * Access Token kept strictly in module memory; HttpOnly Refresh Cookie rotates silently on 401.
  * File: src/core/api.js
  */
 import { KMA_CONFIG } from './config.js';
+
+let inMemoryAccessToken = null;
+let refreshInFlightPromise = null;
+
+export function setAccessToken(token) {
+  inMemoryAccessToken = token && typeof token === 'string' && token.trim() ? token.trim() : null;
+}
+
+export function getAccessToken() {
+  return inMemoryAccessToken || '';
+}
+
+export function clearAccessToken() {
+  inMemoryAccessToken = null;
+}
+
+const LEGACY_AUTH_KEYS = Array.from(
+  new Set([
+    ...Object.values(KMA_CONFIG.STORAGE_KEYS || {}),
+    'kma_access_token',
+    'kma_user',
+  ])
+);
+
+export function clearLegacyAuthStorage() {
+  if (typeof window === 'undefined') return;
+  for (const type of ['localStorage', 'sessionStorage']) {
+    try {
+      const store = window[type];
+      if (!store) continue;
+      for (const key of LEGACY_AUTH_KEYS) {
+        store.removeItem(key);
+      }
+    } catch {
+      // ignore restricted storage environments
+    }
+  }
+}
 
 function getBaseUrl() {
   return KMA_CONFIG.API_BASE_URL || '/api';
 }
 
 function getAuthHeaders(extraHeaders = {}) {
-  const tokenKey = KMA_CONFIG.STORAGE_KEYS.TOKEN || 'kma_access_token';
-  const token = sessionStorage.getItem(tokenKey) || localStorage.getItem(tokenKey);
+  const token = getAccessToken();
   const headers = { ...extraHeaders };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
@@ -93,7 +131,24 @@ function isGatewayOrTunnelStatus(status) {
 
 function isUnauthorizedExemptEndpoint(endpoint) {
   const path = String(endpoint || '').split('?')[0];
-  return path === '/auth/login' || path === '/auth/logout' || path === '/auth/logout-all';
+  return (
+    path === '/auth/login' ||
+    path === '/auth/refresh' ||
+    path === '/auth/logout' ||
+    path === '/auth/logout-all' ||
+    path.startsWith('/events/public/')
+  );
+}
+
+function isRefreshExemptEndpoint(endpoint) {
+  const path = String(endpoint || '').split('?')[0];
+  return (
+    path === '/auth/login' ||
+    path === '/auth/refresh' ||
+    path === '/auth/logout' ||
+    path === '/auth/logout-all' ||
+    path.startsWith('/events/public/')
+  );
 }
 
 export function isAbortError(err) {
@@ -211,12 +266,69 @@ function resolveMediaFetchUrl(normUrl) {
   return `${base.replace(/\/api\/?$/, '')}${normUrl}`;
 }
 
-async function request(endpoint, options = {}) {
+/**
+ * Single-flight silent refresh using the HttpOnly refresh cookie (`POST /api/auth/refresh`).
+ * Returns `{ access_token, user }` on success, or `null` when no valid refresh session exists.
+ */
+export async function refreshAccessToken() {
+  if (refreshInFlightPromise) {
+    return refreshInFlightPromise;
+  }
+
+  refreshInFlightPromise = (async () => {
+    const abortCtx = createAbortContext(null, DEFAULT_JSON_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${getBaseUrl()}/auth/refresh`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        signal: abortCtx.signal,
+      });
+
+      const contentType = response.headers.get('content-type') || '';
+      const isJson = isJsonContentType(contentType);
+      const data = isJson ? await response.json().catch(() => null) : null;
+
+      if (!response.ok || !data?.access_token) {
+        if (response.status === 401 || response.status === 403) {
+          clearAccessToken();
+        }
+        return null;
+      }
+
+      setAccessToken(data.access_token);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('kma:token-refreshed', {
+            detail: {
+              access_token: data.access_token,
+              user: data.user || null,
+            },
+          })
+        );
+      }
+      return {
+        access_token: data.access_token,
+        user: data.user || null,
+      };
+    } catch {
+      return null;
+    } finally {
+      abortCtx.cleanup();
+      refreshInFlightPromise = null;
+    }
+  })();
+
+  return refreshInFlightPromise;
+}
+
+async function request(endpoint, options = {}, _isRetry = false) {
   const isFormData = options.body instanceof FormData;
   const {
     signal,
     timeoutMs = isFormData ? DEFAULT_TRANSFER_TIMEOUT_MS : DEFAULT_JSON_TIMEOUT_MS,
     skipAuthEvents = false,
+    skipRefreshRetry = false,
     method = 'GET',
     headers: extraHeaders,
     body,
@@ -228,6 +340,7 @@ async function request(endpoint, options = {}) {
   try {
     response = await fetch(`${getBaseUrl()}${endpoint}`, {
       method,
+      credentials: 'include',
       headers: getAuthHeaders({ ...defaultHeaders, ...(extraHeaders || {}) }),
       body,
       signal: abortCtx.signal,
@@ -240,6 +353,19 @@ async function request(endpoint, options = {}) {
       if (abortCtx.isExternalAborted()) {
         throw createAbortError();
       }
+      if (
+        response.status === 401 &&
+        !_isRetry &&
+        !skipRefreshRetry &&
+        !isRefreshExemptEndpoint(endpoint)
+      ) {
+        abortCtx.cleanup();
+        const refreshed = await refreshAccessToken();
+        if (refreshed?.access_token) {
+          return request(endpoint, options, true);
+        }
+      }
+
       const data = isJson ? await response.json().catch(() => null) : null;
       if (abortCtx.isExternalAborted()) {
         throw createAbortError();
@@ -313,17 +439,19 @@ export const KmaApi = {
       body: formData,
     });
   },
-  async downloadFile(endpoint, fallbackFilename = 'download.xlsx', options = {}) {
+  async downloadFile(endpoint, fallbackFilename = 'download.xlsx', options = {}, _isRetry = false) {
     const {
       signal,
       timeoutMs = DEFAULT_TRANSFER_TIMEOUT_MS,
       skipAuthEvents = false,
+      skipRefreshRetry = false,
     } = options;
     const abortCtx = createAbortContext(signal, timeoutMs);
 
     try {
       const response = await fetch(`${getBaseUrl()}${endpoint}`, {
         method: 'GET',
+        credentials: 'include',
         headers: getAuthHeaders(),
         signal: abortCtx.signal,
       });
@@ -331,6 +459,18 @@ export const KmaApi = {
       if (!response.ok) {
         if (abortCtx.isExternalAborted()) {
           throw createAbortError();
+        }
+        if (
+          response.status === 401 &&
+          !_isRetry &&
+          !skipRefreshRetry &&
+          !isRefreshExemptEndpoint(endpoint)
+        ) {
+          abortCtx.cleanup();
+          const refreshed = await refreshAccessToken();
+          if (refreshed?.access_token) {
+            return KmaApi.downloadFile(endpoint, fallbackFilename, options, true);
+          }
         }
         const data = isJsonContentType(contentType) ? await response.json().catch(() => null) : null;
         if (abortCtx.isExternalAborted()) {
@@ -385,7 +525,7 @@ export const KmaApi = {
       abortCtx.cleanup();
     }
   },
-  async fetchProtectedBlob(rawUrl, signalOrOptions = null, thumbSizeArg = null, extraOptions = {}) {
+  async fetchProtectedBlob(rawUrl, signalOrOptions = null, thumbSizeArg = null, extraOptions = {}, _isRetry = false) {
     const norm = normalizeProtectedMediaUrl(rawUrl);
     if (!norm) throw new Error('Đường dẫn ảnh không hợp lệ.');
 
@@ -401,6 +541,7 @@ export const KmaApi = {
       signal,
       timeoutMs = DEFAULT_MEDIA_TIMEOUT_MS,
       skipAuthEvents = false,
+      skipRefreshRetry = false,
     } = opts;
 
     const baseTarget = resolveMediaFetchUrl(norm);
@@ -411,12 +552,20 @@ export const KmaApi = {
     try {
       const response = await fetch(targetUrl, {
         method: 'GET',
+        credentials: 'include',
         headers: getAuthHeaders(),
         signal: abortCtx.signal,
       });
       if (!response.ok) {
         if (abortCtx.isExternalAborted()) {
           throw createAbortError();
+        }
+        if (response.status === 401 && !_isRetry && !skipRefreshRetry) {
+          abortCtx.cleanup();
+          const refreshed = await refreshAccessToken();
+          if (refreshed?.access_token) {
+            return KmaApi.fetchProtectedBlob(rawUrl, signalOrOptions, thumbSizeArg, extraOptions, true);
+          }
         }
         if (response.status === 401) {
           dispatchAuthStatusEvents(response.status, norm, '', skipAuthEvents);
@@ -466,7 +615,26 @@ export const KmaApi = {
     try {
       const blob = await KmaApi.fetchProtectedBlob(trimmed, options);
       const objectUrl = URL.createObjectURL(blob);
+      let revoked = false;
+      const revokeOnce = () => {
+        if (revoked) return;
+        revoked = true;
+        URL.revokeObjectURL(objectUrl);
+      };
+      const fallbackTimer = setTimeout(revokeOnce, 300000);
       if (popup && !popup.closed) {
+        try {
+          popup.addEventListener(
+            'beforeunload',
+            () => {
+              clearTimeout(fallbackTimer);
+              revokeOnce();
+            },
+            { once: true }
+          );
+        } catch {
+          // ignore cross-context listener restriction; fallback timeout will clean up
+        }
         popup.location.replace(objectUrl);
       } else {
         const a = document.createElement('a');
@@ -477,7 +645,6 @@ export const KmaApi = {
         a.click();
         document.body.removeChild(a);
       }
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 60000);
     } catch (err) {
       if (popup && !popup.closed) {
         popup.close();

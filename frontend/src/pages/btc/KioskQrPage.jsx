@@ -2,15 +2,10 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import QRCode from 'qrcode';
 import { KmaApi, isAbortError } from '../../core/api.js';
+import { normalizeVietnamIso } from '../../core/config.js';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
-
-function formatCountdown(sec) {
-  const s = Math.max(0, Number(sec) || 0);
-  const m = Math.floor(s / 60);
-  const r = s % 60;
-  return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
-}
+import PhaseControlBar from '../../components/PhaseControlBar.jsx';
 
 const PHASE_LABELS = {
   CHECKIN: { text: 'ĐANG MỞ CHECK-IN', badge: 'badge-success', color: '#16a34a' },
@@ -35,7 +30,6 @@ export default function KioskQrPage() {
   const [error, setError] = useState('');
   const [pollWarning, setPollWarning] = useState('');
   const [controlling, setControlling] = useState(false);
-  const [checkoutDuration, setCheckoutDuration] = useState(7);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   const lastPayloadRef = useRef('');
@@ -102,8 +96,8 @@ export default function KioskQrPage() {
       if (data?.qr_payload && data.qr_payload !== lastPayloadRef.current) {
         lastPayloadRef.current = data.qr_payload;
         const url = await QRCode.toDataURL(data.qr_payload, {
-          width: 380,
-          margin: 2,
+          width: 480,
+          margin: 4,
           errorCorrectionLevel: 'M',
           color: { dark: '#111827', light: '#FFFFFF' },
         });
@@ -111,7 +105,23 @@ export default function KioskQrPage() {
           setQrDataUrl(url);
         }
       }
-      return { ok: true, expiresIn: data?.expires_in_seconds };
+      const stepSecVal = Math.max(3, Number(data?.step_seconds) || 5);
+      const stepMs = stepSecVal * 1000;
+      const serverMs =
+        typeof data?.server_time_ms === 'number' && Number.isFinite(data.server_time_ms)
+          ? data.server_time_ms
+          : data?.server_time
+          ? new Date(normalizeVietnamIso(data.server_time)).getTime()
+          : Number.NaN;
+      let nextDelayMs = Math.max(
+        500,
+        Math.min(3000, Math.max(1, Number(data?.expires_in_seconds ?? 3)) * 1000)
+      );
+      if (Number.isFinite(serverMs) && serverMs > 0) {
+        const msToBoundary = stepMs - (serverMs % stepMs);
+        nextDelayMs = Math.max(250, Math.min(3000, msToBoundary + 120));
+      }
+      return { ok: true, expiresIn: data?.expires_in_seconds, nextDelayMs };
     } catch (err) {
       if (isAbortError(err) || eventSeqRef.current !== seq) {
         return { ok: false, skipped: true, expiresIn: 2 };
@@ -166,10 +176,12 @@ export default function KioskQrPage() {
       if (res?.stopPolling) {
         stoppedRef.current = true;
       } else if (!cancelled) {
-        // Align next poll to QR rotation boundary (cap at 3s for live hall stats)
+        // Align next poll precisely to server_time_ms QR slot boundary (capped at 3s for live hall stats)
         const exp = res?.expiresIn ?? 3;
         const nextDelay = res?.ok
-          ? Math.max(1000, Math.min(3000, Math.max(1, Number(exp)) * 1000))
+          ? Number.isFinite(res?.nextDelayMs)
+            ? res.nextDelayMs
+            : Math.max(1000, Math.min(3000, Math.max(1, Number(exp)) * 1000))
           : res?.skipped
           ? 1500
           : 5000;
@@ -196,12 +208,14 @@ export default function KioskQrPage() {
     };
   }, [fetchToken, pollRestartSeq]);
 
-  // Smooth client-side 1s countdown between server syncs (zero extra HTTP calls; paused when tab hidden)
+  // Smooth client-side 1s countdown between server syncs (gated on active phase; paused when tab hidden)
+  const isCountdownActive = Boolean(kiosk && kiosk.active_phase !== 'CLOSED');
   useEffect(() => {
+    if (!isCountdownActive) return undefined;
     const id = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       setKiosk((prev) => {
-        if (!prev) return prev;
+        if (!prev || prev.active_phase === 'CLOSED') return prev;
         const nextQr = Math.max(0, (Number(prev.expires_in_seconds) || 0) - 1);
         const nextPhase =
           prev.phase_remaining_seconds != null
@@ -215,7 +229,7 @@ export default function KioskQrPage() {
       });
     }, 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [isCountdownActive]);
 
   useEffect(() => {
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -266,6 +280,8 @@ export default function KioskQrPage() {
 
   const phaseMeta = PHASE_LABELS[kiosk?.active_phase || 'CLOSED'] || PHASE_LABELS.CLOSED;
   const stepSec = kiosk?.step_seconds || 5;
+  const sessionNonceTtlSec = kiosk?.session_nonce_ttl_seconds || 25;
+  const midcheckDurationMin = kiosk?.midcheck_duration_minutes || 3;
   const expSec = kiosk?.expires_in_seconds ?? stepSec;
   const progressPct = Math.max(0, Math.min(100, Math.round((expSec / stepSec) * 100)));
   const isQrStale = Boolean(pollWarning) && expSec <= 0;
@@ -403,9 +419,9 @@ export default function KioskQrPage() {
                   {qrDataUrl ? (
                     <img
                       src={qrDataUrl}
-                      alt="Mã QR điểm danh động 5 giây"
+                      alt={`Mã QR điểm danh động ${stepSec} giây`}
                       style={{
-                        width: 'min(320px, 72vw)',
+                        width: isFullscreen ? 'min(440px, 52vh)' : 'min(340px, 72vw)',
                         height: 'auto',
                         aspectRatio: '1 / 1',
                         display: 'block',
@@ -415,7 +431,14 @@ export default function KioskQrPage() {
                       }}
                     />
                   ) : (
-                    <div style={{ width: 'min(320px, 72vw)', aspectRatio: '1 / 1', display: 'grid', placeItems: 'center' }}>
+                    <div
+                      style={{
+                        width: isFullscreen ? 'min(440px, 52vh)' : 'min(340px, 72vw)',
+                        aspectRatio: '1 / 1',
+                        display: 'grid',
+                        placeItems: 'center',
+                      }}
+                    >
                       Đang tạo QR...
                     </div>
                   )}
@@ -496,22 +519,24 @@ export default function KioskQrPage() {
             <div className="grid grid-cols-4 gap-4">
               <div className="stat-card">
                 <div className="stat-label">Đã đăng ký</div>
-                <div className="stat-value">{kiosk.total_registered}</div>
+                <div className="stat-value">{(kiosk.total_registered ?? 0).toLocaleString('vi-VN')}</div>
               </div>
               <div className="stat-card">
                 <div className="stat-label">Check-in hợp lệ</div>
                 <div className="stat-value" style={{ color: 'var(--color-success)' }}>
-                  {kiosk.checkin_valid_count}
+                  {(kiosk.checkin_valid_count ?? 0).toLocaleString('vi-VN')}
                 </div>
               </div>
               <div className="stat-card">
                 <div className="stat-label">Check-out hợp lệ</div>
-                <div className="stat-value text-primary">{kiosk.checkout_valid_count}</div>
+                <div className="stat-value text-primary">
+                  {(kiosk.checkout_valid_count ?? 0).toLocaleString('vi-VN')}
+                </div>
               </div>
               <div className="stat-card">
                 <div className="stat-label">Chờ BTC duyệt</div>
                 <div className="stat-value" style={{ color: 'var(--color-warning)' }}>
-                  {kiosk.pending_review_count}
+                  {(kiosk.pending_review_count ?? 0).toLocaleString('vi-VN')}
                 </div>
               </div>
             </div>
@@ -528,88 +553,21 @@ export default function KioskQrPage() {
                   color: '#92400e',
                 }}
               >
-                Sự kiện có bật mốc điểm danh giữa giờ (3 phút) · Đã hoàn tất: {kiosk.midcheck_valid_count} / {kiosk.total_registered} SV
+                Sự kiện có bật mốc điểm danh giữa giờ ({midcheckDurationMin} phút) · Đã hoàn tất:{' '}
+                {(kiosk.midcheck_valid_count ?? 0).toLocaleString('vi-VN')} /{' '}
+                {(kiosk.total_registered ?? 0).toLocaleString('vi-VN')} SV
               </div>
             )}
 
-            {/* Quick Phase Controls */}
-            <div className="card">
-              <div className="card-header">
-                <h3 style={{ fontSize: 16, margin: 0, color: 'var(--color-primary)' }}>
-                  Điều khiển nhanh phiên điểm danh
-                </h3>
-                {kiosk.phase_remaining_seconds > 0 && (
-                  <span className="badge badge-primary">
-                    Còn lại: {formatCountdown(kiosk.phase_remaining_seconds)}
-                  </span>
-                )}
-              </div>
-              <div className="card-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={controlling}
-                    onClick={() => triggerPhase('open', 'CHECKIN', 15)}
-                  >
-                    Mở Check-in (15 phút)
-                  </button>
-                  {kiosk.midcheck_enabled && (
-                    <button
-                      type="button"
-                      className="btn btn-outline btn-sm"
-                      disabled={controlling}
-                      onClick={() => triggerPhase('open', 'MIDCHECK', 3)}
-                    >
-                      Mở Giữa giờ (3 phút)
-                    </button>
-                  )}
-
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <select
-                      className="form-select"
-                      style={{ width: 108, height: 34, padding: '5px 32px 5px 10px', fontSize: 13 }}
-                      aria-label="Thời lượng Check-out"
-                      value={checkoutDuration}
-                      onChange={(e) => setCheckoutDuration(Number(e.target.value))}
-                    >
-                      <option value={5}>5 phút</option>
-                      <option value={7}>7 phút</option>
-                      <option value={10}>10 phút</option>
-                      <option value={15}>15 phút</option>
-                    </select>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      style={{ background: '#C98618', borderColor: '#C98618' }}
-                      disabled={controlling}
-                      onClick={() => triggerPhase('open', 'CHECKOUT', checkoutDuration)}
-                    >
-                      Mở Check-out ({checkoutDuration} phút)
-                    </button>
-                  </div>
-
-                  {kiosk.manual_phase && (
-                    <button
-                      type="button"
-                      className="btn btn-danger btn-sm"
-                      disabled={controlling}
-                      onClick={() => triggerPhase('close')}
-                    >
-                      Đóng phiên ngay
-                    </button>
-                  )}
-                </div>
-                <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>
-                  Chế độ điểm danh:{' '}
-                  <strong>
-                    {kiosk.attendance_mode === 'kiosk_qr'
-                      ? 'Quét QR hội trường + GPS + Khuôn mặt'
-                      : 'GPS + Khuôn mặt (Ngoài trời)'}
-                  </strong>
-                </div>
-              </div>
-            </div>
+            {/* Unified Quick Phase Controls */}
+            <PhaseControlBar
+              event={kiosk}
+              phaseRemainingSeconds={kiosk.phase_remaining_seconds}
+              midcheckDurationMin={midcheckDurationMin}
+              controlling={controlling}
+              onControl={triggerPhase}
+              role={user?.role}
+            />
 
             {/* Clear Student Instructions for Hall Projector */}
             <div className="card" style={{ flex: 1 }}>
@@ -622,10 +580,10 @@ export default function KioskQrPage() {
                     Mở <strong>Chrome (Android)</strong> hoặc <strong>Safari (iPhone)</strong>, đăng nhập <strong>KMA Hub</strong> và vào mục <strong>Điểm danh</strong> (không mở trực tiếp trong Zalo / Messenger).
                   </li>
                   <li>
-                    Hướng camera điện thoại quét <strong>mã QR động 5 giây</strong> trên màn hình này.
+                    Hướng camera điện thoại quét <strong>mã QR động {stepSec} giây</strong> trên màn hình này.
                   </li>
                   <li>
-                    Trong <strong>25 giây</strong> sau khi quét: chụp <strong>Bước 1 (nhìn thẳng)</strong> → <strong>Bước 2 (quay nhẹ đầu TRÁI/PHẢI theo hướng dẫn)</strong> để hoàn tất điểm danh.
+                    Trong <strong>{sessionNonceTtlSec} giây</strong> sau khi quét: chụp <strong>Bước 1 (nhìn thẳng)</strong> → <strong>Bước 2 (quay nhẹ đầu TRÁI/PHẢI theo hướng dẫn)</strong> để hoàn tất điểm danh.
                   </li>
                 </ol>
               </div>

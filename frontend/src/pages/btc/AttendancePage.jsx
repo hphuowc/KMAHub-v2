@@ -5,16 +5,17 @@ import { normalizeVietnamIso } from '../../core/config.js';
 import {
   extractCohort,
   compareVietnameseNames,
-  isManualPhaseActive as checkManualPhaseActive,
   extractBulkCounts,
   phaseLabelVN,
 } from '../../core/listUtils.js';
 import { useBtcEventSelector } from '../../hooks/useBtcEventSelector.js';
 import { useTableSelection } from '../../hooks/useTableSelection.js';
+import { useAuth } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
 import BtcEventContextBar from '../../components/BtcEventContextBar.jsx';
+import PhaseControlBar from '../../components/PhaseControlBar.jsx';
 import LoadErrorState from '../../components/LoadErrorState.jsx';
 import MonthYearFilter, {
   extractAvailableYears,
@@ -27,6 +28,7 @@ import MakeupRequestsView from './MakeupRequestsView.jsx';
 export default function AttendancePage() {
   const reqSeqRef = useRef(0);
   const onUrlEventSyncRef = useRef(null);
+  const { user } = useAuth();
   const { toast, confirm, prompt } = useFeedback();
 
   const {
@@ -38,6 +40,7 @@ export default function AttendancePage() {
     selectEvent,
     loadEvents,
     searchParams,
+    setSearchParams,
   } = useBtcEventSelector({
     errorMessage: 'Không thể tải danh sách sự kiện BTC.',
     onUrlEventSync: () => onUrlEventSyncRef.current?.(),
@@ -110,7 +113,6 @@ export default function AttendancePage() {
     loadRecords();
   }, [loadRecords]);
 
-  const isManualPhaseActive = checkManualPhaseActive(currentEvent);
   const canOpenKiosk = Boolean(
     selectedEventId &&
       currentEvent &&
@@ -524,7 +526,23 @@ export default function AttendancePage() {
     }
   };
 
-  const compactBtn = { padding: '5px 9px', fontSize: 12.5 };
+  const switchViewMode = (nextMode) => {
+    setViewMode(nextMode);
+    setCohortFilter('all');
+    setClassFilter('all');
+    clearSelection();
+    setPage(1);
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (nextMode === 'makeups') next.set('tab', 'makeups');
+        else next.delete('tab');
+        return next;
+      },
+      { replace: true }
+    );
+  };
+
   const activeFilterCount =
     (cohortFilter !== 'all' ? 1 : 0) +
     (classFilter !== 'all' ? 1 : 0) +
@@ -546,12 +564,12 @@ export default function AttendancePage() {
         }}
       >
         <div>
-          <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', marginBottom: currentEvent ? 4 : 0 }}>
+          <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', marginBottom: currentEvent?.location_name ? 4 : 0 }}>
             Quản lý điểm danh &amp; Duyệt bù
           </h1>
-          {currentEvent && (
-            <p style={{ color: 'var(--color-text-muted)', fontSize: 14 }}>
-              {currentEvent.title} | {currentEvent.location_name}
+          {currentEvent?.location_name && (
+            <p style={{ color: 'var(--color-text-muted)', fontSize: 14, margin: 0 }}>
+              Địa điểm: {currentEvent.location_name}
             </p>
           )}
         </div>
@@ -576,15 +594,6 @@ export default function AttendancePage() {
               ))
             )}
           </select>
-          {canOpenKiosk && (
-            <Link
-              to={`/btc/events/${encodeURIComponent(selectedEventId)}/kiosk`}
-              className="btn btn-primary btn-sm"
-              style={{ whiteSpace: 'nowrap' }}
-            >
-              Mở màn hình Kiosk QR
-            </Link>
-          )}
         </div>
       </div>
 
@@ -618,101 +627,29 @@ export default function AttendancePage() {
         </div>
       ) : (
         <>
-      {/* BTC Quick Phase Control Strip */}
-      {currentEvent && currentEvent.moderation_status !== 'locked' && currentEvent.status !== 'cancelled' && (
-        <div className="card" style={{ marginBottom: 16 }}>
-          <div
-            className="card-body"
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: 10,
-              padding: '12px 18px',
-            }}
-          >
-            <div style={{ fontSize: 13.5, color: 'var(--color-text-secondary)' }}>
-              <strong>Điều khiển phiên nhanh:</strong>{' '}
-              <span className="badge badge-neutral" style={{ marginLeft: 4 }}>
-                {currentEvent.attendance_mode === 'gps_only' ? 'GPS ngoài trời' : 'Kiosk QR 5s'}
-              </span>
-              {isManualPhaseActive && (
-                <span className="badge badge-success" style={{ marginLeft: 6 }}>
-                  Đang mở {phaseLabelVN(currentEvent.manual_phase, { short: true, fallback: currentEvent.manual_phase || '—' })}
-                </span>
-              )}
-            </div>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="btn btn-outline btn-sm"
-                style={compactBtn}
-                disabled={controllingPhase}
-                onClick={() => handlePhaseControl('open', 'CHECKIN', 15)}
-              >
-                Mở Check-in (15p)
-              </button>
-              {currentEvent.midcheck_enabled && (
-                <button
-                  type="button"
-                  className="btn btn-outline btn-sm"
-                  style={compactBtn}
-                  disabled={controllingPhase}
-                  onClick={() => handlePhaseControl('open', 'MIDCHECK', 3)}
-                >
-                  Mở Giữa giờ (3p)
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                style={{ ...compactBtn, background: '#C98618', borderColor: '#C98618' }}
-                disabled={controllingPhase}
-                onClick={() => handlePhaseControl('open', 'CHECKOUT', 7)}
-              >
-                Mở Check-out (7p)
-              </button>
-              {isManualPhaseActive && (
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  style={compactBtn}
-                  disabled={controllingPhase}
-                  onClick={() => handlePhaseControl('close')}
-                >
-                  Đóng phiên
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+      {/* Unified BTC Quick Phase Control Bar */}
+      {currentEvent && (
+        <PhaseControlBar
+          event={currentEvent}
+          controlling={controllingPhase}
+          onControl={handlePhaseControl}
+          role={user?.role}
+          compact
+        />
       )}
 
       <div className="filter-tabs" style={{ marginBottom: 16 }}>
         <button
           type="button"
           className={`filter-tab${viewMode === 'logs' ? ' active' : ''}`}
-          onClick={() => {
-            setViewMode('logs');
-            setCohortFilter('all');
-            setClassFilter('all');
-            clearSelection();
-            setPage(1);
-          }}
+          onClick={() => switchViewMode('logs')}
         >
           Nhật ký điểm danh ({logs.length})
         </button>
         <button
           type="button"
           className={`filter-tab${viewMode === 'makeups' ? ' active' : ''}`}
-          onClick={() => {
-            setViewMode('makeups');
-            setCohortFilter('all');
-            setClassFilter('all');
-            clearSelection();
-            setPage(1);
-          }}
+          onClick={() => switchViewMode('makeups')}
         >
           Đơn điểm danh bù ({makeups.length}
           {pendingMakeupCount > 0 ? ` | ${pendingMakeupCount} chờ duyệt` : ''})

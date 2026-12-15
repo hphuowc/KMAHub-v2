@@ -14,6 +14,20 @@ _SAFE_BANNER_URL_RE = re.compile(
     r"^(/uploads/banners/[0-9a-f]{32}\.(jpg|png|webp)|/images/[a-zA-Z0-9._-]+)$"
 )
 _ALLOWED_EVENT_STATUSES = {"upcoming", "ongoing", "ended", "cancelled"}
+_USERNAME_FORMAT_RE = re.compile(r"^[a-zA-Z0-9._-]{3,50}$")
+_EMAIL_FORMAT_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
+_WEAK_PASSWORD_DENYLIST = {
+    "123456",
+    "12345678",
+    "123456789",
+    "123456@",
+    "password",
+    "qwerty",
+    "qwerty123",
+    "kmahub123",
+    "admin123",
+    "abc12345",
+}
 
 
 def _validate_bcrypt_utf8_limit(val: Optional[str]) -> Optional[str]:
@@ -47,8 +61,9 @@ class MessageResponse(BaseModel):
 # Authentication
 # ----------------------------------------------------------------------------
 class LoginRequest(BaseModel):
-    username: str = Field(..., description="Mã sinh viên hoặc username/email")
-    password: str = Field(..., description="Mật khẩu tài khoản")
+    username: str = Field(..., max_length=128, description="Mã sinh viên hoặc username/email")
+    password: str = Field(..., max_length=128, description="Mật khẩu tài khoản")
+    remember_me: bool = False
 
 
 class TokenResponse(BaseModel):
@@ -71,13 +86,19 @@ class TokenResponse(BaseModel):
 
 
 class ChangePasswordRequest(BaseModel):
-    old_password: str
-    new_password: str = Field(..., min_length=6, max_length=128)
+    old_password: str = Field(..., max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
 
     @field_validator("new_password")
     @classmethod
-    def validate_new_password_bytes(cls, val: str) -> str:
-        return _validate_bcrypt_utf8_limit(val)  # type: ignore[return-value]
+    def validate_new_password_strength(cls, val: str) -> str:
+        _validate_bcrypt_utf8_limit(val)
+        stripped = val.strip()
+        if not stripped:
+            raise ValueError("Mật khẩu mới không được chỉ chứa khoảng trắng.")
+        if stripped.lower() in _WEAK_PASSWORD_DENYLIST:
+            raise ValueError("Mật khẩu mới quá yếu hoặc nằm trong danh sách mật khẩu phổ biến bị cấm.")
+        return val
 
 
 # ----------------------------------------------------------------------------
@@ -102,6 +123,24 @@ class UserBase(BaseModel):
 class UserCreate(UserBase):
     password: Optional[str] = Field(default=None, min_length=6, max_length=128)
 
+    @field_validator("username")
+    @classmethod
+    def validate_username_format(cls, val: str) -> str:
+        cleaned = (val or "").strip()
+        if not _USERNAME_FORMAT_RE.match(cleaned):
+            raise ValueError(
+                "Tên đăng nhập phải dài 3-50 ký tự và chỉ gồm chữ cái, số, dấu chấm (.), gạch dưới (_), gạch ngang (-)."
+            )
+        return cleaned
+
+    @field_validator("email")
+    @classmethod
+    def validate_email_format(cls, val: str) -> str:
+        cleaned = (val or "").strip()
+        if not _EMAIL_FORMAT_RE.match(cleaned):
+            raise ValueError("Định dạng email không hợp lệ.")
+        return cleaned
+
     @field_validator("password")
     @classmethod
     def validate_password_bytes(cls, val: Optional[str]) -> Optional[str]:
@@ -122,6 +161,16 @@ class UserUpdate(BaseModel):
     unit_code: Optional[str] = Field(default=None, max_length=50)
     management_scope: Optional[str] = Field(default=None, max_length=150)
     is_active: Optional[bool] = None
+
+    @field_validator("email")
+    @classmethod
+    def validate_email_format(cls, val: Optional[str]) -> Optional[str]:
+        if val is None:
+            return None
+        cleaned = val.strip()
+        if not _EMAIL_FORMAT_RE.match(cleaned):
+            raise ValueError("Định dạng email không hợp lệ.")
+        return cleaned
 
     @field_validator("password")
     @classmethod
@@ -239,6 +288,8 @@ class LocationUpdate(BaseModel):
 
 class LocationResponse(LocationBase):
     id: int
+    event_count: int = 0
+    is_in_use: bool = False
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -418,7 +469,34 @@ class EventResponse(BaseModel):
     is_registered: Optional[bool] = False
     can_delete: Optional[bool] = None
     delete_block_reason: Optional[str] = None
+    locked_fields: List[str] = Field(default_factory=list)
     agendas: Optional[List[AgendaItemSchema]] = []
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class PublicEventResponse(BaseModel):
+    id: str
+    title: str
+    category_id: int
+    category_name: Optional[str] = None
+    category_slug: Optional[str] = "hoithao"
+    organizer_name: str
+    description: Optional[str] = None
+    banner_url: Optional[str] = None
+    location_name: str
+    start_time: datetime
+    end_time: datetime
+    registration_deadline: datetime
+    max_seats: int
+    current_seats: int
+    drl_points: int
+    target_audience: Optional[str] = None
+    status: str
+    effective_status: str
+    attendance_mode: str = "kiosk_qr"
+    midcheck_enabled: bool = False
+    agendas: List[AgendaItemSchema] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 

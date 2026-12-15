@@ -59,6 +59,7 @@ export default function Modal({ open, onClose, title, subtitle, maxWidth = 560, 
   const onCloseRef = useRef(onClose);
   const dialogRef = useRef(null);
   const modalIdRef = useRef(null);
+  const startedOnBackdropRef = useRef(false);
   if (modalIdRef.current === null) {
     modalIdRef.current = modalIdSeq++;
   }
@@ -112,8 +113,15 @@ export default function Modal({ open, onClose, title, subtitle, maxWidth = 560, 
       role="dialog"
       aria-modal="true"
       aria-label={title || 'Hộp thoại'}
+      onMouseDown={(e) => {
+        startedOnBackdropRef.current = e.target === e.currentTarget;
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget && onCloseRef.current) onCloseRef.current();
+        const startedOnBackdrop = startedOnBackdropRef.current;
+        startedOnBackdropRef.current = false;
+        if (startedOnBackdrop && e.target === e.currentTarget && onCloseRef.current) {
+          onCloseRef.current();
+        }
       }}
     >
       <div

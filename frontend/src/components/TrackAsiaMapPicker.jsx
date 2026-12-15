@@ -12,6 +12,9 @@ const DEFAULT_LAT = 20.980833;
 const DEFAULT_LNG = 105.795833;
 
 const TRACKASIA_KEY = (import.meta.env.VITE_TRACKASIA_API_KEY || '').trim() || 'public_key';
+if (import.meta.env.DEV && !(import.meta.env.VITE_TRACKASIA_API_KEY || '').trim()) {
+  console.warn('[TrackAsiaMapPicker] VITE_TRACKASIA_API_KEY chưa được cấu hình, đang dùng public_key mặc định.');
+}
 const TRACKASIA_BASE = 'https://maps.track-asia.com';
 
 const RADIUS_SOURCE_ID = 'kma-geofence-source';
@@ -294,9 +297,53 @@ export default function TrackAsiaMapPicker({
       .setLngLat([safeLng, safeLat])
       .addTo(map);
 
+    let resizeRafId = null;
+    const resizeTimers = [];
+    let wasHidden = el.clientWidth === 0 || el.clientHeight === 0;
+
+    const triggerSafeResize = (forceCenter = false) => {
+      const m = mapRef.current;
+      if (!m || !el) return;
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w === 0 || h === 0) {
+        wasHidden = true;
+        return;
+      }
+      const becameVisible = wasHidden;
+      wasHidden = false;
+      m.resize();
+      if (becameVisible || forceCenter) {
+        const pt = latestPointRef.current;
+        m.jumpTo({ center: [pt.lng, pt.lat] });
+        if (typeof m.triggerRepaint === 'function') {
+          m.triggerRepaint();
+        }
+      }
+    };
+
+    const scheduleResize = (forceCenter = false) => {
+      if (resizeRafId !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(resizeRafId);
+      }
+      if (typeof window.requestAnimationFrame === 'function') {
+        resizeRafId = window.requestAnimationFrame(() => {
+          resizeRafId = null;
+          triggerSafeResize(forceCenter);
+        });
+      } else {
+        triggerSafeResize(forceCenter);
+      }
+    };
+
     map.on('style.load', () => {
       const pt = latestPointRef.current;
       syncGeofenceLayer(map, pt.lat, pt.lng, pt.radius);
+      scheduleResize(false);
+    });
+
+    map.on('load', () => {
+      scheduleResize(true);
     });
 
     if (!readOnly) {
@@ -314,26 +361,54 @@ export default function TrackAsiaMapPicker({
     markerRef.current = marker;
     styleModeInitializedRef.current = false;
 
-    const timer = window.setTimeout(() => {
-      if (mapRef.current) mapRef.current.resize();
-    }, 180);
+    [80, 220, 450].forEach((delay) => {
+      resizeTimers.push(window.setTimeout(() => scheduleResize(false), delay));
+    });
 
     let ro;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => {
-        if (mapRef.current) mapRef.current.resize();
+      ro = new ResizeObserver((entries) => {
+        const rect = entries?.[0]?.contentRect;
+        if (rect && (rect.width === 0 || rect.height === 0)) {
+          wasHidden = true;
+          return;
+        }
+        scheduleResize(wasHidden);
+        resizeTimers.push(window.setTimeout(() => triggerSafeResize(false), 180));
       });
       ro.observe(el);
     }
 
+    let io;
+    if (typeof window.IntersectionObserver !== 'undefined') {
+      io = new window.IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            scheduleResize(true);
+            resizeTimers.push(window.setTimeout(() => triggerSafeResize(false), 200));
+          }
+        },
+        { threshold: 0.05 }
+      );
+      io.observe(el);
+    }
+
+    const handleWindowResize = () => scheduleResize(false);
+    window.addEventListener('resize', handleWindowResize);
+
     return () => {
       mountedRef.current = false;
-      window.clearTimeout(timer);
+      if (resizeRafId !== null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(resizeRafId);
+      }
+      resizeTimers.forEach((id) => window.clearTimeout(id));
       if (searchTimerRef.current) window.clearTimeout(searchTimerRef.current);
       if (searchAbortRef.current) searchAbortRef.current.abort();
       if (reverseAbortRef.current) reverseAbortRef.current.abort();
       if (detailsAbortRef.current) detailsAbortRef.current.abort();
+      window.removeEventListener('resize', handleWindowResize);
       if (ro) ro.disconnect();
+      if (io) io.disconnect();
       marker.remove();
       map.remove();
       mapRef.current = null;
@@ -522,10 +597,18 @@ export default function TrackAsiaMapPicker({
         setLocating(false);
         commitPoint(pos.coords.latitude, pos.coords.longitude, { fly: true, zoom: 18 });
       },
-      () => {
+      (err) => {
         if (!mountedRef.current) return;
         setLocating(false);
-        setSearchError('Không lấy được vị trí hiện tại (trình duyệt chưa cấp quyền định vị).');
+        if (err?.code === 1) {
+          setSearchError('Trình duyệt chưa được cấp quyền định vị GPS. Vui lòng cho phép truy cập vị trí và thử lại.');
+        } else if (err?.code === 2) {
+          setSearchError('Không thể xác định vị trí hiện tại do tín hiệu GPS hoặc mạng không khả dụng.');
+        } else if (err?.code === 3) {
+          setSearchError('Hết thời gian chờ lấy vị trí GPS. Vui lòng thử lại ở nơi có tín hiệu tốt hơn.');
+        } else {
+          setSearchError('Không lấy được vị trí hiện tại. Vui lòng thử lại hoặc chấm trực tiếp lên bản đồ.');
+        }
       },
       { enableHighAccuracy: true, timeout: 8000 }
     );

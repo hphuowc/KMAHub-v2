@@ -22,6 +22,58 @@ export default function UserImportModal({ open, onClose, onImported }) {
     }
   }, [open]);
 
+  const hasUnsavedCreds =
+    open &&
+    Array.isArray(importReport?.created_credentials) &&
+    importReport.created_credentials.length > 0 &&
+    !importCredsSaved;
+
+  useEffect(() => {
+    if (!hasUnsavedCreds) return undefined;
+    const handleBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasUnsavedCreds]);
+
+  const failedRows = Array.isArray(importReport?.items)
+    ? importReport.items.filter(
+        (it) => it.status !== 'created' && it.status !== 'skipped_duplicate'
+      )
+    : Array.isArray(importReport?.failed_rows)
+    ? importReport.failed_rows
+    : Array.isArray(importReport?.errors)
+    ? importReport.errors
+    : [];
+
+  const handleDownloadFailedCsv = () => {
+    if (failedRows.length === 0) return;
+    downloadCsv(
+      'dong_loi_nhap_tai_khoan_kma.csv',
+      [
+        'Dòng',
+        'MSSV / Tên đăng nhập',
+        'Họ và tên',
+        'Lớp niên chế',
+        'Khoa / Đơn vị',
+        'Vai trò',
+        'Lý do lỗi',
+      ],
+      failedRows.map((it) => [
+        it.row_number ?? '',
+        it.student_code ?? it.username ?? '',
+        it.full_name ?? '',
+        it.class_name ?? '',
+        it.faculty ?? it.department ?? '',
+        it.role ?? '',
+        it.message ?? it.reason ?? 'Lỗi dữ liệu',
+      ])
+    );
+    toast.success(`Đã tải CSV ${failedRows.length} dòng lỗi để chỉnh sửa và nhập lại.`);
+  };
+
   const handleDownloadExcelTemplate = async () => {
     try {
       await KmaApi.downloadFile('/admin/users/import-template', 'mau_nhap_tai_khoan_kma.xlsx');
@@ -188,11 +240,30 @@ export default function UserImportModal({ open, onClose, onImported }) {
 
         {importReport && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <span className="badge badge-success">Tạo mới: {importReport.created_count}</span>
-              <span className="badge badge-warning">Trùng bỏ qua: {importReport.skipped_count}</span>
-              <span className="badge badge-error">Lỗi dữ liệu: {importReport.error_count}</span>
-              <span className="badge badge-neutral">Tổng dòng: {importReport.total_rows}</span>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <span className="badge badge-success">Tạo mới: {importReport.created_count}</span>
+                <span className="badge badge-warning">Trùng bỏ qua: {importReport.skipped_count}</span>
+                <span className="badge badge-error">Lỗi dữ liệu: {importReport.error_count}</span>
+                <span className="badge badge-neutral">Tổng dòng: {importReport.total_rows}</span>
+              </div>
+              {failedRows.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={handleDownloadFailedCsv}
+                >
+                  Tải CSV dòng lỗi ({failedRows.length})
+                </button>
+              )}
             </div>
 
             {Array.isArray(importReport.created_credentials) && importReport.created_credentials.length > 0 && (

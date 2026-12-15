@@ -422,10 +422,18 @@
     padding: 8px 14px;
     font-size: 13.5px;
   }
-  .filter-scroll {
-    flex-wrap: wrap;
-    overflow-x: visible;
+  .filter-scroll,
+  .filter-scroll.filter-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
     gap: 6px;
+    padding-bottom: 6px;
+  }
+  .filter-scroll::-webkit-scrollbar,
+  .filter-scroll.filter-tabs::-webkit-scrollbar {
+    display: none;
   }
 }
 
@@ -712,7 +720,7 @@
 
 @media (max-width: 768px) {
   .event-detail-page {
-    padding-bottom: 76px;
+    padding-bottom: calc(156px + env(safe-area-inset-bottom, 0px));
   }
   .event-mobile-sticky-cta {
     display: flex;
@@ -722,7 +730,7 @@
     position: fixed;
     left: 0;
     right: 0;
-    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(82px + env(safe-area-inset-bottom, 0px));
     z-index: 250;
     padding: 10px 14px;
     background: rgba(255, 255, 255, 0.98);
@@ -874,6 +882,9 @@
 }
 
 @media (max-width: 768px) {
+  .student-attendance-page {
+    padding-bottom: calc(116px + env(safe-area-inset-bottom, 0px));
+  }
   .grid-cols-3 {
     grid-template-columns: 1fr !important;
   }

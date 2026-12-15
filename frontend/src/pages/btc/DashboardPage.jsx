@@ -70,7 +70,7 @@ export default function DashboardPage() {
         </h1>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
           <Link to="/btc/attendance?tab=makeups" className="btn btn-outline btn-sm">
-            Duyệt điểm danh bù ({data?.pending_makeups ?? 0})
+            Duyệt điểm danh bù ({loading ? '—' : (data?.pending_makeups ?? 0).toLocaleString('vi-VN')})
           </Link>
           <Link to="/btc/event-create" className="btn btn-primary btn-sm">
             + Tạo sự kiện mới
@@ -90,12 +90,16 @@ export default function DashboardPage() {
       <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 28 }}>
         <div className="stat-card">
           <div className="stat-label">Sự kiện đang quản lý</div>
-          <div className="stat-value">{loading ? '—' : data?.total_events ?? 0}</div>
+          <div className="stat-value">
+            {loading ? '—' : (data?.total_events ?? 0).toLocaleString('vi-VN')}
+          </div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Đang diễn ra / Sắp tới</div>
           <div className="stat-value text-primary">
-            {loading ? '—' : `${data?.ongoing_events ?? 0} / ${data?.upcoming_events ?? 0}`}
+            {loading
+              ? '—'
+              : `${(data?.ongoing_events ?? 0).toLocaleString('vi-VN')} / ${(data?.upcoming_events ?? 0).toLocaleString('vi-VN')}`}
           </div>
         </div>
         <div className="stat-card">
@@ -137,49 +141,82 @@ export default function DashboardPage() {
               </Link>
             </div>
           ) : (
-            <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-              <table>
-                <thead>
-                  <tr>
-                    <th>Sự kiện</th>
-                    <th>Đăng ký</th>
-                    <th>Trạng thái</th>
-                    <th style={{ textAlign: 'right' }}>Điều hành</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {events.slice(0, 6).map((ev) => (
-                    <tr key={ev.id}>
-                      <td>
-                        <div style={{ fontWeight: 700 }}>{ev.title}</div>
-                        <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>
-                          {formatEventTimeRange(ev.start_time, ev.end_time)} | {ev.location_name}
-                        </div>
-                      </td>
-                      <td>
-                        <strong>{ev.current_seats ?? 0}</strong> / {ev.max_seats ?? 0}
-                      </td>
-                      <td>
-                        <EventStatusBadge
-                          status={ev.status}
-                          moderationStatus={ev.moderation_status}
-                          showLocked
-                          lockedLabel="Admin khóa"
-                        />
-                      </td>
-                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                        <Link
-                          to={`/btc/attendance?eventId=${encodeURIComponent(ev.id)}`}
-                          className="btn btn-outline btn-sm"
-                        >
-                          Điểm danh
-                        </Link>
-                      </td>
+            <>
+              <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Sự kiện</th>
+                      <th>Đăng ký</th>
+                      <th>Trạng thái</th>
+                      <th style={{ textAlign: 'right' }}>Điều hành</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {events.slice(0, 6).map((ev) => (
+                      <tr key={ev.id}>
+                        <td>
+                          <div style={{ fontWeight: 700 }}>{ev.title}</div>
+                          <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>
+                            {formatEventTimeRange(ev.start_time, ev.end_time)} | {ev.location_name}
+                          </div>
+                        </td>
+                        <td>
+                          <strong>{ev.current_seats ?? 0}</strong> / {ev.max_seats ?? 0}
+                        </td>
+                        <td>
+                          <EventStatusBadge
+                            status={ev.status}
+                            moderationStatus={ev.moderation_status}
+                            showLocked
+                            lockedLabel="Admin khóa"
+                          />
+                        </td>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <Link
+                            to={`/btc/attendance?eventId=${encodeURIComponent(ev.id)}`}
+                            className="btn btn-outline btn-sm"
+                          >
+                            Điểm danh
+                          </Link>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="kma-mobile-card-list">
+                {events.slice(0, 6).map((ev) => (
+                  <article key={ev.id} className="kma-mobile-card">
+                    <div className="kma-mobile-card-head">
+                      <div className="kma-mobile-card-title">{ev.title}</div>
+                      <EventStatusBadge
+                        status={ev.status}
+                        moderationStatus={ev.moderation_status}
+                        showLocked
+                        lockedLabel="Admin khóa"
+                      />
+                    </div>
+                    <div className="kma-mobile-card-meta">
+                      <div>{formatEventTimeRange(ev.start_time, ev.end_time)}</div>
+                      <div>{ev.location_name || 'Học viện KMA'}</div>
+                      <div>
+                        Đăng ký: <strong>{ev.current_seats ?? 0}</strong> / {ev.max_seats ?? 0} SV
+                      </div>
+                    </div>
+                    <div className="kma-mobile-card-actions">
+                      <Link
+                        to={`/btc/attendance?eventId=${encodeURIComponent(ev.id)}`}
+                        className="btn btn-outline btn-sm"
+                      >
+                        Điểm danh
+                      </Link>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            </>
           )}
         </div>
 

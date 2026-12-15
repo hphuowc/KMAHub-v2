@@ -39,14 +39,12 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
       toast.error('Dung lượng ảnh banner không được vượt quá 5MB.');
       return;
     }
-    if (bannerPreview) URL.revokeObjectURL(bannerPreview);
     setBannerFile(file);
     setBannerPreview(URL.createObjectURL(file));
     e.target.value = '';
   };
 
   const clearPendingBannerFile = () => {
-    if (bannerPreview) URL.revokeObjectURL(bannerPreview);
     setBannerPreview('');
     setBannerFile(null);
   };

@@ -17,24 +17,44 @@ export function FeedbackProvider({ children }) {
   const resolverRef = useRef(null);
   const dialogBoxRef = useRef(null);
   const confirmPrimaryBtnRef = useRef(null);
+  const toastTimersRef = useRef(new Map());
+  const startedOnBackdropRef = useRef(false);
 
   const dismissToast = useCallback((id) => {
+    const timerId = toastTimersRef.current.get(id);
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+      toastTimersRef.current.delete(id);
+    }
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
   const pushToast = useCallback(
     (type, message, durationMs = 3800) => {
       const id = toastSeq++;
-      setToasts((prev) => [...prev.slice(-4), { id, type, message }]);
+      setToasts((prev) => {
+        const next = [...prev.slice(-4), { id, type, message }];
+        return next;
+      });
       if (durationMs > 0) {
-        setTimeout(() => {
+        const timerId = setTimeout(() => {
+          toastTimersRef.current.delete(id);
           setToasts((prev) => prev.filter((t) => t.id !== id));
         }, durationMs);
+        toastTimersRef.current.set(id, timerId);
       }
       return id;
     },
     []
   );
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timerId) => clearTimeout(timerId));
+      timers.clear();
+    };
+  }, []);
 
   const toast = useMemo(
     () => ({
@@ -200,8 +220,13 @@ export function FeedbackProvider({ children }) {
             role="dialog"
             aria-modal="true"
             aria-labelledby="kma-dialog-title"
+            onMouseDown={(e) => {
+              startedOnBackdropRef.current = e.target === e.currentTarget;
+            }}
             onClick={(e) => {
-              if (e.target === e.currentTarget) {
+              const startedOnBackdrop = startedOnBackdropRef.current;
+              startedOnBackdropRef.current = false;
+              if (startedOnBackdrop && e.target === e.currentTarget) {
                 closeDialog(dialog.kind === 'confirm' ? false : null);
               }
             }}

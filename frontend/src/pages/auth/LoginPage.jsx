@@ -32,7 +32,7 @@ export default function LoginPage() {
   });
   const [forgotOpen, setForgotOpen] = useState(false);
 
-  const { user, login } = useAuth();
+  const { user, bootstrapping, login } = useAuth();
   const { toast } = useFeedback();
   const navigate = useNavigate();
   const location = useLocation();
@@ -50,7 +50,7 @@ export default function LoginPage() {
   }, []);
 
   useEffect(() => {
-    if (user.isAuthenticated && !loginInFlightRef.current) {
+    if (!bootstrapping && user.isAuthenticated && !loginInFlightRef.current) {
       if (user.mustChangePassword) {
         navigate(getAccountPathForRole(user.role), { replace: true });
         return;
@@ -62,7 +62,7 @@ export default function LoginPage() {
         navigate(getHomePathForRole(user.role), { replace: true });
       }
     }
-  }, [user.isAuthenticated, user.role, user.mustChangePassword, location.state, navigate]);
+  }, [bootstrapping, user.isAuthenticated, user.role, user.mustChangePassword, location.state, navigate]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();

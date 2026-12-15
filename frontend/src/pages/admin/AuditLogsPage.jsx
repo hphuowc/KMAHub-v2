@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { KmaApi, isAbortError } from '../../core/api.js';
 import { downloadCsv, formatDateTimeVN } from '../../core/dataStore.js';
 import {
@@ -26,8 +27,11 @@ const ROLE_META = {
 
 export default function AuditLogsPage() {
   const { toast } = useFeedback();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-  const [viewMode, setViewMode] = useState('audit'); // audit | logins
+  const [viewMode, setViewMode] = useState(() =>
+    searchParams.get('tab') === 'logins' ? 'logins' : 'audit'
+  ); // audit | logins
   const [logs, setLogs] = useState([]);
   const [loginRows, setLoginRows] = useState([]);
   const [auditLoaded, setAuditLoaded] = useState(false);
@@ -41,14 +45,45 @@ export default function AuditLogsPage() {
   const auditAbortRef = useRef(null);
   const loginAbortRef = useRef(null);
 
-  const [roleFilter, setRoleFilter] = useState('all');
-  const [actionGroupFilter, setActionGroupFilter] = useState('all');
-  const [loginStatusFilter, setLoginStatusFilter] = useState('all');
-  const [monthFilter, setMonthFilter] = useState('');
-  const [yearFilter, setYearFilter] = useState('');
-  const [searchTerm, setSearchTerm] = useState('');
+  const [roleFilter, setRoleFilter] = useState(() => searchParams.get('role') || 'all');
+  const [actionGroupFilter, setActionGroupFilter] = useState(() => searchParams.get('group') || 'all');
+  const [loginStatusFilter, setLoginStatusFilter] = useState(() => searchParams.get('login_status') || 'all');
+  const [monthFilter, setMonthFilter] = useState(() => searchParams.get('month') || '');
+  const [yearFilter, setYearFilter] = useState(() => searchParams.get('year') || '');
+  const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
   const deferredSearchTerm = useDeferredValue(searchTerm);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (viewMode === 'logins') next.set('tab', 'logins');
+    else next.delete('tab');
+    if (roleFilter !== 'all') next.set('role', roleFilter);
+    else next.delete('role');
+    if (actionGroupFilter !== 'all') next.set('group', actionGroupFilter);
+    else next.delete('group');
+    if (loginStatusFilter !== 'all') next.set('login_status', loginStatusFilter);
+    else next.delete('login_status');
+    if (monthFilter) next.set('month', monthFilter);
+    else next.delete('month');
+    if (yearFilter) next.set('year', yearFilter);
+    else next.delete('year');
+    if (searchTerm.trim()) next.set('q', searchTerm.trim());
+    else next.delete('q');
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [
+    viewMode,
+    roleFilter,
+    actionGroupFilter,
+    loginStatusFilter,
+    monthFilter,
+    yearFilter,
+    searchTerm,
+    searchParams,
+    setSearchParams,
+  ]);
 
   const loadTab = useCallback(
     async (tab, force = false) => {
@@ -396,7 +431,8 @@ export default function AuditLogsPage() {
               : 'Chưa có phiên đăng nhập nào khớp điều kiện lọc.'}
           </div>
         ) : (
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <>
+          <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
             {viewMode === 'audit' ? (
               <table>
                 <thead>
@@ -492,6 +528,73 @@ export default function AuditLogsPage() {
               </table>
             )}
           </div>
+
+          <div className="kma-mobile-card-list">
+            {viewMode === 'audit'
+              ? paged.map((l) => {
+                  const rm = ROLE_META[l.actor_role] || ROLE_META.system;
+                  const detailText = formatMetaSeparator(l.detail);
+                  return (
+                    <article key={l.id} className="kma-mobile-card">
+                      <div className="kma-mobile-card-head">
+                        <div className="kma-mobile-card-title" style={{ color: 'var(--color-primary)', fontSize: 14 }}>
+                          {formatMetaSeparator(l.action)}
+                        </div>
+                        <span className={`badge ${rm.badge}`}>{rm.label}</span>
+                      </div>
+                      <div className="kma-mobile-card-meta">
+                        <div>{formatDateTimeVN(l.created_at)}</div>
+                        <div style={{ fontWeight: 600, color: 'var(--color-text-primary)', wordBreak: 'break-word' }}>
+                          {formatMetaSeparator(l.actor_label)}
+                        </div>
+                        {l.target && (
+                          <div style={{ wordBreak: 'break-word' }}>
+                            <strong>Đối tượng:</strong> {formatMetaSeparator(l.target)}
+                          </div>
+                        )}
+                        {detailText && (
+                          <div style={{ color: 'var(--color-text-secondary)', wordBreak: 'break-word', lineHeight: 1.4 }}>
+                            {detailText}
+                          </div>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })
+              : paged.map((r) => {
+                  const rm = ROLE_META[r.actor_role] || ROLE_META.unknown;
+                  const sm = LOGIN_STATUS_META[r.status] || LOGIN_STATUS_META.FAILED;
+                  const detailText = formatMetaSeparator(r.detail);
+                  return (
+                    <article key={r.id} className="kma-mobile-card">
+                      <div className="kma-mobile-card-head">
+                        <div className="kma-mobile-card-title" style={{ fontSize: 14 }}>
+                          {r.full_name
+                            ? `${r.full_name} (${r.student_code || r.username_attempted})`
+                            : r.username_attempted}
+                        </div>
+                        <span className={`badge ${sm.badge}`}>{sm.label}</span>
+                      </div>
+                      <div className="kma-mobile-card-meta">
+                        <div>{formatDateTimeVN(r.logged_in_at)}</div>
+                        <div style={{ fontFamily: 'monospace', fontWeight: 600, wordBreak: 'break-all' }}>
+                          IP: {r.ip_address || '—'}
+                        </div>
+                        <div>{formatMetaSeparator(r.device_label) || '—'}</div>
+                        {detailText && (
+                          <div style={{ color: 'var(--color-text-secondary)', wordBreak: 'break-word' }}>
+                            {detailText}
+                          </div>
+                        )}
+                      </div>
+                      <div className="kma-mobile-card-badges">
+                        <span className={`badge ${rm.badge}`}>{rm.label}</span>
+                      </div>
+                    </article>
+                  );
+                })}
+          </div>
+          </>
         )}
         <Pagination
           page={page}

@@ -4,6 +4,7 @@ File: backend/app/routers/admin_modules/users.py
 """
 
 import csv
+from datetime import datetime, timezone
 import io
 import os
 import re
@@ -13,12 +14,12 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.orm import Session, joinedload
 from starlette.concurrency import run_in_threadpool
 
-from ...core.database import get_db
+from ...core.database import SessionLocal, get_db
 from ...core.dependencies import require_role
 from ...core.security import get_password_hash
 from ...core.time_utils import vn_now
@@ -27,6 +28,7 @@ from ...models.models import (
     Event,
     EventRegistration,
     MakeupRequest,
+    RefreshToken,
     StudentFaceProfile,
     User,
 )
@@ -109,13 +111,13 @@ def create_user(
         raise HTTPException(status_code=400, detail="Vai trò không hợp lệ.")
 
     dup_conditions = [
-        func.lower(User.username) == username_lower,
-        func.lower(User.email) == email_lower,
-        func.lower(User.student_code) == username_lower,
+        User.username == username_lower,
+        User.email == email_lower,
+        User.student_code == username_lower.upper(),
     ]
     if student_code_upper:
-        dup_conditions.append(func.upper(User.student_code) == student_code_upper)
-        dup_conditions.append(func.lower(User.username) == student_code_upper.lower())
+        dup_conditions.append(User.student_code == student_code_upper)
+        dup_conditions.append(User.username == student_code_upper.lower())
 
     if db.query(User.id).filter(or_(*dup_conditions)).first():
         raise HTTPException(status_code=409, detail="Tên đăng nhập, Mã sinh viên hoặc Email đã tồn tại.")
@@ -439,20 +441,261 @@ def _hash_passwords_batch(passwords: List[str]) -> List[str]:
     return [get_password_hash(pwd) for pwd in passwords]
 
 
+def _execute_bulk_import_users_sync(
+    filename: str,
+    raw_bytes: bytes,
+    actor_id: str,
+) -> BulkUserImportResponse:
+    """Runs Excel/CSV parsing, bcrypt hashing, and MySQL batch inserts off the asyncio event loop."""
+    parsed_rows = _parse_user_rows_from_file(filename, raw_bytes)
+    if not parsed_rows:
+        raise HTTPException(status_code=400, detail="Không tìm thấy dòng dữ liệu nào hợp lệ trong file.")
+
+    db = SessionLocal()
+    try:
+        actor = db.query(User).filter(User.id == actor_id).first()
+        existing_rows = db.query(User.username, User.email, User.student_code).all()
+        seen_usernames = {(r[0] or "").lower() for r in existing_rows if r[0]}
+        seen_emails = {(r[1] or "").lower() for r in existing_rows if r[1]}
+        seen_codes = {(r[2] or "").upper() for r in existing_rows if r[2]}
+
+        items: List[BulkUserItemResult] = []
+        pending_specs: List[dict] = []
+        created_credentials: List[CreatedCredentialItem] = []
+        created_count = 0
+        skipped_count = 0
+        error_count = 0
+
+        for row_num, raw_code, raw_name, raw_class, raw_faculty, raw_role in parsed_rows:
+            stripped_code = re.sub(r"\s+", "", raw_code.strip())
+            if "@" in stripped_code:
+                email_lower = stripped_code.lower()
+                clean_id = email_lower.split("@", 1)[0]
+            else:
+                clean_id = stripped_code
+                email_lower = f"{clean_id.lower()}@actvn.edu.vn" if clean_id else ""
+
+            name_val = raw_name.strip()
+            cls_val = raw_class.strip() or None
+            role_val = _normalize_bulk_role(raw_role)
+
+            if not clean_id or not name_val:
+                error_count += 1
+                items.append(
+                    BulkUserItemResult(
+                        row_number=row_num,
+                        student_code=clean_id or "(trống)",
+                        full_name=name_val or "(trống)",
+                        email="",
+                        role=role_val or "student",
+                        status="error",
+                        message="Thiếu MSSV/Tên đăng nhập hoặc Họ và tên.",
+                    )
+                )
+                continue
+
+            if not role_val:
+                error_count += 1
+                items.append(
+                    BulkUserItemResult(
+                        row_number=row_num,
+                        student_code=clean_id.upper(),
+                        full_name=name_val,
+                        email=email_lower,
+                        role=raw_role,
+                        status="error",
+                        message=f"Vai trò '{raw_role}' không hợp lệ (chỉ nhận student hoặc btc).",
+                    )
+                )
+                continue
+
+            if role_val == "admin":
+                error_count += 1
+                items.append(
+                    BulkUserItemResult(
+                        row_number=row_num,
+                        student_code=clean_id.upper(),
+                        full_name=name_val,
+                        email=email_lower,
+                        role="admin",
+                        status="error",
+                        message="Không cho phép tạo tài khoản Quản trị viên qua nhập hàng loạt.",
+                    )
+                )
+                continue
+
+            username_lower = clean_id.lower()
+            student_code_upper = clean_id.upper() if role_val == "student" else None
+            display_code = student_code_upper or username_lower
+            faculty_val = raw_faculty.strip() or ("An toàn thông tin" if role_val == "student" else None)
+
+            if (
+                len(username_lower) > 50
+                or len(email_lower) > 100
+                or len(name_val) > 100
+                or (student_code_upper and len(student_code_upper) > 20)
+                or (cls_val and len(cls_val) > 30)
+                or (faculty_val and len(faculty_val) > 100)
+            ):
+                error_count += 1
+                items.append(
+                    BulkUserItemResult(
+                        row_number=row_num,
+                        student_code=display_code[:20],
+                        full_name=name_val[:100],
+                        email=email_lower[:100],
+                        role=role_val,
+                        status="error",
+                        message="Dữ liệu vượt quá độ dài tối đa cho phép (username<=50, MSSV<=20, tên/email/khoa<=100, lớp<=30).",
+                    )
+                )
+                continue
+
+            if (
+                username_lower in seen_usernames
+                or username_lower.upper() in seen_codes
+                or email_lower in seen_emails
+                or (
+                    student_code_upper
+                    and (
+                        student_code_upper in seen_codes
+                        or student_code_upper.lower() in seen_usernames
+                    )
+                )
+            ):
+                skipped_count += 1
+                items.append(
+                    BulkUserItemResult(
+                        row_number=row_num,
+                        student_code=display_code,
+                        full_name=name_val,
+                        email=email_lower,
+                        role=role_val,
+                        status="skipped_duplicate",
+                        message="Tài khoản / MSSV / Email đã tồn tại (đã bỏ qua).",
+                    )
+                )
+                continue
+
+            temp_pwd = secrets.token_urlsafe(9)
+            cohort_val = (
+                student_code_upper[:4]
+                if (student_code_upper and COHORT_PREFIX_RE.match(student_code_upper))
+                else None
+            )
+
+            seen_usernames.add(username_lower)
+            seen_emails.add(email_lower)
+            if student_code_upper:
+                seen_codes.add(student_code_upper)
+
+            item_idx = len(items)
+            items.append(
+                BulkUserItemResult(
+                    row_number=row_num,
+                    student_code=display_code,
+                    full_name=name_val,
+                    email=email_lower,
+                    role=role_val,
+                    status="created",
+                    message="Tạo mới thành công (đã cấp mật khẩu tạm ngẫu nhiên; bắt buộc đổi khi đăng nhập lần đầu).",
+                )
+            )
+            pending_specs.append(
+                {
+                    "item_idx": item_idx,
+                    "username": username_lower,
+                    "email": email_lower,
+                    "temp_pwd": temp_pwd,
+                    "role": role_val,
+                    "full_name": name_val,
+                    "student_code": student_code_upper,
+                    "class_name": cls_val,
+                    "cohort": cohort_val,
+                    "faculty": faculty_val,
+                }
+            )
+
+        if pending_specs:
+            hashes = _hash_passwords_batch([spec["temp_pwd"] for spec in pending_specs])
+            for spec, pwd_hash in zip(pending_specs, hashes):
+                new_u = User(
+                    username=spec["username"],
+                    email=spec["email"],
+                    password_hash=pwd_hash,
+                    role=spec["role"],
+                    full_name=spec["full_name"],
+                    student_code=spec["student_code"],
+                    class_name=spec["class_name"],
+                    cohort=spec["cohort"],
+                    faculty=spec["faculty"],
+                    is_active=True,
+                    token_version=1,
+                    must_change_password=True,
+                )
+                try:
+                    with db.begin_nested():
+                        db.add(new_u)
+                        db.flush()
+                    created_count += 1
+                    created_credentials.append(
+                        CreatedCredentialItem(
+                            username=spec["username"],
+                            full_name=spec["full_name"],
+                            role=spec["role"],
+                            temp_password=spec["temp_pwd"],
+                        )
+                    )
+                except IntegrityError:
+                    skipped_count += 1
+                    items[spec["item_idx"]].status = "skipped_duplicate"
+                    items[spec["item_idx"]].message = "Tài khoản / MSSV / Email bị trùng khi lưu vào CSDL (đã bỏ qua)."
+                except DataError:
+                    error_count += 1
+                    items[spec["item_idx"]].status = "error"
+                    items[spec["item_idx"]].message = "Dữ liệu không tương thích định dạng CSDL."
+
+        if created_count > 0:
+            if actor is not None:
+                record_audit_log(
+                    db,
+                    actor,
+                    action="Nhập tài khoản hàng loạt (Excel/CSV)",
+                    target=filename or "bulk_users",
+                    detail=f"Tạo mới: {created_count} | Trùng bỏ qua: {skipped_count} | Lỗi: {error_count} (Tổng {len(parsed_rows)} dòng).",
+                )
+            db.commit()
+        else:
+            db.rollback()
+
+        return BulkUserImportResponse(
+            total_rows=len(parsed_rows),
+            created_count=created_count,
+            skipped_count=skipped_count,
+            error_count=error_count,
+            items=items[:200],
+            created_credentials=created_credentials,
+        )
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 @router.post("/users/import", response_model=BulkUserImportResponse)
 async def bulk_import_users(
     response: Response,
     file: UploadFile = File(...),
     current_user: User = Depends(require_role(["admin"])),
-    db: Session = Depends(get_db),
 ):
     """
     Fast bulk account creation from Excel (.xlsx) or CSV (.csv) file (SEC-H05):
     - Disallows creating 'admin' accounts via bulk import.
     - Generates cryptographically random temporary passwords per account and returns
       `created_credentials` for secure distribution (`must_change_password=True`).
-    - Preloads existing usernames/emails/student_codes in O(1) sets, validates field lengths,
-      and offloads Excel parsing + bcrypt hashing to threadpool.
+    - Offloads Excel parsing, bcrypt hashing, and synchronous DB batch inserts to a worker threadpool
+      with a dedicated SessionLocal so the asyncio event loop (Kiosk QR) stays responsive.
     """
     try:
         raw_bytes = await file.read(MAX_BULK_IMPORT_BYTES + 1)
@@ -464,237 +707,14 @@ async def bulk_import_users(
     if len(raw_bytes) > MAX_BULK_IMPORT_BYTES:
         raise HTTPException(status_code=413, detail="Dung lượng file Excel/CSV vượt quá giới hạn 10MB.")
 
-    parsed_rows = await run_in_threadpool(_parse_user_rows_from_file, file.filename or "upload.xlsx", raw_bytes)
-    if not parsed_rows:
-        raise HTTPException(status_code=400, detail="Không tìm thấy dòng dữ liệu nào hợp lệ trong file.")
-
-    # Preload existing uniqueness sets for O(1) duplicate detection
-    existing_rows = db.query(User.username, User.email, User.student_code).all()
-    seen_usernames = {(r[0] or "").lower() for r in existing_rows if r[0]}
-    seen_emails = {(r[1] or "").lower() for r in existing_rows if r[1]}
-    seen_codes = {(r[2] or "").upper() for r in existing_rows if r[2]}
-
-    items: List[BulkUserItemResult] = []
-    pending_specs: List[dict] = []
-    created_credentials: List[CreatedCredentialItem] = []
-    created_count = 0
-    skipped_count = 0
-    error_count = 0
-
-    for row_num, raw_code, raw_name, raw_class, raw_faculty, raw_role in parsed_rows:
-        stripped_code = re.sub(r"\s+", "", raw_code.strip())
-        if "@" in stripped_code:
-            email_lower = stripped_code.lower()
-            clean_id = email_lower.split("@", 1)[0]
-        else:
-            clean_id = stripped_code
-            email_lower = f"{clean_id.lower()}@actvn.edu.vn" if clean_id else ""
-
-        name_val = raw_name.strip()
-        cls_val = raw_class.strip() or None
-        role_val = _normalize_bulk_role(raw_role)
-
-        if not clean_id or not name_val:
-            error_count += 1
-            items.append(
-                BulkUserItemResult(
-                    row_number=row_num,
-                    student_code=clean_id or "(trống)",
-                    full_name=name_val or "(trống)",
-                    email="",
-                    role=role_val or "student",
-                    status="error",
-                    message="Thiếu MSSV/Tên đăng nhập hoặc Họ và tên.",
-                )
-            )
-            continue
-
-        if not role_val:
-            error_count += 1
-            items.append(
-                BulkUserItemResult(
-                    row_number=row_num,
-                    student_code=clean_id.upper(),
-                    full_name=name_val,
-                    email=email_lower,
-                    role=raw_role,
-                    status="error",
-                    message=f"Vai trò '{raw_role}' không hợp lệ (chỉ nhận student hoặc btc).",
-                )
-            )
-            continue
-
-        if role_val == "admin":
-            error_count += 1
-            items.append(
-                BulkUserItemResult(
-                    row_number=row_num,
-                    student_code=clean_id.upper(),
-                    full_name=name_val,
-                    email=email_lower,
-                    role="admin",
-                    status="error",
-                    message="Không cho phép tạo tài khoản Quản trị viên qua nhập hàng loạt.",
-                )
-            )
-            continue
-
-        username_lower = clean_id.lower()
-        student_code_upper = clean_id.upper() if role_val == "student" else None
-        display_code = student_code_upper or username_lower
-        faculty_val = raw_faculty.strip() or ("An toàn thông tin" if role_val == "student" else None)
-
-        # Validate column lengths before DB insert to avoid DataError
-        if (
-            len(username_lower) > 50
-            or len(email_lower) > 100
-            or len(name_val) > 100
-            or (student_code_upper and len(student_code_upper) > 20)
-            or (cls_val and len(cls_val) > 30)
-            or (faculty_val and len(faculty_val) > 100)
-        ):
-            error_count += 1
-            items.append(
-                BulkUserItemResult(
-                    row_number=row_num,
-                    student_code=display_code[:20],
-                    full_name=name_val[:100],
-                    email=email_lower[:100],
-                    role=role_val,
-                    status="error",
-                    message="Dữ liệu vượt quá độ dài tối đa cho phép (username<=50, MSSV<=20, tên/email/khoa<=100, lớp<=30).",
-                )
-            )
-            continue
-
-        if (
-            username_lower in seen_usernames
-            or username_lower.upper() in seen_codes
-            or email_lower in seen_emails
-            or (
-                student_code_upper
-                and (
-                    student_code_upper in seen_codes
-                    or student_code_upper.lower() in seen_usernames
-                )
-            )
-        ):
-            skipped_count += 1
-            items.append(
-                BulkUserItemResult(
-                    row_number=row_num,
-                    student_code=display_code,
-                    full_name=name_val,
-                    email=email_lower,
-                    role=role_val,
-                    status="skipped_duplicate",
-                    message="Tài khoản / MSSV / Email đã tồn tại (đã bỏ qua).",
-                )
-            )
-            continue
-
-        temp_pwd = secrets.token_urlsafe(9)
-        cohort_val = (
-            student_code_upper[:4]
-            if (student_code_upper and COHORT_PREFIX_RE.match(student_code_upper))
-            else None
-        )
-
-        seen_usernames.add(username_lower)
-        seen_emails.add(email_lower)
-        if student_code_upper:
-            seen_codes.add(student_code_upper)
-
-        item_idx = len(items)
-        items.append(
-            BulkUserItemResult(
-                row_number=row_num,
-                student_code=display_code,
-                full_name=name_val,
-                email=email_lower,
-                role=role_val,
-                status="created",
-                message="Tạo mới thành công (đã cấp mật khẩu tạm ngẫu nhiên; bắt buộc đổi khi đăng nhập lần đầu).",
-            )
-        )
-        pending_specs.append(
-            {
-                "item_idx": item_idx,
-                "username": username_lower,
-                "email": email_lower,
-                "temp_pwd": temp_pwd,
-                "role": role_val,
-                "full_name": name_val,
-                "student_code": student_code_upper,
-                "class_name": cls_val,
-                "cohort": cohort_val,
-                "faculty": faculty_val,
-            }
-        )
-
-    if pending_specs:
-        hashes = await run_in_threadpool(
-            _hash_passwords_batch,
-            [spec["temp_pwd"] for spec in pending_specs],
-        )
-        for spec, pwd_hash in zip(pending_specs, hashes):
-            new_u = User(
-                username=spec["username"],
-                email=spec["email"],
-                password_hash=pwd_hash,
-                role=spec["role"],
-                full_name=spec["full_name"],
-                student_code=spec["student_code"],
-                class_name=spec["class_name"],
-                cohort=spec["cohort"],
-                faculty=spec["faculty"],
-                is_active=True,
-                token_version=1,
-                must_change_password=True,
-            )
-            try:
-                with db.begin_nested():
-                    db.add(new_u)
-                    db.flush()
-                created_count += 1
-                created_credentials.append(
-                    CreatedCredentialItem(
-                        username=spec["username"],
-                        full_name=spec["full_name"],
-                        role=spec["role"],
-                        temp_password=spec["temp_pwd"],
-                    )
-                )
-            except IntegrityError:
-                skipped_count += 1
-                items[spec["item_idx"]].status = "skipped_duplicate"
-                items[spec["item_idx"]].message = "Tài khoản / MSSV / Email bị trùng khi lưu vào CSDL (đã bỏ qua)."
-            except DataError:
-                error_count += 1
-                items[spec["item_idx"]].status = "error"
-                items[spec["item_idx"]].message = "Dữ liệu không tương thích định dạng CSDL."
-
-    if created_count > 0:
-        record_audit_log(
-            db,
-            current_user,
-            action="Nhập tài khoản hàng loạt (Excel/CSV)",
-            target=file.filename or "bulk_users",
-            detail=f"Tạo mới: {created_count} | Trùng bỏ qua: {skipped_count} | Lỗi: {error_count} (Tổng {len(parsed_rows)} dòng).",
-        )
-        db.commit()
-    else:
-        db.rollback()
-
-    response.headers["Cache-Control"] = "no-store"
-    return BulkUserImportResponse(
-        total_rows=len(parsed_rows),
-        created_count=created_count,
-        skipped_count=skipped_count,
-        error_count=error_count,
-        items=items[:200],
-        created_credentials=created_credentials,
+    result = await run_in_threadpool(
+        _execute_bulk_import_users_sync,
+        file.filename or "upload.xlsx",
+        raw_bytes,
+        current_user.id,
     )
+    response.headers["Cache-Control"] = "no-store"
+    return result
 
 
 @router.post("/users/bulk-action", response_model=BulkActionResponse)
@@ -1001,8 +1021,8 @@ def update_user(
                     db.query(User.id)
                     .filter(
                         or_(
-                            func.upper(User.student_code) == cleaned_sc,
-                            func.lower(User.username) == cleaned_sc.lower(),
+                            User.student_code == cleaned_sc,
+                            User.username == cleaned_sc.lower(),
                         ),
                         User.id != user.id,
                     )
@@ -1144,8 +1164,8 @@ def update_user(
                 and not db.query(User.id)
                 .filter(
                     or_(
-                        func.upper(User.student_code) == candidate_sc,
-                        func.lower(User.username) == candidate_sc.lower(),
+                        User.student_code == candidate_sc,
+                        User.username == candidate_sc.lower(),
                     ),
                     User.id != user.id,
                 )
@@ -1165,9 +1185,14 @@ def update_user(
             synchronize_session=False,
         )
 
-    # SEC-05: Increment token_version to invalidate existing tokens immediately
+    # SEC-05: Increment token_version and revoke refresh tokens to invalidate existing sessions immediately
     if revoke_sessions:
         user.token_version = int(user.token_version or 1) + 1
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.query(RefreshToken).filter(
+            RefreshToken.user_id == user.id,
+            RefreshToken.revoked_at.is_(None),
+        ).update({RefreshToken.revoked_at: now_utc}, synchronize_session=False)
 
     action_label = "Đặt lại mật khẩu" if new_password and not update_data else (
         ("Mở khóa tài khoản" if update_data.get("is_active") else "Khóa tài khoản")
@@ -1217,6 +1242,11 @@ def reset_user_password(
     user.password_hash = get_password_hash(default_pw)
     user.must_change_password = True
     user.token_version = int(user.token_version or 1) + 1
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.query(RefreshToken).filter(
+        RefreshToken.user_id == user.id,
+        RefreshToken.revoked_at.is_(None),
+    ).update({RefreshToken.revoked_at: now_utc}, synchronize_session=False)
 
     record_audit_log(
         db,

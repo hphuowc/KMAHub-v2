@@ -1,10 +1,12 @@
 """
-KMA Hub — SQLAlchemy ORM Models (16 Tables)
+KMA Hub — SQLAlchemy ORM Models (18 Tables)
 File: backend/app/models/models.py
 """
 
+from datetime import datetime, timezone
 import uuid
 from sqlalchemy import (
+    BigInteger,
     Column,
     String,
     Integer,
@@ -14,6 +16,7 @@ from sqlalchemy import (
     Text,
     Enum,
     ForeignKey,
+    Index,
     JSON,
     Boolean,
     UniqueConstraint,
@@ -21,6 +24,11 @@ from sqlalchemy import (
 from sqlalchemy.orm import deferred, relationship
 from ..core.database import Base
 from ..core.time_utils import vn_now
+
+
+def _utc_now_naive() -> datetime:
+    """Naive UTC timestamp matching `RevokedToken.expires_at` (LOG-02)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 # ----------------------------------------------------------------------------
@@ -280,7 +288,7 @@ class AttendanceChallenge(Base):
     direction = Column(Enum("LEFT", "RIGHT", name="liveness_dir_enum"), nullable=False)
     qr_verified = Column(Boolean, default=False, nullable=False)
     attempt_count = Column(Integer, default=0, nullable=False)
-    expires_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
     consumed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=vn_now, nullable=False)
 
@@ -293,6 +301,10 @@ class AttendanceChallenge(Base):
 # ----------------------------------------------------------------------------
 class MakeupRequest(Base):
     __tablename__ = "makeup_requests"
+    __table_args__ = (
+        Index("idx_makeup_event_user_status", "event_id", "user_id", "status"),
+        Index("idx_makeup_event_status", "event_id", "status"),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     event_id = Column(String(50), ForeignKey("events.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -327,6 +339,7 @@ class MakeupEvidence(Base):
     makeup_request_id = Column(Integer, ForeignKey("makeup_requests.id", ondelete="CASCADE"), nullable=False, index=True)
     image_url = Column(String(255), nullable=False, index=True)
     image_sha256 = Column(String(64), nullable=True, index=True)
+    image_phash = Column(String(16), nullable=True, index=True)
     file_name = Column(String(150), nullable=True)
     image_order = Column(Integer, default=1, nullable=False)
     uploaded_at = Column(DateTime, default=vn_now, nullable=False)
@@ -353,9 +366,14 @@ class SystemConfig(Base):
 # ----------------------------------------------------------------------------
 class Notification(Base):
     __tablename__ = "notifications"
+    __table_args__ = (
+        Index("idx_notif_user_created", "user_id", "created_at"),
+        Index("idx_notif_role_created", "target_role", "created_at"),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    event_id = Column(String(50), ForeignKey("events.id", ondelete="SET NULL"), nullable=True, index=True)
     target_role = Column(Enum("all", "student", "btc", "admin", name="notif_role_enum"), default="all", nullable=False)
     title = Column(String(150), nullable=False)
     content = Column(Text, nullable=False)
@@ -439,4 +457,25 @@ class RevokedToken(Base):
 
     jti = Column(String(64), primary_key=True)
     expires_at = Column(DateTime, nullable=False, index=True)
-    revoked_at = Column(DateTime, default=vn_now, nullable=False)
+    revoked_at = Column(DateTime, default=_utc_now_naive, nullable=False)
+
+
+# ----------------------------------------------------------------------------
+# 17. Rotating Refresh Tokens (HttpOnly Cookie Session Persistence + Reuse Detection)
+# ----------------------------------------------------------------------------
+class RefreshToken(Base):
+    __tablename__ = "refresh_tokens"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    family_id = Column(String(36), nullable=False, index=True)
+    remember_me = Column(Boolean, default=False, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    revoked_at = Column(DateTime, nullable=True)
+    replaced_by_id = Column(BigInteger, nullable=True)
+    ip_address = Column(String(64), nullable=True)
+    user_agent = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=_utc_now_naive, nullable=False)
+
+    user = relationship("User", foreign_keys=[user_id])

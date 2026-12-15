@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { KmaApi, isAbortError } from '../../core/api.js';
 import { normalizeVietnamIso } from '../../core/config.js';
 import {
@@ -40,6 +40,7 @@ export default function HomePage() {
   const { refreshNotifications } = useNotifications();
   const { toast, confirm } = useFeedback();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [events, setEvents] = useState([]);
   const [categories, setCategories] = useState([]);
@@ -48,9 +49,25 @@ export default function HomePage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [busyEventIds, setBusyEventIds] = useState(() => new Set());
-  const [activeCategory, setActiveCategory] = useState('all');
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [searchTerm, setSearchTerm] = useState('');
+  const [activeCategory, setActiveCategory] = useState(() => searchParams.get('cat') || 'all');
+  const [statusFilter, setStatusFilter] = useState(() => {
+    const raw = searchParams.get('status') || 'all';
+    return ['all', 'ongoing', 'upcoming', 'ended'].includes(raw) ? raw : 'all';
+  });
+  const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
+
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (activeCategory !== 'all') next.set('cat', activeCategory);
+    else next.delete('cat');
+    if (statusFilter !== 'all') next.set('status', statusFilter);
+    else next.delete('status');
+    if (searchTerm.trim()) next.set('q', searchTerm.trim());
+    else next.delete('q');
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [activeCategory, statusFilter, searchTerm, searchParams, setSearchParams]);
   const deferredSearchTerm = useDeferredValue(searchTerm);
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_COUNT);
   const [modalEventTitle, setModalEventTitle] = useState('');

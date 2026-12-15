@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { KmaApi, isAbortError } from '../../core/api.js';
 import { downloadCsv, formatEventTimeRange } from '../../core/dataStore.js';
 import {
@@ -17,6 +17,7 @@ import EventStatusBadge from '../../components/EventStatusBadge.jsx';
 
 export default function EventsPage() {
   const { toast, confirm } = useFeedback();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -24,6 +25,8 @@ export default function EventsPage() {
   const [bulkBusy, setBulkBusy] = useState(false);
   const [busyEventIds, setBusyEventIds] = useState(() => new Set());
   const reqSeqRef = useRef(0);
+  const initialUrlPageRef = useRef(Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1));
+  const urlPageAppliedRef = useRef(false);
 
   const addBusyEvent = useCallback((id) => {
     setBusyEventIds((prev) => {
@@ -42,9 +45,15 @@ export default function EventsPage() {
     });
   }, []);
 
-  const [statusFilter, setStatusFilter] = useState('all'); // all | upcoming | ongoing | ended
-  const [modFilter, setModFilter] = useState('all'); // all | approved | locked
-  const [searchTerm, setSearchTerm] = useState('');
+  const [statusFilter, setStatusFilter] = useState(() => {
+    const raw = searchParams.get('status') || 'all';
+    return ['all', 'upcoming', 'ongoing', 'ended'].includes(raw) ? raw : 'all';
+  }); // all | upcoming | ongoing | ended
+  const [modFilter, setModFilter] = useState(() => {
+    const raw = searchParams.get('mod') || 'all';
+    return ['all', 'approved', 'locked'].includes(raw) ? raw : 'all';
+  }); // all | approved | locked
+  const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
   const [detailEvent, setDetailEvent] = useState(null);
 
   const [reasonModal, setReasonModal] = useState(null);
@@ -123,6 +132,30 @@ export default function EventsPage() {
   } = useTableSelection(filtered, {
     getId: (ev) => ev.id,
   });
+
+  useEffect(() => {
+    if (!loading && !urlPageAppliedRef.current) {
+      urlPageAppliedRef.current = true;
+      if (initialUrlPageRef.current > 1) setPage(initialUrlPageRef.current);
+    }
+  }, [loading, setPage]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (statusFilter !== 'all') next.set('status', statusFilter);
+    else next.delete('status');
+    if (modFilter !== 'all') next.set('mod', modFilter);
+    else next.delete('mod');
+    if (searchTerm.trim()) next.set('q', searchTerm.trim());
+    else next.delete('q');
+    if (urlPageAppliedRef.current) {
+      if (page > 1) next.set('page', String(page));
+      else next.delete('page');
+    }
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [statusFilter, modFilter, searchTerm, page, searchParams, setSearchParams]);
 
   const openReasonModal = (config) => {
     setReasonText('');
@@ -389,7 +422,7 @@ export default function EventsPage() {
             disabled={filtered.length === 0}
             onClick={handleExportSchoolCsv}
           >
-            Xuất thống kê năm học (CSV)
+            Xuất danh sách đang lọc (CSV)
           </button>
         </div>
       </div>
@@ -397,22 +430,26 @@ export default function EventsPage() {
       <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 24 }}>
         <div className="stat-card">
           <div className="stat-label">Tổng sự kiện toàn trường</div>
-          <div className="stat-value">{events.length}</div>
+          <div className="stat-value">
+            {loading ? '—' : events.length.toLocaleString('vi-VN')}
+          </div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Đang công khai</div>
           <div className="stat-value" style={{ color: 'var(--color-success)' }}>
-            {approvedCount}
+            {loading ? '—' : approvedCount.toLocaleString('vi-VN')}
           </div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Đang diễn ra</div>
-          <div className="stat-value text-primary">{ongoingCount}</div>
+          <div className="stat-value text-primary">
+            {loading ? '—' : ongoingCount.toLocaleString('vi-VN')}
+          </div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Đang tạm khóa</div>
           <div className="stat-value" style={{ color: 'var(--color-error)' }}>
-            {lockedCount}
+            {loading ? '—' : lockedCount.toLocaleString('vi-VN')}
           </div>
         </div>
       </div>
@@ -517,7 +554,8 @@ export default function EventsPage() {
         ) : paged.length === 0 ? (
           <div className="kma-table-empty">Không có sự kiện nào trong mục này.</div>
         ) : (
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <>
+          <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
             <table className="admin-compact-table">
               <thead>
                 <tr>
@@ -648,6 +686,127 @@ export default function EventsPage() {
               </tbody>
             </table>
           </div>
+
+          <div className="kma-mobile-select-all-bar">
+            <label>
+              <input
+                type="checkbox"
+                aria-label="Chọn tất cả sự kiện trên trang này"
+                checked={allPageSelected}
+                ref={(el) => {
+                  if (el) el.indeterminate = !allPageSelected && somePageSelected;
+                }}
+                disabled={pageIds.length === 0}
+                onChange={toggleSelectPage}
+              />
+              <span>Chọn tất cả trên trang này ({pageIds.length})</span>
+            </label>
+            {selectedIds.size > 0 && (
+              <span style={{ color: 'var(--color-primary)', fontSize: 12.5 }}>
+                Đã chọn {selectedIds.size}
+              </span>
+            )}
+          </div>
+
+          <div className="kma-mobile-card-list">
+            {paged.map((ev) => {
+              const isLocked = ev.moderation_status === 'locked';
+              const canDelete = Boolean(ev.can_delete);
+              const isBusy = busyEventIds.has(ev.id);
+              const isSelected = selectedIds.has(ev.id);
+              return (
+                <article
+                  key={ev.id}
+                  className={`kma-mobile-card${isSelected ? ' kma-row-selected' : ''}`}
+                >
+                  <div className="kma-mobile-card-head">
+                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0 }}>
+                      <input
+                        type="checkbox"
+                        className="kma-checkbox"
+                        aria-label={`Chọn sự kiện ${ev.title}`}
+                        checked={isSelected}
+                        onChange={() => toggleSelectRow(ev.id)}
+                        style={{ marginTop: 3, flexShrink: 0 }}
+                      />
+                      <div style={{ minWidth: 0 }}>
+                        <div className="kma-mobile-card-title">{ev.title}</div>
+                        <div className="kma-mobile-card-sub">
+                          {ev.organizer_name || 'Ban Tổ Chức KMA'} · +{ev.drl_points ?? 0} ĐRL
+                        </div>
+                      </div>
+                    </div>
+                    <div className="kma-mobile-card-badges" style={{ justifyContent: 'flex-end' }}>
+                      <span className={`badge ${isLocked ? 'badge-error' : 'badge-success'}`}>
+                        {isLocked ? 'Tạm khóa' : 'Công khai'}
+                      </span>
+                      <EventStatusBadge status={ev.status} />
+                    </div>
+                  </div>
+
+                  <div className="kma-mobile-card-meta">
+                    <div>{formatEventTimeRange(ev.start_time, ev.end_time)}</div>
+                    <div>{ev.location_name || 'Học viện KMA'}</div>
+                  </div>
+
+                  <div className="kma-mobile-card-kv-grid">
+                    <div>
+                      <span className="kma-mobile-kv-label">Đăng ký</span>
+                      <strong>
+                        {ev.current_seats ?? 0} / {ev.max_seats ?? 0} SV
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="kma-mobile-kv-label">Điểm danh hợp lệ</span>
+                      <strong style={{ color: 'var(--color-success)' }}>
+                        {ev.attended_count ?? 0} SV
+                      </strong>
+                    </div>
+                  </div>
+
+                  <div className="kma-mobile-card-actions">
+                    {ev.attendance_mode === 'kiosk_qr' && (
+                      <Link
+                        to={`/btc/events/${encodeURIComponent(ev.id)}/kiosk`}
+                        className="btn btn-outline btn-sm"
+                      >
+                        Màn hình QR
+                      </Link>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      onClick={() => setDetailEvent(ev)}
+                    >
+                      Kiểm tra
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      disabled={isBusy}
+                      onClick={() => handleToggleLockEvent(ev)}
+                    >
+                      {isBusy ? 'Đang xử lý...' : isLocked ? 'Mở khóa' : 'Tạm khóa'}
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${canDelete ? 'btn-danger' : 'btn-ghost'}`}
+                      disabled={!canDelete || isBusy}
+                      title={
+                        canDelete
+                          ? 'Xóa sự kiện chưa phát sinh dữ liệu điểm danh'
+                          : ev.delete_block_reason || 'Không thể xóa sự kiện này'
+                      }
+                      onClick={() => handleDeleteEvent(ev)}
+                    >
+                      Xóa
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+          </>
         )}
         <Pagination
           page={page}

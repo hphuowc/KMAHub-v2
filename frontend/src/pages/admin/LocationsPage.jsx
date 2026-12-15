@@ -124,6 +124,14 @@ export default function LocationsPage() {
 
   const handleDelete = async (loc) => {
     if (deletingId === loc.id) return;
+    const eventCount = Number(loc.event_count || 0);
+    const inUse = Boolean(loc.is_in_use) || eventCount > 0;
+    if (inUse) {
+      toast.warning(
+        `Không thể xóa địa điểm "${loc.name}" vì đang có ${eventCount || 1} sự kiện sử dụng.`
+      );
+      return;
+    }
     const ok = await confirm({
       title: 'Xóa địa điểm GPS',
       message: `Xóa "${loc.name}" khỏi danh sách địa điểm chuẩn của Học viện?`,
@@ -172,7 +180,8 @@ export default function LocationsPage() {
         ) : locations.length === 0 ? (
           <div className="kma-table-empty">Chưa có địa điểm GPS nào được cấu hình.</div>
         ) : (
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <>
+          <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
             <table className="admin-compact-table">
               <thead>
                 <tr>
@@ -180,13 +189,15 @@ export default function LocationsPage() {
                   <th>Địa chỉ / Khu vực</th>
                   <th>Tọa độ (Lat, Lng)</th>
                   <th>Bán kính</th>
+                  <th>Sự kiện</th>
                   <th>Trạng thái</th>
                   <th style={{ textAlign: 'right' }}>Thao tác</th>
                 </tr>
               </thead>
               <tbody>
                 {locations.map((loc) => {
-                  const inUse = Boolean(loc.is_in_use) || (loc.event_count || 0) > 0;
+                  const eventCount = Number(loc.event_count || 0);
+                  const inUse = Boolean(loc.is_in_use) || eventCount > 0;
                   return (
                     <tr key={loc.id}>
                       <td style={{ fontWeight: 700, maxWidth: 190, wordBreak: 'break-word' }}>{loc.name}</td>
@@ -196,6 +207,18 @@ export default function LocationsPage() {
                       </td>
                       <td style={{ whiteSpace: 'nowrap' }}>
                         <span className="badge badge-primary">{loc.default_radius} m</span>
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <span
+                          className={`badge ${inUse ? 'badge-warning' : 'badge-neutral'}`}
+                          title={
+                            inUse
+                              ? `Địa điểm đang được ${eventCount} sự kiện sử dụng (không thể xóa)`
+                              : 'Chưa có sự kiện nào gắn địa điểm này'
+                          }
+                        >
+                          {eventCount} sự kiện
+                        </span>
                       </td>
                       <td style={{ whiteSpace: 'nowrap' }}>
                         <span className={`badge ${loc.is_active !== false ? 'badge-success' : 'badge-neutral'}`}>
@@ -219,7 +242,7 @@ export default function LocationsPage() {
                             disabled={inUse || deletingId === loc.id}
                             title={
                               inUse
-                                ? `Không thể xóa địa điểm đang có ${loc.event_count} sự kiện sử dụng`
+                                ? `Không thể xóa địa điểm đang có ${eventCount} sự kiện sử dụng`
                                 : 'Xóa địa điểm'
                             }
                             onClick={() => handleDelete(loc)}
@@ -234,6 +257,69 @@ export default function LocationsPage() {
               </tbody>
             </table>
           </div>
+
+          <div className="kma-mobile-card-list">
+            {locations.map((loc) => {
+              const eventCount = Number(loc.event_count || 0);
+              const inUse = Boolean(loc.is_in_use) || eventCount > 0;
+              return (
+                <article key={loc.id} className="kma-mobile-card">
+                  <div className="kma-mobile-card-head">
+                    <div style={{ minWidth: 0 }}>
+                      <div className="kma-mobile-card-title">{loc.name}</div>
+                      <div className="kma-mobile-card-sub">{loc.address || '—'}</div>
+                    </div>
+                    <span className={`badge ${loc.is_active !== false ? 'badge-success' : 'badge-neutral'}`}>
+                      {loc.is_active !== false ? 'Đang dùng' : 'Tạm ẩn'}
+                    </span>
+                  </div>
+
+                  <div className="kma-mobile-card-kv-grid">
+                    <div>
+                      <span className="kma-mobile-kv-label">Bán kính GPS</span>
+                      <span className="badge badge-primary">{loc.default_radius} m</span>
+                    </div>
+                    <div>
+                      <span className="kma-mobile-kv-label">Sự kiện đang dùng</span>
+                      <span className={`badge ${inUse ? 'badge-warning' : 'badge-neutral'}`}>
+                        {eventCount} sự kiện
+                      </span>
+                    </div>
+                    <div>
+                      <span className="kma-mobile-kv-label">Tọa độ (Lat, Lng)</span>
+                      <strong style={{ fontFamily: 'monospace', fontSize: 12 }}>
+                        {loc.latitude}, {loc.longitude}
+                      </strong>
+                    </div>
+                  </div>
+
+                  <div className="kma-mobile-card-actions">
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      onClick={() => openEdit(loc)}
+                    >
+                      Sửa
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${inUse ? 'btn-ghost' : 'btn-danger'}`}
+                      disabled={inUse || deletingId === loc.id}
+                      title={
+                        inUse
+                          ? `Không thể xóa địa điểm đang có ${eventCount} sự kiện sử dụng`
+                          : 'Xóa địa điểm'
+                      }
+                      onClick={() => handleDelete(loc)}
+                    >
+                      {deletingId === loc.id ? 'Đang xóa...' : 'Xóa'}
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+          </>
         )}
       </div>
 

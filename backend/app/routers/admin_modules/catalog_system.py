@@ -256,9 +256,16 @@ def list_locations(
     current_user: User = Depends(require_role(["admin"])),
     db: Session = Depends(get_db),
 ):
-    """Lists all GPS geofence locations."""
+    """Lists all GPS geofence locations along with referencing event counts."""
     _ = current_user
     locs = db.query(Location).order_by(Location.id.asc()).all()
+    counts_rows = (
+        db.query(Event.location_id, func.count(Event.id))
+        .filter(Event.location_id.isnot(None))
+        .group_by(Event.location_id)
+        .all()
+    )
+    count_map = {loc_id: int(cnt) for loc_id, cnt in counts_rows}
     return [
         LocationResponse(
             id=l.id,
@@ -268,6 +275,8 @@ def list_locations(
             longitude=float(l.longitude),
             default_radius=l.default_radius,
             is_active=bool(l.is_active),
+            event_count=count_map.get(l.id, 0),
+            is_in_use=count_map.get(l.id, 0) > 0,
         )
         for l in locs
     ]
@@ -303,6 +312,7 @@ def create_location(
     )
     db.commit()
     db.refresh(loc)
+    ev_cnt = int(db.query(func.count(Event.id)).filter(Event.location_id == loc.id).scalar() or 0)
     return LocationResponse(
         id=loc.id,
         name=loc.name,
@@ -311,6 +321,8 @@ def create_location(
         longitude=float(loc.longitude),
         default_radius=loc.default_radius,
         is_active=bool(loc.is_active),
+        event_count=ev_cnt,
+        is_in_use=ev_cnt > 0,
     )
 
 
@@ -356,6 +368,7 @@ def update_location(
     )
     db.commit()
     db.refresh(loc)
+    ev_cnt = int(db.query(func.count(Event.id)).filter(Event.location_id == loc.id).scalar() or 0)
     return LocationResponse(
         id=loc.id,
         name=loc.name,
@@ -364,6 +377,8 @@ def update_location(
         longitude=float(loc.longitude),
         default_radius=loc.default_radius,
         is_active=bool(loc.is_active),
+        event_count=ev_cnt,
+        is_in_use=ev_cnt > 0,
     )
 
 
@@ -404,7 +419,13 @@ def get_system_config(
     )
 
 
-def _persist_system_config(payload: SystemConfigUpdate, current_user: User, db: Session) -> MessageResponse:
+@router.put("/system-config", response_model=MessageResponse)
+def put_system_config(
+    payload: SystemConfigUpdate,
+    current_user: User = Depends(require_role(["admin"])),
+    db: Session = Depends(get_db),
+):
+    """Updates validated runtime AI, GPS, and time-window system configurations (PUT)."""
     now = vn_now()
     for key in _REAL_RUNTIME_CONFIG_KEYS:
         val = getattr(payload, key)
@@ -427,16 +448,6 @@ def _persist_system_config(payload: SystemConfigUpdate, current_user: User, db: 
     db.commit()
     invalidate_runtime_config_cache()
     return MessageResponse(message="Đã lưu cấu hình hệ thống thành công.")
-
-
-@router.put("/system-config", response_model=MessageResponse)
-def put_system_config(
-    payload: SystemConfigUpdate,
-    current_user: User = Depends(require_role(["admin"])),
-    db: Session = Depends(get_db),
-):
-    """Updates validated runtime AI, GPS, and time-window system configurations (PUT)."""
-    return _persist_system_config(payload, current_user, db)
 
 
 @router.post("/system-config/home-banner")

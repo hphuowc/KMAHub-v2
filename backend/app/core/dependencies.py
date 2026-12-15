@@ -61,25 +61,11 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if is_jti_revoked(payload.get("jti"), db=db):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Phiên đăng nhập đã được đăng xuất. Vui lòng đăng nhập lại.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
     user_id = payload.get("sub")
     if not user_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Dữ liệu token không hợp lệ.",
-        )
-
-    user = db.query(User).filter(User.id == user_id, User.is_active == True).first()  # noqa: E712
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
         )
 
     token_ver = payload.get("tv")
@@ -97,6 +83,23 @@ def get_current_user(
             detail="Phiên đăng nhập không hợp lệ. Vui lòng đăng nhập lại.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    # Always check TokenDenylist directly (prevents slow-upload logout TOCTOU race)
+    jti = payload.get("jti")
+    if is_jti_revoked(jti, db=db):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Phiên đăng nhập đã được đăng xuất. Vui lòng đăng nhập lại.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    user = db.query(User).filter(User.id == user_id, User.is_active == True).first()  # noqa: E712
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+        )
+
     if parsed_token_ver != int(user.token_version or 1):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

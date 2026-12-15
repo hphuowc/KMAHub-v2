@@ -8,19 +8,21 @@ File: backend/app/routers/attendance.py
 import asyncio
 import math
 import secrets
-from datetime import timedelta
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 from starlette.concurrency import run_in_threadpool
 
 from ..core.config import settings
-from ..core.database import get_db
-from ..core.dependencies import get_current_user
-from ..core.time_utils import vn_now
+from ..core.database import SessionLocal, get_db
+from ..core.dependencies import get_current_user, security_scheme
+from ..core.security import decode_access_token
+from ..core.time_utils import VN_TZ, vn_now
 from ..models.models import (
     Event,
     EventRegistration,
@@ -229,6 +231,76 @@ def _assert_no_pending_makeup(
         )
 
 
+_HIGH_PRIORITY_WARNING_PREFIX = "[CẢNH BÁO NGHI VẤN - CẦN BTC KIỂM TRA] "
+_KIOSK_MIN_CAMPUS_RADIUS_METERS = 200
+_KIOSK_MAX_GPS_ACC_METERS = 250.0
+
+
+class AttendanceVerifyResult(AttendanceVerifyResponse):
+    retry_code: Optional[str] = None
+    nonce_expires_at_ms: Optional[int] = None
+
+
+def _build_actionable_retry_message(retry_code: Optional[str], challenge_dir: str) -> str:
+    """AC-07: Actionable Vietnamese RETRY guidance strictly free of numeric biometric/liveness/angle scores."""
+    dir_vn = "TRÁI" if (challenge_dir or "").upper() == "LEFT" else "PHẢI"
+    code = (retry_code or "GENERIC").upper()
+    if code == "WRONG_DIRECTION":
+        return (
+            f"Bạn vừa quay đầu ngược hướng yêu cầu. "
+            f"Hãy quay nhẹ đầu về phía vai {dir_vn} của bạn rồi chụp lại."
+        )
+    if code == "MULTIPLE_FACES":
+        return (
+            "Phát hiện nhiều hơn một khuôn mặt trong khung hình. "
+            "Vui lòng chỉ để một mình bạn trước camera rồi thử lại."
+        )
+    if code == "BLURRY":
+        return (
+            "Ảnh chụp bị mờ hoặc rung tay. "
+            "Hãy giữ chắc điện thoại, lau sạch ống kính và chụp lại."
+        )
+    if code == "TOO_DARK":
+        return (
+            "Khung hình quá tối, không đủ ánh sáng nhận diện khuôn mặt. "
+            "Hãy di chuyển tới nơi đủ sáng hơn hoặc tăng độ sáng màn hình rồi thử lại."
+        )
+    if code == "FACE_TOO_SMALL":
+        return (
+            "Khuôn mặt ở quá xa camera. "
+            "Hãy đưa điện thoại lại gần hơn sao cho khuôn mặt nằm gọn trong khung và thử lại."
+        )
+    if code == "TURN_MORE":
+        return (
+            f"Chưa ghi nhận chuyển động quay đầu sang {dir_vn} rõ rệt. "
+            f"Hãy giữ yên vai, quay nhẹ đầu về phía vai {dir_vn} rồi chụp lại."
+        )
+    if code == "NOT_FRONTAL":
+        return (
+            "Ảnh bước đầu chưa chính diện. "
+            "Hãy nhìn thẳng trực tiếp vào camera ở bước đầu trước khi quay đầu."
+        )
+    if code == "NO_FACE":
+        return (
+            "Không phát hiện thấy khuôn mặt trong khung hình. "
+            "Hãy đưa khuôn mặt vào giữa khung, đủ ánh sáng và thử lại."
+        )
+    if code == "GPS_OUT_OF_RANGE":
+        return (
+            "Vị trí GPS hiện nằm ngoài khu vực tổ chức sự kiện. "
+            "Hãy di chuyển vào đúng địa điểm, làm mới định vị GPS và thử lại."
+        )
+    if code == "GPS_INACCURATE":
+        return (
+            "Tín hiệu GPS chưa đạt độ chính xác yêu cầu. "
+            "Hãy bật định vị chính xác cao, đứng gần cửa sổ hoặc nơi thoáng rồi thử lại."
+        )
+    return (
+        f"Khuôn mặt hoặc thao tác quay đầu chưa đạt yêu cầu xác thực. "
+        f"Vui lòng giữ camera ổn định, đủ ánh sáng, nhìn thẳng rồi quay nhẹ sang {dir_vn} và thử lại."
+    )
+
+
 @router.get("/window-config")
 def get_attendance_window_config(
     current_user: User = Depends(get_current_user),
@@ -236,17 +308,26 @@ def get_attendance_window_config(
 ):
     """Returns active runtime timing rules (omits internal anti-cheat thresholds for students — SEC-07)."""
     cfg = get_runtime_config(db)
+    now_vn = vn_now()
+    server_time_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    max_gps_acc = float(cfg.get("max_gps_acc", 100.0))
+    kiosk_max_gps_acc = max(max_gps_acc, _KIOSK_MAX_GPS_ACC_METERS)
+    kiosk_campus_radius = max(float(settings.KIOSK_CAMPUS_GPS_RADIUS_METERS), float(_KIOSK_MIN_CAMPUS_RADIUS_METERS))
     base_payload = {
         "default_radius": cfg["default_radius"],
+        "max_gps_acc": max_gps_acc,
+        "kiosk_max_gps_acc": kiosk_max_gps_acc,
         "checkin_window_before": cfg["checkin_window_before"],
         "checkin_window_after": cfg["checkin_window_after"],
         "checkout_window_before": cfg["checkout_window_before"],
         "checkout_window_after": cfg["checkout_window_after"],
         "makeup_hours_after_end": cfg["makeup_hours_after_end"],
         "kiosk_qr_step_seconds": settings.KIOSK_QR_STEP_SECONDS,
-        "kiosk_campus_gps_radius_meters": settings.KIOSK_CAMPUS_GPS_RADIUS_METERS,
+        "kiosk_campus_gps_radius_meters": kiosk_campus_radius,
         "session_nonce_ttl_seconds": settings.SESSION_NONCE_TTL_SECONDS,
         "block_desktop_attendance": settings.BLOCK_DESKTOP_ATTENDANCE,
+        "server_time": now_vn.isoformat(),
+        "server_time_ms": server_time_ms,
     }
     if current_user.role in ("admin", "btc"):
         return {
@@ -303,7 +384,7 @@ def create_attendance_session(
             expected_event_id=event.id,
             secret=event.kiosk_secret,
             step_seconds=settings.KIOSK_QR_STEP_SECONDS,
-            grace_slots=1,
+            grace_slots=2,
         )
         if not ok_qr:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=qr_msg)
@@ -396,221 +477,105 @@ def create_attendance_session(
     )
 
 
-@router.post("/verify", response_model=AttendanceVerifyResponse)
-async def verify_attendance(
+def _verify_phase1_precheck(
+    *,
     request: Request,
-    event_id: str = Form(...),
-    check_type: str = Form(...),
-    user_latitude: float = Form(...),
-    user_longitude: float = Form(...),
-    gps_accuracy: Optional[float] = Form(None),
-    session_nonce: Optional[str] = Form(None),
-    face_image: Optional[UploadFile] = File(None),
-    face_image_2: Optional[UploadFile] = File(None),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
+    credentials: Optional[HTTPAuthorizationCredentials],
+    event_id: str,
+    raw_phase: str,
+    user_latitude: float,
+    user_longitude: float,
+    gps_accuracy: Optional[float],
+    cleaned_nonce: str,
+    has_both_frames: bool,
+    frame1_sha256: Optional[str],
+    frame2_sha256: Optional[str],
+) -> Dict[str, Any]:
     """
-    Core Attendance Verification (ATT-DEC-01..05, AC-01..08):
-    - Enforces per-user rate limit and mandatory one-time 25s `session_nonce` (both `kiosk_qr` & `gps_only`).
-    - Locks `attendance_challenges` FOR UPDATE when incrementing `attempt_count`.
-    - Computes SHA-256 & 64-bit dHash to block replayed selfies (AC-01).
-    - Evaluates GPS geofence + strict positive GPS accuracy (AC-02).
-    - Runs Real ONNX SCRFD + ArcFace + MiniFASNetV2 + Active 2-Frame Head-Turn Liveness (AC-08).
-    - Routes blatant fraud/spoofing/replay/far-GPS directly to INVALID without polluting BTC queue (AC-04).
-    - Omits numeric biometric score oracles from RETRY messages & audit logs (AC-07).
+    Phase 1 (Short-lived DB session closed BEFORE _FACE_AI_SEMAPHORE / ONNX):
+    - Authenticates user & enforces per-user rate limit.
+    - Verifies event, registration, live window, idempotency, and session_nonce.
+    - Does NOT increment `attempt_count` (so 503 overload burns 0 attempts).
+    - Evaluates GPS geofence (with indoor uncertainty allowance for kiosk_qr).
+    - Checks exact SHA-256 replay and loads 30-day/same-event perceptual hashes + reference embedding.
     """
-    _assert_mobile_client(request)
+    db = SessionLocal()
+    try:
+        current_user = get_current_user(request=request, credentials=credentials, db=db)
 
-    _ATT_VERIFY_LIMITER.consume(
-        current_user.id,
-        "Bạn gửi yêu cầu điểm danh quá nhiều lần liên tiếp. Vui lòng chờ một lát rồi thử lại.",
-    )
-
-    event = _assert_student_event_ready(db, event_id, current_user)
-    raw_phase = check_type.strip().upper()
-    if raw_phase not in ("CHECKIN", "MIDCHECK", "CHECKOUT"):
-        raise HTTPException(status_code=400, detail="Loại điểm danh phải là CHECKIN, MIDCHECK hoặc CHECKOUT.")
-
-    # SEC-M03: Validate finite GPS coordinates within Earth bounds before claiming attempt or running AI
-    if (
-        not math.isfinite(user_latitude)
-        or not math.isfinite(user_longitude)
-        or user_latitude < -90.0
-        or user_latitude > 90.0
-        or user_longitude < -180.0
-        or user_longitude > 180.0
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Tọa độ GPS gửi lên không hợp lệ (vĩ độ [-90, 90], kinh độ [-180, 180]).",
+        _ATT_VERIFY_LIMITER.consume(
+            current_user.id,
+            "Bạn gửi yêu cầu điểm danh quá nhiều lần liên tiếp. Vui lòng chờ một lát rồi thử lại.",
         )
 
-    mode = event.attendance_mode or "kiosk_qr"
-    now = vn_now()
-    cfg = get_runtime_config(db)
+        event = _assert_student_event_ready(db, event_id, current_user)
+        mode = event.attendance_mode or "kiosk_qr"
+        now = vn_now()
+        cfg = get_runtime_config(db)
 
-    # 1-2. Enforce live attendance window + idempotency + no pending makeup BEFORE saving files
-    phase = _assert_phase_open_and_unclaimed(db, event, current_user, raw_phase, cfg, now)
+        phase = _assert_phase_open_and_unclaimed(db, event, current_user, raw_phase, cfg, now)
 
-    # 3. Validate mandatory one-time session nonce (required for BOTH kiosk_qr and gps_only — SEC-AUD-05)
-    cleaned_nonce = (session_nonce or "").strip()
-    if not cleaned_nonce:
-        if mode == "kiosk_qr":
+        if not cleaned_nonce:
+            if mode == "kiosk_qr":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Sự kiện áp dụng Kiosk QR: vui lòng quét mã QR xoay vòng trên màn hình hội trường trước khi chụp khuôn mặt.",
+                )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Sự kiện áp dụng Kiosk QR: vui lòng quét mã QR xoay vòng trên màn hình hội trường trước khi chụp khuôn mặt.",
+                detail="Thiếu phiên xác thực (session_nonce). Vui lòng bấm bắt đầu phiên điểm danh trước khi chụp khuôn mặt.",
             )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Thiếu phiên xác thực (session_nonce). Vui lòng bấm bắt đầu phiên điểm danh trước khi chụp khuôn mặt.",
-        )
 
-    challenge = (
-        db.query(AttendanceChallenge)
-        .filter(
-            AttendanceChallenge.nonce == cleaned_nonce,
-            AttendanceChallenge.user_id == current_user.id,
-            AttendanceChallenge.event_id == event.id,
-        )
-        .first()
-    )
-    if not challenge:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Phiên xác thực (session nonce) không tồn tại hoặc không thuộc tài khoản này.",
-        )
-    if challenge.consumed_at is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Phiên xác thực này đã được sử dụng. Vui lòng tạo phiên mới.",
-        )
-    if challenge.expires_at < now:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Phiên xác thực 25 giây đã hết hạn. Vui lòng bắt đầu lại phiên điểm danh.",
-        )
-    if challenge.check_type != phase:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Loại điểm danh không khớp với phiên xác thực đã cấp.",
-        )
-    if mode == "kiosk_qr" and not challenge.qr_verified:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Phiên xác thực chưa hoàn tất bước quét Kiosk QR.",
-        )
-
-    if int(challenge.attempt_count or 0) >= 3:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Phiên xác thực đã hết lượt thử, hết hạn hoặc đã được sử dụng. Vui lòng tạo phiên mới.",
-        )
-
-    # 4. Read & validate both uploaded frames in memory BEFORE burning attempt_count
-    if face_image is None or not face_image.filename or face_image_2 is None or not face_image_2.filename:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Vui lòng chụp đầy đủ 2 ảnh xác thực (ảnh chính diện và ảnh quay đầu Liveness).",
-        )
-    frame1_bytes, frame1_name = await read_and_validate_uploaded_image(face_image)
-    frame2_bytes, frame2_name = await read_and_validate_uploaded_image(face_image_2)
-
-    # AC-08: Lock AttendanceChallenge row FOR UPDATE with populate_existing() to bypass identity-map cache
-    locked_challenge = (
-        db.query(AttendanceChallenge)
-        .filter(
-            AttendanceChallenge.nonce == cleaned_nonce,
-            AttendanceChallenge.user_id == current_user.id,
-            AttendanceChallenge.event_id == event.id,
-            AttendanceChallenge.check_type == phase,
-        )
-        .populate_existing()
-        .with_for_update()
-        .first()
-    )
-    if (
-        not locked_challenge
-        or locked_challenge.consumed_at is not None
-        or locked_challenge.expires_at < now
-        or int(locked_challenge.attempt_count or 0) >= 3
-    ):
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Phiên xác thực đã hết lượt thử, hết hạn hoặc đã được sử dụng. Vui lòng tạo phiên mới.",
-        )
-    locked_challenge.attempt_count = int(locked_challenge.attempt_count or 0) + 1
-    attempt_num = max(1, min(3, int(locked_challenge.attempt_count)))
-    challenge_dir = locked_challenge.direction
-    db.commit()
-
-    # AC-01: Compute SHA-256 & 64-bit dHash for replay detection before running ONNX
-    frame1_sha256, frame1_phash = await run_in_threadpool(compute_image_hashes, frame1_bytes)
-    frame2_sha256, frame2_phash = await run_in_threadpool(compute_image_hashes, frame2_bytes)
-
-    is_replay = (frame1_sha256 == frame2_sha256)
-    submitted_shas = [s for s in {frame1_sha256, frame2_sha256} if s]
-    if not is_replay and submitted_shas:
-        exact_sha_hit = (
-            db.query(Attendance.id)
+        challenge = (
+            db.query(AttendanceChallenge)
             .filter(
-                Attendance.user_id == current_user.id,
-                or_(
-                    Attendance.frame1_sha256.in_(submitted_shas),
-                    Attendance.frame2_sha256.in_(submitted_shas),
-                ),
+                AttendanceChallenge.nonce == cleaned_nonce,
+                AttendanceChallenge.user_id == current_user.id,
+                AttendanceChallenge.event_id == event.id,
             )
             .first()
         )
-        if exact_sha_hit is not None:
-            is_replay = True
-
-    submitted_phashes = [p for p in (frame1_phash, frame2_phash) if p]
-    if not is_replay and submitted_phashes:
-        prior_phashes = (
-            db.query(Attendance.frame1_phash, Attendance.frame2_phash)
-            .filter(
-                Attendance.user_id == current_user.id,
-                or_(
-                    Attendance.frame1_phash.isnot(None),
-                    Attendance.frame2_phash.isnot(None),
-                ),
+        if not challenge:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Phiên xác thực (session nonce) không tồn tại hoặc không thuộc tài khoản này.",
             )
-            .all()
-        )
-        for prior_phash1, prior_phash2 in prior_phashes:
-            for sub_ph in submitted_phashes:
-                if (prior_phash1 and hamming_distance_hex(sub_ph, prior_phash1) <= 6) or (
-                    prior_phash2 and hamming_distance_hex(sub_ph, prior_phash2) <= 6
-                ):
-                    is_replay = True
-                    break
-            if is_replay:
-                break
+        if challenge.consumed_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Phiên xác thực này đã được sử dụng. Vui lòng tạo phiên mới.",
+            )
+        if challenge.expires_at < now:
+            ttl_sec = max(15, int(settings.SESSION_NONCE_TTL_SECONDS))
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Phiên xác thực {ttl_sec} giây đã hết hạn. Vui lòng bắt đầu lại phiên điểm danh.",
+            )
+        if challenge.check_type != phase:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Loại điểm danh không khớp với phiên xác thực đã cấp.",
+            )
+        if mode == "kiosk_qr" and not challenge.qr_verified:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Phiên xác thực chưa hoàn tất bước quét Kiosk QR.",
+            )
+        prior_attempt_count = int(challenge.attempt_count or 0)
+        if prior_attempt_count >= 3:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Phiên xác thực đã hết lượt thử, hết hạn hoặc đã được sử dụng. Vui lòng tạo phiên mới.",
+            )
 
-    # 5. Save validated Frame 1 & Frame 2 safely under protected `/api/media/attendance/`
-    captured_url = None
-    frame2_url = None
-    try:
-        captured_url, _ = await run_in_threadpool(save_image_bytes, frame1_bytes, frame1_name, "attendance")
-        frame2_url, _ = await run_in_threadpool(save_image_bytes, frame2_bytes, frame2_name, "attendance")
+        if not has_both_frames:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Vui lòng chụp đầy đủ 2 ảnh xác thực (ảnh chính diện và ảnh quay đầu Liveness).",
+            )
 
-        # 5. GPS Geofencing + Accuracy check (AC-02: require strictly positive gps_accuracy > 0)
+        # GPS Geofencing + Accuracy evaluation
         base_radius = int(event.radius_meters or cfg["default_radius"])
-        allowed_radius = (
-            max(base_radius, int(settings.KIOSK_CAMPUS_GPS_RADIUS_METERS))
-            if mode == "kiosk_qr"
-            else base_radius
-        )
-        gps_in_radius, distance_meters = is_within_geofence(
-            user_lat=user_latitude,
-            user_lon=user_longitude,
-            event_lat=float(event.latitude),
-            event_lon=float(event.longitude),
-            allowed_radius_meters=allowed_radius,
-        )
-        max_acc = float(cfg["max_gps_acc"])
         valid_acc_value = (
             gps_accuracy is not None
             and math.isfinite(gps_accuracy)
@@ -619,94 +584,261 @@ async def verify_attendance(
         stored_gps_accuracy = (
             min(round(float(gps_accuracy), 2), 999999.99) if valid_acc_value else None
         )
+
+        if mode == "kiosk_qr":
+            allowed_radius = max(
+                base_radius,
+                int(settings.KIOSK_CAMPUS_GPS_RADIUS_METERS),
+                _KIOSK_MIN_CAMPUS_RADIUS_METERS,
+            )
+            max_acc = max(float(cfg["max_gps_acc"]), _KIOSK_MAX_GPS_ACC_METERS)
+            gps_in_radius, distance_meters = is_within_geofence(
+                user_lat=user_latitude,
+                user_lon=user_longitude,
+                event_lat=float(event.latitude),
+                event_lon=float(event.longitude),
+                allowed_radius_meters=allowed_radius,
+                gps_accuracy=(float(gps_accuracy) if valid_acc_value else None),
+                max_accuracy_allowance=80.0,
+            )
+        else:
+            allowed_radius = base_radius
+            max_acc = float(cfg["max_gps_acc"])
+            gps_in_radius, distance_meters = is_within_geofence(
+                user_lat=user_latitude,
+                user_lon=user_longitude,
+                event_lat=float(event.latitude),
+                event_lon=float(event.longitude),
+                allowed_radius_meters=allowed_radius,
+                gps_accuracy=None,
+                max_accuracy_allowance=0.0,
+            )
+
         acc_ok = bool(valid_acc_value and float(gps_accuracy) <= max_acc)
         gps_valid = bool(gps_in_radius and acc_ok)
 
-        # 6. Real ONNX Face AI + MiniFASNetV2 + Active 2-Frame Liveness (non-blocking threadpool)
+        # Deterministic exact SHA-256 replay check (AC-01)
+        is_exact_sha_replay = bool(frame1_sha256 and frame2_sha256 and frame1_sha256 == frame2_sha256)
+        submitted_shas = [s for s in {frame1_sha256, frame2_sha256} if s]
+        if not is_exact_sha_replay and submitted_shas:
+            exact_sha_hit = (
+                db.query(Attendance.id)
+                .filter(
+                    Attendance.user_id == current_user.id,
+                    or_(
+                        Attendance.frame1_sha256.in_(submitted_shas),
+                        Attendance.frame2_sha256.in_(submitted_shas),
+                    ),
+                )
+                .first()
+            )
+            if exact_sha_hit is not None:
+                is_exact_sha_replay = True
+
+        # Load bounded 30-day (or same-event) perceptual dHash history for aligned-face comparison
+        cutoff_30d = now - timedelta(days=30)
+        prior_phashes = [
+            (row[0], row[1])
+            for row in db.query(Attendance.frame1_phash, Attendance.frame2_phash)
+            .filter(
+                Attendance.user_id == current_user.id,
+                or_(
+                    Attendance.checked_at >= cutoff_30d,
+                    Attendance.event_id == event.id,
+                ),
+                or_(
+                    Attendance.frame1_phash.isnot(None),
+                    Attendance.frame2_phash.isnot(None),
+                ),
+            )
+            .all()
+        ]
+
         fp = current_user.face_profile
         has_registered_profile = fp is not None
-        saved_encoding = (fp.face_encoding if fp and fp.face_encoding else current_user.face_encoding)
+        raw_saved_enc = fp.face_encoding if (fp and fp.face_encoding) else current_user.face_encoding
+        saved_encoding = list(raw_saved_enc) if isinstance(raw_saved_enc, list) else None
         ref_image_url = fp.image_url if fp else None
 
-        if is_replay:
-            outcome = None
-        else:
-            sem_acquired = False
-            try:
-                await asyncio.wait_for(_FACE_AI_SEMAPHORE.acquire(), timeout=15.0)
-                sem_acquired = True
-            except asyncio.TimeoutError:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Hệ thống nhận diện khuôn mặt đang bận xử lý nhiều yêu cầu. Vui lòng thử lại sau vài giây.",
-                )
-            try:
-                outcome = await run_in_threadpool(
-                    verify_attendance_faces_onnx,
-                    user_id=current_user.id,
-                    has_registered_profile=has_registered_profile,
-                    reference_image_url=ref_image_url,
-                    user_saved_encoding=saved_encoding,
-                    frame1_url=captured_url,
-                    frame2_url=frame2_url,
-                    challenge_direction=challenge_dir,
-                    min_match_percent=float(cfg["face_threshold_percent"]),
-                    attempt_number=attempt_num,
-                    max_attempts=3,
-                    allow_demo_auto_pass=settings.ALLOW_DEMO_FACE_AUTO_PASS,
-                )
-            finally:
-                if sem_acquired:
-                    _FACE_AI_SEMAPHORE.release()
+        return {
+            "user_id": current_user.id,
+            "event_id": event.id,
+            "event_title": event.title,
+            "mode": mode,
+            "phase": phase,
+            "challenge_dir": challenge.direction,
+            "qr_verified": bool(challenge.qr_verified),
+            "prior_attempt_count": prior_attempt_count,
+            "face_threshold_percent": float(cfg["face_threshold_percent"]),
+            "allowed_radius": allowed_radius,
+            "max_acc": max_acc,
+            "gps_in_radius": gps_in_radius,
+            "distance_meters": distance_meters,
+            "valid_acc_value": valid_acc_value,
+            "stored_gps_accuracy": stored_gps_accuracy,
+            "acc_ok": acc_ok,
+            "gps_valid": gps_valid,
+            "is_exact_sha_replay": is_exact_sha_replay,
+            "prior_phashes": prior_phashes,
+            "has_registered_profile": has_registered_profile,
+            "saved_encoding": saved_encoding,
+            "ref_image_url": ref_image_url,
+        }
+    finally:
+        db.close()
 
-        # Zone 2 (RETRY): Return immediately on attempts 1..2 without polluting DB or BTC queue
-        # (AC-01 / AC-04: never retry on replay detection; AC-07: no numeric score oracle in message/audit_logs)
-        gps_retry = (not is_replay) and (not gps_valid) and outcome is not None and outcome.action == "VALID" and attempt_num < 3
-        if (not is_replay) and outcome is not None and (outcome.action == "RETRY" or gps_retry):
-            if captured_url:
-                delete_uploaded_file(captured_url)
-                captured_url = None
-            if frame2_url:
-                delete_uploaded_file(frame2_url)
-                frame2_url = None
-            remaining = max(0, 3 - attempt_num)
-            if gps_retry:
-                if not gps_in_radius:
-                    retry_reason = (
-                        "Vị trí GPS hiện nằm ngoài khu vực tổ chức sự kiện. "
-                        "Hãy di chuyển vào đúng địa điểm và làm mới định vị GPS."
-                    )
-                elif not valid_acc_value:
-                    retry_reason = (
-                        "Thiết bị chưa cung cấp độ chính xác GPS hợp lệ. "
-                        "Hãy bật định vị chính xác cao và thử lại."
-                    )
-                else:
-                    retry_reason = (
-                        "Tín hiệu GPS hiện có sai số quá cao. "
-                        "Hãy đứng gần cửa sổ hoặc khu vực thoáng rồi làm mới GPS và thử lại."
-                    )
-            elif not gps_valid:
-                retry_reason = (
-                    "Vị trí GPS hoặc xác thực khuôn mặt/quay đầu chưa đạt yêu cầu. "
-                    "Vui lòng kiểm tra định vị, giữ camera ổn định, đủ ánh sáng và thử lại."
-                )
+
+def _verify_phase3_commit(
+    *,
+    ctx: Dict[str, Any],
+    cleaned_nonce: str,
+    user_latitude: float,
+    user_longitude: float,
+    gps_accuracy: Optional[float],
+    frame1_bytes: bytes,
+    frame1_name: str,
+    frame2_bytes: bytes,
+    frame2_name: str,
+    frame1_sha256: str,
+    frame2_sha256: str,
+    effective_phash1: Optional[str],
+    effective_phash2: Optional[str],
+    outcome: Any,
+    is_phash_replay: bool,
+    gps_fast_fail_retry: bool,
+) -> AttendanceVerifyResult:
+    """
+    Phase 3 (Short-lived atomic DB commit after ONNX finishes):
+    - Locks AttendanceChallenge FOR UPDATE & re-verifies Event with_for_update(read=True).
+    - Refreshes `now = vn_now()` and increments `attempt_count += 1`.
+    - On RETRY: extends `expires_at` by +15s (capped at 90s from creation), writes ZERO files to disk,
+      and returns non-numeric `retry_code` + actionable Vietnamese guidance (AC-07).
+    - On FINAL commit: saves sanitized JPEGs to disk (preserving evidence for VALID, PENDING_REVIEW,
+      and INVALID), atomically consumes nonce, writes Attendance/Notification/AuditLog, and commits.
+    """
+    db = SessionLocal()
+    captured_url: Optional[str] = None
+    frame2_url: Optional[str] = None
+    try:
+        user_id = ctx["user_id"]
+        event_id = ctx["event_id"]
+        phase = ctx["phase"]
+        mode = ctx["mode"]
+        challenge_dir = ctx["challenge_dir"]
+        qr_verified = bool(ctx["qr_verified"])
+        allowed_radius = int(ctx["allowed_radius"])
+        max_acc = float(ctx["max_acc"])
+        gps_in_radius = bool(ctx["gps_in_radius"])
+        distance_meters = float(ctx["distance_meters"])
+        valid_acc_value = bool(ctx["valid_acc_value"])
+        stored_gps_accuracy = ctx["stored_gps_accuracy"]
+        acc_ok = bool(ctx["acc_ok"])
+        gps_valid = bool(ctx["gps_valid"])
+        is_exact_sha_replay = bool(ctx["is_exact_sha_replay"])
+        has_registered_profile = bool(ctx["has_registered_profile"])
+
+        current_user = db.query(User).filter(User.id == user_id, User.is_active == True).first()  # noqa: E712
+        if not current_user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+            )
+
+        # Global lock order: Event (shared) -> AttendanceChallenge / EventRegistration -> Attendance -> MakeupRequest
+        fresh_ev = (
+            db.query(Event.id, Event.title, Event.status, Event.moderation_status, Event.midcheck_enabled)
+            .filter(Event.id == event_id)
+            .with_for_update(read=True)
+            .first()
+        )
+        if not fresh_ev or fresh_ev.moderation_status == "locked" or fresh_ev.status == "cancelled":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Sự kiện hiện đang bị khóa hoặc đã hủy.",
+            )
+        event_title = fresh_ev.title
+
+        now = vn_now()
+        locked_challenge = (
+            db.query(AttendanceChallenge)
+            .filter(
+                AttendanceChallenge.nonce == cleaned_nonce,
+                AttendanceChallenge.user_id == user_id,
+                AttendanceChallenge.event_id == event_id,
+                AttendanceChallenge.check_type == phase,
+            )
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if (
+            not locked_challenge
+            or locked_challenge.consumed_at is not None
+            or (locked_challenge.expires_at + timedelta(seconds=15)) < now
+            or int(locked_challenge.attempt_count or 0) >= 3
+        ):
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Phiên xác thực đã hết lượt thử, hết hạn hoặc đã được sử dụng. Vui lòng tạo phiên mới.",
+            )
+
+        locked_challenge.attempt_count = int(locked_challenge.attempt_count or 0) + 1
+        attempt_num = max(1, min(3, int(locked_challenge.attempt_count)))
+
+        fas_score = getattr(outcome, "fas_score", None) if outcome is not None else None
+        is_strong_spoof = bool(fas_score is not None and fas_score < PASSIVE_STRONG_SPOOF_THRESHOLD)
+
+        # Determine if this attempt qualifies for RETRY (attempts 1..2 only):
+        # - NEVER retry on exact SHA replay, perceptual replay, or strong passive spoof (preserve evidence!)
+        # - In kiosk_qr mode, NEVER force a selfie retake when Face AI is VALID/PENDING_REVIEW and only indoor GPS failed
+        # - When has_registered_profile is False, NEVER trap student in a gps_retry loop
+        outcome_action = getattr(outcome, "action", None) if outcome is not None else None
+        is_gps_only_retry = bool(
+            (not is_exact_sha_replay)
+            and (not is_phash_replay)
+            and (not is_strong_spoof)
+            and mode != "kiosk_qr"
+            and has_registered_profile
+            and (not gps_valid)
+            and attempt_num < 3
+            and (gps_fast_fail_retry or outcome_action in ("VALID", "RETRY"))
+        )
+        is_face_retry = bool(
+            (not is_exact_sha_replay)
+            and (not is_phash_replay)
+            and (not is_strong_spoof)
+            and outcome is not None
+            and outcome_action == "RETRY"
+            and attempt_num < 3
+        )
+
+        if is_face_retry or is_gps_only_retry:
+            # Extend challenge.expires_at by +15s (capped at 90s from creation)
+            max_expiry = locked_challenge.created_at + timedelta(seconds=90)
+            extended_expiry = min(locked_challenge.expires_at + timedelta(seconds=15), max_expiry)
+            if extended_expiry > locked_challenge.expires_at:
+                locked_challenge.expires_at = extended_expiry
+            nonce_expires_at_ms = int(locked_challenge.expires_at.replace(tzinfo=VN_TZ).timestamp() * 1000)
+
+            if is_gps_only_retry and (gps_fast_fail_retry or outcome_action == "VALID"):
+                retry_code = "GPS_OUT_OF_RANGE" if not gps_in_radius else "GPS_INACCURATE"
             else:
-                retry_reason = (
-                    "Khuôn mặt hoặc thao tác quay đầu chưa đạt yêu cầu xác thực. "
-                    "Vui lòng giữ camera ổn định, đủ ánh sáng, nhìn thẳng rồi quay nhẹ đúng hướng yêu cầu và thử lại."
-                )
+                retry_code = getattr(outcome, "retry_code", None) or "GENERIC"
+
+            retry_reason = _build_actionable_retry_message(retry_code, challenge_dir)
+            remaining = max(0, 3 - attempt_num)
 
             record_audit_log(
                 db,
                 current_user,
                 action=f"Điểm danh {phase} chưa đạt (Thử lại)",
-                target=event.title,
-                detail=f"Lần {attempt_num}/3 | {retry_reason}",
-                event_id=event.id,
+                target=event_title,
+                detail=f"Lần {attempt_num}/3 | Mã: {retry_code} | {retry_reason}",
+                event_id=event_id,
             )
             db.commit()
-            return AttendanceVerifyResponse(
+            return AttendanceVerifyResult(
                 success=False,
                 action="RETRY",
                 is_valid=False,
@@ -719,8 +851,8 @@ async def verify_attendance(
                 gps_accuracy=stored_gps_accuracy,
                 face_match_percent=None,  # SEC-L01 / AC-07: omit biometric score oracle on RETRY
                 raw_cosine=None,  # SEC-AUD-04 / AC-07: omit raw cosine oracle on RETRY
-                face_valid=outcome.face_valid,
-                liveness_passed=outcome.liveness_passed,
+                face_valid=bool(getattr(outcome, "face_valid", False)) if outcome is not None else False,
+                liveness_passed=bool(getattr(outcome, "liveness_passed", False)) if outcome is not None else False,
                 liveness_score=None,  # SEC-L01 / AC-07: omit liveness score oracle on RETRY
                 liveness_challenge=challenge_dir,
                 verification_mode=mode,
@@ -728,10 +860,18 @@ async def verify_attendance(
                 checked_at=now,
                 captured_image_url=None,
                 frame2_image_url=None,
+                retry_code=retry_code,
+                nonce_expires_at_ms=nonce_expires_at_ms,
             )
 
-        # Final Commit: VALID, INVALID (AC-04 hard reject), or PENDING_REVIEW (borderline)
-        if is_replay:
+        # Final Commit: Save sanitized JPEGs to disk ONLY on final commit (preserving forensic evidence)
+        captured_url, _ = save_image_bytes(frame1_bytes, frame1_name, "attendance")
+        frame2_url, _ = save_image_bytes(frame2_bytes, frame2_name, "attendance")
+
+        is_indoor_gps_jump = bool(mode == "kiosk_qr" and qr_verified and not gps_valid and distance_meters > allowed_radius * 2)
+        is_gps_only_far = bool(mode != "kiosk_qr" and not gps_valid and distance_meters > allowed_radius * 2)
+
+        if is_exact_sha_replay:
             is_valid = False
             is_hard_invalid = True
             face_valid_final = False
@@ -740,29 +880,43 @@ async def verify_attendance(
             raw_cos_final = None
             liveness_score_final = None
             note_parts = ["Phát hiện sử dụng lại ảnh xác thực đã dùng trước đó (từ chối tự động chống phát lại)"]
+            high_priority_warning = False
         else:
-            assert outcome is not None
-            is_valid = bool(gps_valid and outcome.action == "VALID" and outcome.face_valid and outcome.liveness_passed)
-            face_valid_final = outcome.face_valid
-            liveness_passed_final = outcome.liveness_passed
-            match_pct_final = outcome.match_percent
-            raw_cos_final = outcome.raw_cosine
-            liveness_score_final = outcome.liveness_score
+            face_valid_final = bool(getattr(outcome, "face_valid", False)) if outcome is not None else False
+            liveness_passed_final = bool(getattr(outcome, "liveness_passed", False)) if outcome is not None else False
+            match_pct_final = getattr(outcome, "match_percent", None) if outcome is not None else None
+            raw_cos_final = getattr(outcome, "raw_cosine", None) if outcome is not None else None
+            liveness_score_final = getattr(outcome, "liveness_score", None) if outcome is not None else None
 
-            # AC-04 / SEC-02: Hard INVALID rejection whenever a non-valid submission reaches Final Commit
-            # (never allow far-GPS, strong passive spoof, or <25% stranger face into BTC PENDING_REVIEW on any attempt)
-            is_hard_invalid = (not is_valid) and (
-                (not gps_valid and distance_meters > allowed_radius * 2)
-                or (outcome.fas_score is not None and outcome.fas_score < PASSIVE_STRONG_SPOOF_THRESHOLD)
+            is_valid = bool(
+                gps_valid
+                and not is_phash_replay
+                and not is_strong_spoof
+                and outcome is not None
+                and outcome_action == "VALID"
+                and face_valid_final
+                and liveness_passed_final
+            )
+            # Reserve hard permanent INVALID strictly for deterministic fraud (exact SHA replay above)
+            # or unverified gps_only extreme far-distance (>2x radius without QR verification).
+            # Noisy signals (MiniFASNetV2 < 0.28, indoor GPS jump with qr_verified=True, low match,
+            # perceptual dHash similarity) route to PENDING_REVIEW with high-priority BTC warning!
+            is_hard_invalid = (not is_valid) and is_gps_only_far
+
+            high_priority_warning = (not is_valid) and (not is_hard_invalid) and (
+                is_strong_spoof
+                or is_indoor_gps_jump
+                or is_phash_replay
                 or (
                     has_registered_profile
-                    and outcome.raw_cosine is not None
-                    and outcome.match_percent is not None
-                    and outcome.match_percent < 25.0
+                    and match_pct_final is not None
+                    and float(match_pct_final) < 25.0
                 )
             )
 
             note_parts = []
+            if is_phash_replay:
+                note_parts.append("Ảnh khuôn mặt rất giống ảnh đã nộp gần đây (nghi vấn phát lại)")
             if not gps_in_radius:
                 note_parts.append(f"Vị trí ngoài bán kính ({distance_meters}m > {allowed_radius}m)")
             elif not valid_acc_value:
@@ -770,26 +924,32 @@ async def verify_attendance(
             elif not acc_ok:
                 note_parts.append(f"Sai số GPS cao (±{round(float(gps_accuracy), 1)}m > {int(max_acc)}m)")
 
-            if not (outcome.face_valid and outcome.liveness_passed):
-                note_parts.append(outcome.reason)
+            if outcome is None:
+                if not note_parts:
+                    note_parts.append("Chưa hoàn tất xác thực khuôn mặt do vị trí GPS không hợp lệ")
+            elif not (face_valid_final and liveness_passed_final):
+                note_parts.append(getattr(outcome, "reason", "Cần BTC đối chiếu thủ công"))
             elif is_valid:
                 mode_tag = "Kiosk QR + GPS" if mode == "kiosk_qr" else "GPS"
                 note_parts.append(
-                    f"Hợp lệ ({mode_tag} {distance_meters}m, Face AI {outcome.match_percent}%, Liveness đạt)"
+                    f"Hợp lệ ({mode_tag} {distance_meters}m, Face AI {match_pct_final}%, Liveness đạt)"
                 )
             else:
-                note_parts.append(outcome.reason)
+                note_parts.append(getattr(outcome, "reason", "Cần BTC đối chiếu thủ công"))
 
         validation_status = "VALID" if is_valid else ("INVALID" if is_hard_invalid else "PENDING_REVIEW")
-        note_str = "; ".join(note_parts)[:255]
+        raw_note = "; ".join(p for p in note_parts if p)
+        if high_priority_warning:
+            raw_note = f"{_HIGH_PRIORITY_WARNING_PREFIX}{raw_note}"
+        note_str = raw_note[:255]
         clean_note = note_str.rstrip(".")
 
-        # SEC-AUD-03: Lock student's EventRegistration row & atomically consume session nonce
+        # Lock student's EventRegistration row & atomically consume session nonce
         locked_reg = (
             db.query(EventRegistration)
             .filter(
-                EventRegistration.event_id == event.id,
-                EventRegistration.user_id == current_user.id,
+                EventRegistration.event_id == event_id,
+                EventRegistration.user_id == user_id,
                 EventRegistration.status == "registered",
             )
             .with_for_update()
@@ -803,8 +963,8 @@ async def verify_attendance(
         dup_phase = (
             db.query(Attendance.id)
             .filter(
-                Attendance.event_id == event.id,
-                Attendance.user_id == current_user.id,
+                Attendance.event_id == event_id,
+                Attendance.user_id == user_id,
                 Attendance.check_type == phase,
                 Attendance.validation_status.in_(["VALID", "MANUAL_APPROVED", "PENDING_REVIEW", "REJECTED", "INVALID"]),
             )
@@ -817,25 +977,19 @@ async def verify_attendance(
                 detail=f"Lượt {phase} của bạn đã được ghi nhận trước đó.",
             )
 
-        _assert_no_pending_makeup(db, event, current_user.id, phase, for_update=True)
-
-        consumed_rows = (
-            db.query(AttendanceChallenge)
-            .filter(
-                AttendanceChallenge.nonce == cleaned_nonce,
-                AttendanceChallenge.consumed_at.is_(None),
-            )
-            .update({AttendanceChallenge.consumed_at: now}, synchronize_session=False)
+        _assert_no_pending_makeup(
+            db,
+            Event(id=event_id, midcheck_enabled=bool(fresh_ev.midcheck_enabled)),
+            user_id,
+            phase,
+            for_update=True,
         )
-        if consumed_rows != 1:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Phiên xác thực này đã được hoàn tất bởi một yêu cầu đồng thời khác.",
-            )
+
+        locked_challenge.consumed_at = now
 
         record = Attendance(
-            event_id=event.id,
-            user_id=current_user.id,
+            event_id=event_id,
+            user_id=user_id,
             check_type=phase,
             checked_at=now,
             user_latitude=user_latitude,
@@ -849,9 +1003,9 @@ async def verify_attendance(
             captured_image_url=captured_url,
             frame2_image_url=frame2_url,
             frame1_sha256=frame1_sha256,
-            frame1_phash=frame1_phash,
+            frame1_phash=effective_phash1,
             frame2_sha256=frame2_sha256,
-            frame2_phash=frame2_phash,
+            frame2_phash=effective_phash2,
             liveness_passed=liveness_passed_final,
             liveness_score=liveness_score_final,
             liveness_challenge=challenge_dir,
@@ -873,10 +1027,11 @@ async def verify_attendance(
         audit_tag = "Hợp lệ" if is_valid else ("Không hợp lệ" if is_hard_invalid else "Chờ BTC duyệt")
         db.add(
             Notification(
-                user_id=current_user.id,
+                user_id=user_id,
+                event_id=event_id,
                 target_role="student",
                 title=notif_title,
-                content=f"Sự kiện \"{event.title}\": {clean_note}.",
+                content=f"Sự kiện \"{event_title}\": {clean_note}.",
                 type=notif_type,
                 link="/student/history",
                 created_at=now,
@@ -886,9 +1041,9 @@ async def verify_attendance(
             db,
             current_user,
             action=f"Điểm danh {phase_vn} ({audit_tag})",
-            target=event.title,
+            target=event_title,
             detail=note_str,
-            event_id=event.id,
+            event_id=event_id,
         )
         db.commit()
         db.refresh(record)
@@ -900,7 +1055,7 @@ async def verify_attendance(
             delete_uploaded_file(frame2_url)
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Lượt {phase} của bạn đã được ghi nhận trước đó.",
+            detail=f"Lượt {ctx['phase']} của bạn đã được ghi nhận trước đó.",
         )
     except Exception:
         db.rollback()
@@ -909,17 +1064,19 @@ async def verify_attendance(
         if frame2_url:
             delete_uploaded_file(frame2_url)
         raise
+    finally:
+        db.close()
 
     if is_valid:
         msg = f"Xác nhận {phase_vn} thành công!"
-    elif is_replay:
+    elif is_exact_sha_replay:
         msg = f"Lượt {phase_vn} bị từ chối tự động: phát hiện ảnh xác thực trùng lặp với ảnh đã sử dụng trước đó."
     elif is_hard_invalid:
         msg = f"Lượt {phase_vn} bị từ chối tự động do không đạt tiêu chuẩn chống gian lận."
     else:
         msg = f"Đã ghi nhận {phase_vn} ở trạng thái chờ BTC đối chiếu: {clean_note}."
 
-    return AttendanceVerifyResponse(
+    return AttendanceVerifyResult(
         success=not is_hard_invalid,
         action=validation_status,
         is_valid=is_valid,
@@ -941,6 +1098,185 @@ async def verify_attendance(
         checked_at=record.checked_at,
         captured_image_url=captured_url,
         frame2_image_url=frame2_url,
+        retry_code=None,
+        nonce_expires_at_ms=None,
+    )
+
+
+@router.post("/verify", response_model=AttendanceVerifyResult)
+async def verify_attendance(
+    request: Request,
+    event_id: str = Form(...),
+    check_type: str = Form(...),
+    user_latitude: float = Form(...),
+    user_longitude: float = Form(...),
+    gps_accuracy: Optional[float] = Form(None),
+    session_nonce: Optional[str] = Form(None),
+    face_image: Optional[UploadFile] = File(None),
+    face_image_2: Optional[UploadFile] = File(None),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
+):
+    """
+    3-Phase Pool-Free Attendance Verification (ATT-DEC-01..05, AC-01..08):
+    - Phase 1 (short DB session in threadpool): auth, event/reg/phase/nonce validation, GPS check,
+      exact SHA-256 replay check, load reference embedding & 30-day dHash history, CLOSE DB!
+      Zero attempt_count increments in Phase 1.
+    - Phase 2 (zero DB connections held): acquire `_FACE_AI_SEMAPHORE` (15s timeout -> 503 with
+      0 attempts burned!) and run ONNX inference directly on validated in-memory bytes.
+    - Phase 3 (short atomic DB commit in threadpool): fresh SessionLocal(), lock Event & Challenge,
+      increment attempt_count, extend nonce (+15s capped 90s) on RETRY without disk writes,
+      or save sanitized JPEGs and commit FINAL verdict (VALID / PENDING_REVIEW / INVALID).
+    """
+    if not credentials or not decode_access_token(credentials.credentials):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Yêu cầu đăng nhập hoặc phiên làm việc đã hết hạn.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    _assert_mobile_client(request)
+
+    raw_phase = check_type.strip().upper()
+    if raw_phase not in ("CHECKIN", "MIDCHECK", "CHECKOUT"):
+        raise HTTPException(status_code=400, detail="Loại điểm danh phải là CHECKIN, MIDCHECK hoặc CHECKOUT.")
+
+    # SEC-M03: Validate finite GPS coordinates within Earth bounds before claiming attempt or running AI
+    if (
+        not math.isfinite(user_latitude)
+        or not math.isfinite(user_longitude)
+        or user_latitude < -90.0
+        or user_latitude > 90.0
+        or user_longitude < -180.0
+        or user_longitude > 180.0
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tọa độ GPS gửi lên không hợp lệ (vĩ độ [-90, 90], kinh độ [-180, 180]).",
+        )
+
+    has_both_frames = bool(
+        face_image is not None
+        and face_image.filename
+        and face_image_2 is not None
+        and face_image_2.filename
+    )
+    frame1_bytes: Optional[bytes] = None
+    frame1_name = "frame1.jpg"
+    frame2_bytes: Optional[bytes] = None
+    frame2_name = "frame2.jpg"
+    frame1_sha256: Optional[str] = None
+    frame1_whole_phash: Optional[str] = None
+    frame2_sha256: Optional[str] = None
+    frame2_whole_phash: Optional[str] = None
+
+    if has_both_frames:
+        assert face_image is not None and face_image_2 is not None
+        frame1_bytes, frame1_name = await read_and_validate_uploaded_image(face_image)
+        frame2_bytes, frame2_name = await read_and_validate_uploaded_image(face_image_2)
+        frame1_sha256, frame1_whole_phash = await run_in_threadpool(compute_image_hashes, frame1_bytes)
+        frame2_sha256, frame2_whole_phash = await run_in_threadpool(compute_image_hashes, frame2_bytes)
+
+    cleaned_nonce = (session_nonce or "").strip()
+
+    # Phase 1: Short-lived DB pre-check (session closed BEFORE semaphore or ONNX!)
+    ctx = await run_in_threadpool(
+        _verify_phase1_precheck,
+        request=request,
+        credentials=credentials,
+        event_id=event_id,
+        raw_phase=raw_phase,
+        user_latitude=user_latitude,
+        user_longitude=user_longitude,
+        gps_accuracy=gps_accuracy,
+        cleaned_nonce=cleaned_nonce,
+        has_both_frames=has_both_frames,
+        frame1_sha256=frame1_sha256,
+        frame2_sha256=frame2_sha256,
+    )
+
+    assert frame1_bytes is not None and frame2_bytes is not None
+    assert frame1_sha256 is not None and frame2_sha256 is not None
+
+    # Phase 2: ZERO DB connections held during semaphore wait & ONNX inference!
+    outcome = None
+    gps_fast_fail_retry = False
+    next_attempt_est = min(3, int(ctx["prior_attempt_count"]) + 1)
+
+    if ctx["is_exact_sha_replay"]:
+        outcome = None
+    elif (
+        ctx["mode"] != "kiosk_qr"
+        and not ctx["gps_valid"]
+        and ctx["has_registered_profile"]
+        and next_attempt_est < 3
+    ):
+        # Fast-fail bad GPS in gps_only mode on attempts 1..2 without wasting ONNX CPU!
+        gps_fast_fail_retry = True
+    else:
+        sem_acquired = False
+        try:
+            await asyncio.wait_for(_FACE_AI_SEMAPHORE.acquire(), timeout=15.0)
+            sem_acquired = True
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Hệ thống nhận diện khuôn mặt đang bận xử lý nhiều yêu cầu. Vui lòng thử lại sau vài giây.",
+            )
+        try:
+            outcome = await run_in_threadpool(
+                verify_attendance_faces_onnx,
+                user_id=ctx["user_id"],
+                has_registered_profile=ctx["has_registered_profile"],
+                reference_image_url=ctx["ref_image_url"],
+                user_saved_encoding=ctx["saved_encoding"],
+                frame1_bytes=frame1_bytes,
+                frame2_bytes=frame2_bytes,
+                challenge_direction=ctx["challenge_dir"],
+                min_match_percent=ctx["face_threshold_percent"],
+                attempt_number=next_attempt_est,
+                max_attempts=3,
+                allow_demo_auto_pass=settings.ALLOW_DEMO_FACE_AUTO_PASS,
+            )
+        finally:
+            if sem_acquired:
+                _FACE_AI_SEMAPHORE.release()
+
+    # Aligned 112x112 face-crop dHash (whole-frame fallback only if no aligned crop produced)
+    effective_phash1 = getattr(outcome, "frame1_dhash", None) or frame1_whole_phash
+    effective_phash2 = getattr(outcome, "frame2_dhash", None) or frame2_whole_phash
+
+    is_phash_replay = False
+    if not ctx["is_exact_sha_replay"] and not gps_fast_fail_retry:
+        submitted_phashes = [p for p in (effective_phash1, effective_phash2) if p]
+        for prior_phash1, prior_phash2 in ctx["prior_phashes"]:
+            for sub_ph in submitted_phashes:
+                if (prior_phash1 and hamming_distance_hex(sub_ph, prior_phash1) <= 6) or (
+                    prior_phash2 and hamming_distance_hex(sub_ph, prior_phash2) <= 6
+                ):
+                    is_phash_replay = True
+                    break
+            if is_phash_replay:
+                break
+
+    # Phase 3: Short-lived atomic DB commit (attempt increment, RETRY extension, or FINAL save & commit)
+    return await run_in_threadpool(
+        _verify_phase3_commit,
+        ctx=ctx,
+        cleaned_nonce=cleaned_nonce,
+        user_latitude=user_latitude,
+        user_longitude=user_longitude,
+        gps_accuracy=gps_accuracy,
+        frame1_bytes=frame1_bytes,
+        frame1_name=frame1_name,
+        frame2_bytes=frame2_bytes,
+        frame2_name=frame2_name,
+        frame1_sha256=frame1_sha256,
+        frame2_sha256=frame2_sha256,
+        effective_phash1=effective_phash1,
+        effective_phash2=effective_phash2,
+        outcome=outcome,
+        is_phash_replay=is_phash_replay,
+        gps_fast_fail_retry=gps_fast_fail_retry,
     )
 
 

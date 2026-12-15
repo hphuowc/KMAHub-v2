@@ -58,28 +58,35 @@ export default function DashboardPage() {
       <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 28 }}>
         <div className="stat-card">
           <div className="stat-label">Tổng tài khoản hệ thống</div>
-          <div className="stat-value">{loading ? '—' : stats?.total_users ?? 0}</div>
+          <div className="stat-value">
+            {loading ? '—' : (stats?.total_users ?? 0).toLocaleString('vi-VN')}
+          </div>
           <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)', marginTop: 4 }}>
-            Đang khóa: {stats?.locked_users ?? 0} | Ảnh mặt SV: {stats?.total_face_profiles ?? 0}
+            Đang khóa: {loading ? '—' : (stats?.locked_users ?? 0).toLocaleString('vi-VN')} | Ảnh mặt SV:{' '}
+            {loading ? '—' : (stats?.total_face_profiles ?? 0).toLocaleString('vi-VN')}
           </div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Sự kiện toàn trường</div>
-          <div className="stat-value text-primary">{loading ? '—' : stats?.total_events ?? 0}</div>
+          <div className="stat-value text-primary">
+            {loading ? '—' : (stats?.total_events ?? 0).toLocaleString('vi-VN')}
+          </div>
           <div style={{ fontSize: 12.5, color: 'var(--color-warning)', marginTop: 4 }}>
-            Đang tạm khóa vi phạm: {stats?.locked_events ?? 0}
+            Đang tạm khóa vi phạm: {loading ? '—' : (stats?.locked_events ?? 0).toLocaleString('vi-VN')}
           </div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Danh mục / Địa điểm GPS</div>
           <div className="stat-value">
-            {loading ? '—' : `${stats?.total_categories ?? 0} / ${stats?.total_locations ?? 0}`}
+            {loading
+              ? '—'
+              : `${(stats?.total_categories ?? 0).toLocaleString('vi-VN')} / ${(stats?.total_locations ?? 0).toLocaleString('vi-VN')}`}
           </div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Nhật ký hệ thống</div>
           <div className="stat-value" style={{ color: 'var(--color-success)' }}>
-            {loading ? '—' : stats?.total_audit_logs ?? 0}
+            {loading ? '—' : (stats?.total_audit_logs ?? 0).toLocaleString('vi-VN')}
           </div>
         </div>
       </div>

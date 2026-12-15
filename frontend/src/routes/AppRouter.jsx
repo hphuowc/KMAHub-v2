@@ -13,6 +13,7 @@ const AdminLayout = lazy(() => import('../layouts/AdminLayout.jsx'));
 
 const AccountInfoPage = lazy(() => import('../pages/common/AccountInfoPage.jsx'));
 const ActivityLogsPage = lazy(() => import('../pages/common/ActivityLogsPage.jsx'));
+const PublicEventPreviewPage = lazy(() => import('../pages/public/PublicEventPreviewPage.jsx'));
 
 const StudentHomePage = lazy(() => import('../pages/student/HomePage.jsx'));
 const StudentMyEventsPage = lazy(() => import('../pages/student/MyEventsPage.jsx'));
@@ -38,8 +39,12 @@ const AdminAuditLogsPage = lazy(() => import('../pages/admin/AuditLogsPage.jsx')
 const AdminSystemPage = lazy(() => import('../pages/admin/SystemPage.jsx'));
 
 function RequireAuth({ allowedRoles, children }) {
-  const { user } = useAuth();
+  const { user, bootstrapping } = useAuth();
   const location = useLocation();
+
+  if (bootstrapping) {
+    return <RouteLoader />;
+  }
 
   if (!user.isAuthenticated) {
     return <Navigate to="/login" state={{ from: location.pathname + location.search }} replace />;
@@ -59,7 +64,10 @@ function RequireAuth({ allowedRoles, children }) {
 }
 
 function RootRedirect() {
-  const { user } = useAuth();
+  const { user, bootstrapping } = useAuth();
+  if (bootstrapping) {
+    return <RouteLoader />;
+  }
   if (user.isAuthenticated) {
     return <Navigate to={getHomePathForRole(user.role)} replace />;
   }
@@ -67,7 +75,10 @@ function RootRedirect() {
 }
 
 function DirectAccountRedirect() {
-  const { user } = useAuth();
+  const { user, bootstrapping } = useAuth();
+  if (bootstrapping) {
+    return <RouteLoader />;
+  }
   if (!user.isAuthenticated) return <Navigate to="/login" replace />;
   if (user.role === 'btc') return <Navigate to="/btc/account" replace />;
   if (user.role === 'admin') return <Navigate to="/admin/account" replace />;
@@ -80,6 +91,7 @@ export default function AppRouter() {
       <Routes>
       <Route path="/" element={<RootRedirect />} />
       <Route path="/login" element={<LoginPage />} />
+      <Route path="/events/:eventId" element={<PublicEventPreviewPage />} />
       <Route path="/403" element={<ForbiddenPage />} />
 
       {/* Phân hệ Sinh viên */}

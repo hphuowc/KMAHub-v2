@@ -34,6 +34,8 @@ from ...schemas.schemas import (
     MessageResponse,
 )
 from ...services.event_helpers import (
+    LOCKED_AFTER_ACTIVITY_FIELDS,
+    LOCKED_DURING_LIVE_WINDOW_FIELDS,
     compute_effective_status,
     count_active_registrations,
     perform_event_deletion,
@@ -50,6 +52,7 @@ from .common import (
     _assert_event_access,
     _assert_event_mutable,
     _enforce_banner_upload_rate_limit,
+    _lock_owned_event_for_update,
     _owned_events_query,
     _validate_event_invariants,
 )
@@ -74,29 +77,9 @@ _NON_NULLABLE_EVENT_UPDATE_FIELDS = (
     "registration_open",
 )
 
-_LOCKED_AFTER_ACTIVITY_FIELDS = (
-    "title",
-    "category_id",
-    "location_name",
-    "registration_deadline",
-    "drl_points",
-    "start_time",
-    "end_time",
-    "midcheck_enabled",
-    "attendance_mode",
-    "latitude",
-    "longitude",
-    "radius_meters",
-    "status",
-)
+_LOCKED_AFTER_ACTIVITY_FIELDS = LOCKED_AFTER_ACTIVITY_FIELDS
 
-_LOCKED_DURING_LIVE_WINDOW_FIELDS = (
-    "start_time",
-    "end_time",
-    "drl_points",
-    "midcheck_enabled",
-    "attendance_mode",
-)
+_LOCKED_DURING_LIVE_WINDOW_FIELDS = LOCKED_DURING_LIVE_WINDOW_FIELDS
 
 
 @router.get("/dashboard")
@@ -111,7 +94,11 @@ def get_btc_dashboard(
 
     ongoing_count = sum(1 for e in serialized if e.status == "ongoing" and e.moderation_status != "locked")
     upcoming_count = sum(1 for e in serialized if e.status == "upcoming" and e.moderation_status != "locked")
-    total_registrants = sum(e.current_seats for e in serialized)
+    total_registrants = sum(
+        e.current_seats
+        for e in serialized
+        if e.moderation_status != "locked" and e.status != "cancelled"
+    )
     valid_attendances = sum(
         e.attended_count
         for e in serialized
@@ -254,6 +241,7 @@ def create_event(
         db.add(
             Notification(
                 user_id=None,
+                event_id=event.id,
                 target_role="student",
                 title="Sự kiện mới mở đăng ký",
                 content=f"{current_user.full_name} vừa mở đăng ký \"{event.title}\" (+{event.drl_points} ĐRL).",
@@ -409,25 +397,8 @@ def update_event(
     db: Session = Depends(get_db),
 ):
     """Updates an existing event and its agenda items in MySQL."""
-    # Non-locking ownership pre-check before acquiring Event FOR UPDATE (matches delete_event)
-    meta = db.query(Event.id, Event.organizer_id).filter(Event.id == event_id).first()
-    if not meta:
-        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
-    if current_user.role == "btc" and meta.organizer_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
-        )
-
-    # Lock Event row FOR UPDATE to prevent race conditions when updating max_seats
-    ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
-    if not ev:
-        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
-    if current_user.role == "btc" and ev.organizer_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
-        )
+    # Non-locking ownership pre-check + FOR UPDATE row lock (CLN-03)
+    ev = _lock_owned_event_for_update(db, event_id, current_user)
     _assert_event_mutable(ev, current_user)
     update_data = payload.model_dump(exclude_unset=True)
     agendas_payload = update_data.pop("agendas", None)
@@ -593,6 +564,7 @@ def update_event(
             db.add(
                 Notification(
                     user_id=stu_uid,
+                    event_id=ev.id,
                     target_role="student",
                     title="Sự kiện đã bị hủy",
                     content=f"Sự kiện \"{ev.title}\" đã bị hủy bởi Ban Tổ Chức.",
@@ -860,23 +832,7 @@ def delete_event(
     Deletes an event from MySQL and cleans up all orphaned disk files (SEC-10, LOGIC-05).
     Synchronized 100% with Admin deletion policy via `perform_event_deletion`.
     """
-    meta = db.query(Event.id, Event.organizer_id).filter(Event.id == event_id).first()
-    if not meta:
-        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
-    if current_user.role == "btc" and meta.organizer_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
-        )
-
-    ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
-    if not ev:
-        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
-    if current_user.role == "btc" and ev.organizer_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
-        )
+    ev = _lock_owned_event_for_update(db, event_id, current_user)
     _assert_event_mutable(ev, current_user, allow_cancelled=True)
 
     result = perform_event_deletion(db, ev, current_user, reason=reason)

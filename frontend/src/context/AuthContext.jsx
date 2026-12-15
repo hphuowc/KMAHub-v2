@@ -1,6 +1,14 @@
 import { createContext, useContext, useState, useCallback, useEffect, useMemo, useRef } from 'react';
-import { KMA_CONFIG } from '../core/config.js';
-import { KmaApi, isAbortError, resetUnauthorizedCooldown } from '../core/api.js';
+import {
+  KmaApi,
+  isAbortError,
+  resetUnauthorizedCooldown,
+  setAccessToken,
+  getAccessToken,
+  clearAccessToken,
+  clearLegacyAuthStorage,
+  refreshAccessToken,
+} from '../core/api.js';
 import { extractCohort } from '../core/listUtils.js';
 import { clearProtectedImageCache } from '../components/ProtectedImage.jsx';
 
@@ -9,28 +17,22 @@ const AUTH_CHANNEL_NAME = 'kma-auth';
 export const SESSION_EXPIRED_NOTICE_KEY = 'kma_session_expired_notice';
 const SESSION_EXPIRED_MESSAGE = 'Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.';
 
-const K = KMA_CONFIG.STORAGE_KEYS;
-const AUTH_KEYS = [
-  K.TOKEN,
-  K.USER_DB_ID,
-  K.USER_ROLE,
-  K.USER_NAME,
-  K.USER_ID,
-  K.USER_EMAIL,
-  K.USER_CLASS,
-  K.USER_COHORT,
-  K.USER_DEPT,
-  K.USER_AVATAR,
-  K.USER_HAS_FACE,
-  K.USER_FACE_UPDATED_AT,
-  K.USER_MUST_CHANGE_PW,
-];
-
-function getActiveStorage() {
-  if (sessionStorage.getItem(K.TOKEN)) return sessionStorage;
-  if (localStorage.getItem(K.TOKEN)) return localStorage;
-  return null;
-}
+const EMPTY_USER = Object.freeze({
+  isAuthenticated: false,
+  token: '',
+  dbUserId: '',
+  role: '',
+  userId: '',
+  userName: '',
+  email: '',
+  classCode: '',
+  cohort: '',
+  department: '',
+  avatarUrl: '',
+  hasFaceProfile: false,
+  faceUpdatedAt: '',
+  mustChangePassword: false,
+});
 
 function decodeJwtSubject(token) {
   if (!token || typeof token !== 'string') return '';
@@ -57,61 +59,39 @@ function decodeJwtSubject(token) {
   }
 }
 
-function readStoredUser() {
-  const storage = getActiveStorage();
-  const get = (key) => (storage ? storage.getItem(key) || '' : '');
-
-  const token = get(K.TOKEN);
-  const role = get(K.USER_ROLE).toLowerCase();
-  const dbUserId = get(K.USER_DB_ID) || decodeJwtSubject(token);
-  const userId = get(K.USER_ID);
-  const userName = get(K.USER_NAME);
-  const email = get(K.USER_EMAIL);
-  const classCode = get(K.USER_CLASS);
-  const cohort = get(K.USER_COHORT);
-  const department = get(K.USER_DEPT);
-  const avatarUrl = get(K.USER_AVATAR);
-  const hasFaceProfile = get(K.USER_HAS_FACE) === 'true';
-  const faceUpdatedAt = get(K.USER_FACE_UPDATED_AT);
-  const mustChangePassword = get(K.USER_MUST_CHANGE_PW) === 'true';
+function buildUserState(profile, token) {
+  const safeToken = String(token || getAccessToken() || '').trim();
+  if (!profile || !safeToken) {
+    return EMPTY_USER;
+  }
+  const normalizedRole = String(profile.role || 'student').toLowerCase();
+  const uid = String(profile.student_code || profile.user_id || profile.username || '').trim();
+  const dbUserId = String(profile.id || profile.db_user_id || decodeJwtSubject(safeToken) || '').trim();
+  const cohortVal =
+    normalizedRole === 'student'
+      ? extractCohort({ cohort: profile.cohort, student_code: uid, class_name: profile.class_name })
+      : String(profile.cohort || '').trim();
+  const avatarUrl =
+    (normalizedRole === 'student'
+      ? profile.face_image_url || profile.avatar_url
+      : profile.avatar_url) || '';
 
   return {
-    isAuthenticated: Boolean(token && role),
-    token,
+    isAuthenticated: Boolean(safeToken && normalizedRole),
+    token: safeToken,
     dbUserId,
-    role,
-    userId,
-    userName,
-    email,
-    classCode,
-    cohort,
-    department,
+    role: normalizedRole,
+    userId: uid,
+    userName: String(profile.full_name || uid || '').trim(),
+    email: String(profile.email || '').trim(),
+    classCode: String(profile.class_name || '').trim(),
+    cohort: cohortVal,
+    department: String(profile.faculty || profile.management_scope || '').trim(),
     avatarUrl,
-    hasFaceProfile,
-    faceUpdatedAt,
-    mustChangePassword,
+    hasFaceProfile: Boolean(profile.has_face_profile),
+    faceUpdatedAt: profile.face_updated_at || '',
+    mustChangePassword: Boolean(profile.must_change_password),
   };
-}
-
-function clearStorageAuthKeys(storage) {
-  AUTH_KEYS.forEach((key) => {
-    storage.removeItem(key);
-  });
-}
-
-function clearAuthStorage() {
-  clearStorageAuthKeys(localStorage);
-  clearStorageAuthKeys(sessionStorage);
-}
-
-function writeAuthFields(storage, data) {
-  // Always clear both storages so a sessionStorage login never falls back to a stale localStorage account on 401
-  clearAuthStorage();
-  Object.entries(data).forEach(([key, value]) => {
-    if (value !== undefined && value !== null && value !== '') {
-      storage.setItem(key, String(value));
-    }
-  });
 }
 
 function broadcastAuthMessage(payload) {
@@ -139,7 +119,8 @@ export function getAccountPathForRole(role) {
 }
 
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(readStoredUser);
+  const [user, setUser] = useState(EMPTY_USER);
+  const [bootstrapping, setBootstrapping] = useState(true);
   const lastExpiredNoticeRef = useRef(0);
   const authEpochRef = useRef(0);
   const meAbortRef = useRef(null);
@@ -168,11 +149,12 @@ export function AuthProvider({ children }) {
 
   const handleSessionExpired = useCallback(
     (message = SESSION_EXPIRED_MESSAGE) => {
+      const hadToken = Boolean(getAccessToken());
       bumpAuthEpoch();
-      const hadToken = Boolean(getActiveStorage()?.getItem(K.TOKEN));
+      clearAccessToken();
+      clearLegacyAuthStorage();
       clearProtectedImageCache();
-      clearAuthStorage();
-      setUser(readStoredUser());
+      setUser(EMPTY_USER);
 
       if (hadToken) {
         const now = Date.now();
@@ -189,41 +171,21 @@ export function AuthProvider({ children }) {
     [bumpAuthEpoch]
   );
 
-  const persistProfileFromMe = useCallback((me, tokenOverride = null, storageOverride = null) => {
-    const activeStorage = getActiveStorage();
-    const targetStorage = storageOverride || activeStorage || sessionStorage;
-    const token = tokenOverride || targetStorage.getItem(K.TOKEN) || '';
-    const uid = me.student_code || me.username || '';
-    const normalizedRole = (me.role || 'student').toLowerCase();
-    const cohortVal =
-      normalizedRole === 'student'
-        ? extractCohort({ cohort: me.cohort, student_code: uid, class_name: me.class_name })
-        : String(me.cohort || '').trim();
-
-    writeAuthFields(targetStorage, {
-      [K.TOKEN]: token,
-      [K.USER_DB_ID]: me.id || '',
-      [K.USER_ROLE]: normalizedRole,
-      [K.USER_NAME]: me.full_name || uid,
-      [K.USER_ID]: uid,
-      [K.USER_EMAIL]: me.email || '',
-      [K.USER_CLASS]: me.class_name || '',
-      [K.USER_COHORT]: cohortVal,
-      [K.USER_DEPT]: me.faculty || me.management_scope || '',
-      [K.USER_AVATAR]: (me.role === 'student' ? me.face_image_url || me.avatar_url : me.avatar_url) || '',
-      [K.USER_HAS_FACE]: me.has_face_profile ? 'true' : 'false',
-      [K.USER_FACE_UPDATED_AT]: me.face_updated_at || '',
-      [K.USER_MUST_CHANGE_PW]: me.must_change_password ? 'true' : 'false',
-    });
-
-    const nextUser = readStoredUser();
+  const applyProfile = useCallback((me, tokenOverride = null) => {
+    const token = tokenOverride || getAccessToken();
+    if (!token || !me) {
+      clearAccessToken();
+      setUser(EMPTY_USER);
+      return EMPTY_USER;
+    }
+    setAccessToken(token);
+    const nextUser = buildUserState(me, token);
     setUser(nextUser);
     return nextUser;
   }, []);
 
   const refreshProfile = useCallback(async () => {
-    const activeStorage = getActiveStorage();
-    const token = activeStorage ? activeStorage.getItem(K.TOKEN) : '';
+    const token = getAccessToken();
     if (!token) return null;
 
     const epoch = authEpochRef.current;
@@ -240,10 +202,10 @@ export function AuthProvider({ children }) {
     try {
       const me = await KmaApi.get('/auth/me', { signal: controller.signal });
       if (epoch !== authEpochRef.current) return null;
-      const currentStorage = getActiveStorage();
-      if (!currentStorage || currentStorage.getItem(K.TOKEN) !== token) return null;
+      const currentToken = getAccessToken();
+      if (!currentToken) return null;
       if (me && me.id) {
-        return persistProfileFromMe(me, token, currentStorage);
+        return applyProfile(me, currentToken);
       }
     } catch (err) {
       if (isAbortError(err) || epoch !== authEpochRef.current) {
@@ -258,13 +220,49 @@ export function AuthProvider({ children }) {
       }
     }
     return null;
-  }, [persistProfileFromMe, handleSessionExpired]);
+  }, [applyProfile, handleSessionExpired]);
 
+  // Silent boot: purge legacy storage tokens/PII, then restore session via HttpOnly refresh cookie
   useEffect(() => {
-    if (getActiveStorage()) {
-      refreshProfile();
-    }
+    let active = true;
+    clearLegacyAuthStorage();
+
+    (async () => {
+      const bootEpoch = authEpochRef.current;
+      try {
+        const refreshed = await refreshAccessToken();
+        if (!active || bootEpoch !== authEpochRef.current) return;
+        if (refreshed?.access_token) {
+          if (refreshed.user && (refreshed.user.id || refreshed.user.db_user_id)) {
+            applyProfile(refreshed.user, refreshed.access_token);
+          } else {
+            const me = await KmaApi.get('/auth/me', { skipAuthEvents: true });
+            if (!active || bootEpoch !== authEpochRef.current) return;
+            if (me && me.id) {
+              applyProfile(me, refreshed.access_token);
+            } else {
+              clearAccessToken();
+              setUser(EMPTY_USER);
+            }
+          }
+        } else {
+          clearAccessToken();
+          setUser(EMPTY_USER);
+        }
+      } catch {
+        if (active && bootEpoch === authEpochRef.current) {
+          clearAccessToken();
+          setUser(EMPTY_USER);
+        }
+      } finally {
+        if (active) {
+          setBootstrapping(false);
+        }
+      }
+    })();
+
     return () => {
+      active = false;
       if (meAbortRef.current) {
         try {
           meAbortRef.current.abort();
@@ -282,7 +280,7 @@ export function AuthProvider({ children }) {
         loginAbortRef.current = null;
       }
     };
-  }, [refreshProfile]);
+  }, [applyProfile]);
 
   useEffect(() => {
     const handleUnauthorized = (e) => {
@@ -291,23 +289,17 @@ export function AuthProvider({ children }) {
     };
 
     const handleMustChangePw = () => {
-      const targetStorage = getActiveStorage();
-      if (targetStorage && targetStorage.getItem(K.TOKEN)) {
-        targetStorage.setItem(K.USER_MUST_CHANGE_PW, 'true');
-        setUser(readStoredUser());
-      }
+      setUser((prev) => (prev.isAuthenticated ? { ...prev, mustChangePassword: true } : prev));
     };
 
-    const handleStorageSync = (e) => {
-      // storage event only fires for localStorage changes from other tabs.
-      // Do not overwrite an active tab-scoped sessionStorage login.
-      if (sessionStorage.getItem(K.TOKEN)) return;
-      if (e.key === null || AUTH_KEYS.includes(e.key)) {
-        if (e.key === null || e.key === K.TOKEN || e.key === K.USER_DB_ID) {
-          bumpAuthEpoch();
-          clearProtectedImageCache();
-        }
-        setUser(readStoredUser());
+    const handleTokenRefreshed = (e) => {
+      const nextToken = e?.detail?.access_token;
+      const nextProfile = e?.detail?.user;
+      if (!nextToken) return;
+      if (nextProfile && (nextProfile.id || nextProfile.db_user_id)) {
+        setUser(buildUserState(nextProfile, nextToken));
+      } else {
+        setUser((prev) => (prev.isAuthenticated ? { ...prev, token: nextToken } : prev));
       }
     };
 
@@ -316,11 +308,13 @@ export function AuthProvider({ children }) {
       try {
         authChannel = new window.BroadcastChannel(AUTH_CHANNEL_NAME);
         authChannel.onmessage = (event) => {
-          if (event?.data?.type === 'logout-all') {
+          const msgType = event?.data?.type;
+          if (msgType === 'logout' || msgType === 'logout-all') {
             bumpAuthEpoch();
+            clearAccessToken();
+            clearLegacyAuthStorage();
             clearProtectedImageCache();
-            clearAuthStorage();
-            setUser(readStoredUser());
+            setUser(EMPTY_USER);
           }
         };
       } catch {
@@ -330,11 +324,11 @@ export function AuthProvider({ children }) {
 
     window.addEventListener('kma:unauthorized', handleUnauthorized);
     window.addEventListener('kma:must-change-pw', handleMustChangePw);
-    window.addEventListener('storage', handleStorageSync);
+    window.addEventListener('kma:token-refreshed', handleTokenRefreshed);
     return () => {
       window.removeEventListener('kma:unauthorized', handleUnauthorized);
       window.removeEventListener('kma:must-change-pw', handleMustChangePw);
-      window.removeEventListener('storage', handleStorageSync);
+      window.removeEventListener('kma:token-refreshed', handleTokenRefreshed);
       if (authChannel) {
         try {
           authChannel.close();
@@ -349,7 +343,6 @@ export function AuthProvider({ children }) {
     async (rawUserInput, rawPassword, rememberMe = false) => {
       const rawUser = (rawUserInput || '').trim();
       const password = rawPassword || '';
-      const storage = rememberMe ? localStorage : sessionStorage;
 
       if (!rawUser || !password) {
         throw new Error('Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.');
@@ -368,6 +361,7 @@ export function AuthProvider({ children }) {
             {
               username: rawUser,
               password,
+              remember_me: Boolean(rememberMe),
             },
             { signal: loginController.signal }
           );
@@ -388,6 +382,7 @@ export function AuthProvider({ children }) {
 
         resetUnauthorizedCooldown();
         lastExpiredNoticeRef.current = 0;
+        clearLegacyAuthStorage();
         try {
           sessionStorage.removeItem(SESSION_EXPIRED_NOTICE_KEY);
         } catch {
@@ -395,28 +390,7 @@ export function AuthProvider({ children }) {
         }
         clearProtectedImageCache();
 
-        const uid = res.user_id || rawUser;
-        const normalizedRole = (res.role || 'student').toLowerCase();
-        const derivedCohort =
-          normalizedRole === 'student'
-            ? extractCohort({ cohort: res.cohort, student_code: uid, class_name: res.class_name })
-            : String(res.cohort || '').trim();
-
-        writeAuthFields(storage, {
-          [K.TOKEN]: res.access_token,
-          [K.USER_DB_ID]: res.db_user_id || '',
-          [K.USER_ROLE]: normalizedRole,
-          [K.USER_NAME]: res.full_name || rawUser,
-          [K.USER_ID]: uid,
-          [K.USER_EMAIL]: res.email || '',
-          [K.USER_CLASS]: res.class_name || '',
-          [K.USER_COHORT]: derivedCohort,
-          [K.USER_DEPT]: res.faculty || '',
-          [K.USER_AVATAR]: res.avatar_url || '',
-          [K.USER_HAS_FACE]: res.has_face_profile ? 'true' : 'false',
-          [K.USER_FACE_UPDATED_AT]: res.face_updated_at || '',
-          [K.USER_MUST_CHANGE_PW]: res.must_change_password ? 'true' : 'false',
-        });
+        setAccessToken(res.access_token);
 
         try {
           const me = await KmaApi.get('/auth/me', { signal: loginController.signal });
@@ -424,15 +398,15 @@ export function AuthProvider({ children }) {
             throw epochChangedError();
           }
           if (me && me.id) {
-            return persistProfileFromMe(me, res.access_token, storage);
+            return applyProfile(me, res.access_token);
           }
         } catch (err) {
           if (loginEpoch !== authEpochRef.current) {
             throw epochChangedError();
           }
+          clearAccessToken();
           clearProtectedImageCache();
-          clearStorageAuthKeys(storage);
-          setUser(readStoredUser());
+          setUser(EMPTY_USER);
           throw err;
         }
 
@@ -440,8 +414,9 @@ export function AuthProvider({ children }) {
           throw epochChangedError();
         }
 
-        const nextUser = readStoredUser();
+        const nextUser = buildUserState(res, res.access_token);
         if (!nextUser.isAuthenticated) {
+          clearAccessToken();
           throw new Error('Không thể xác thực phiên đăng nhập từ máy chủ.');
         }
         setUser(nextUser);
@@ -452,49 +427,59 @@ export function AuthProvider({ children }) {
         }
       }
     },
-    [persistProfileFromMe, bumpAuthEpoch]
+    [applyProfile, bumpAuthEpoch]
   );
 
   const updateSessionToken = useCallback(
     (newToken, mustChangePassword = false) => {
       bumpAuthEpoch();
-      const targetStorage = getActiveStorage() || sessionStorage;
       if (newToken) {
-        targetStorage.setItem(K.TOKEN, newToken);
+        setAccessToken(newToken);
       }
-      targetStorage.setItem(K.USER_MUST_CHANGE_PW, mustChangePassword ? 'true' : 'false');
-      setUser(readStoredUser());
+      setUser((prev) =>
+        prev.isAuthenticated
+          ? {
+              ...prev,
+              token: newToken || prev.token,
+              mustChangePassword: Boolean(mustChangePassword),
+            }
+          : prev
+      );
     },
     [bumpAuthEpoch]
   );
 
   const logout = useCallback(() => {
+    const hadToken = Boolean(getAccessToken());
     bumpAuthEpoch();
-    if (getActiveStorage()?.getItem(K.TOKEN)) {
-      KmaApi.post('/auth/logout', {}, { skipAuthEvents: true }).catch(() => {});
+    if (hadToken) {
+      KmaApi.post('/auth/logout', {}, { skipAuthEvents: true, skipRefreshRetry: true }).catch(() => {});
     }
+    clearAccessToken();
+    clearLegacyAuthStorage();
     clearProtectedImageCache();
-    clearAuthStorage();
-    setUser(readStoredUser());
+    broadcastAuthMessage({ type: 'logout' });
+    setUser(EMPTY_USER);
   }, [bumpAuthEpoch]);
 
   const logoutAll = useCallback(async () => {
     bumpAuthEpoch();
     try {
-      await KmaApi.post('/auth/logout-all', {}, { skipAuthEvents: true });
+      await KmaApi.post('/auth/logout-all', {}, { skipAuthEvents: true, skipRefreshRetry: true });
     } catch {
-      // Proceed clearing auth keys even if token was already expired
+      // Proceed clearing auth state even if token was already expired
     }
     bumpAuthEpoch();
+    clearAccessToken();
+    clearLegacyAuthStorage();
     clearProtectedImageCache();
-    clearAuthStorage();
     broadcastAuthMessage({ type: 'logout-all' });
-    setUser(readStoredUser());
+    setUser(EMPTY_USER);
   }, [bumpAuthEpoch]);
 
   const contextValue = useMemo(
-    () => ({ user, login, logout, logoutAll, refreshProfile, updateSessionToken }),
-    [user, login, logout, logoutAll, refreshProfile, updateSessionToken]
+    () => ({ user, bootstrapping, login, logout, logoutAll, refreshProfile, updateSessionToken }),
+    [user, bootstrapping, login, logout, logoutAll, refreshProfile, updateSessionToken]
   );
 
   return <AuthContext.Provider value={contextValue}>{children}</AuthContext.Provider>;

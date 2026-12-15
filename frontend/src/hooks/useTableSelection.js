@@ -22,6 +22,7 @@ export function useTableSelection(
 
   const safeItems = useMemo(() => (Array.isArray(items) ? items : []), [items]);
   const totalPages = Math.max(1, Math.ceil(safeItems.length / pageSize));
+  const safePage = Math.min(page, totalPages);
 
   useEffect(() => {
     if (page > totalPages) {
@@ -35,9 +36,9 @@ export function useTableSelection(
   }, []);
 
   const pagedItems = useMemo(() => {
-    const start = (page - 1) * pageSize;
+    const start = (safePage - 1) * pageSize;
     return safeItems.slice(start, start + pageSize);
-  }, [safeItems, page, pageSize]);
+  }, [safeItems, safePage, pageSize]);
 
   const selectableItems = useMemo(
     () => safeItems.filter((item) => isSelectable(item)),
@@ -118,7 +119,7 @@ export function useTableSelection(
   }, []);
 
   return {
-    page,
+    page: safePage,
     setPage,
     pageSize,
     setPageSize,

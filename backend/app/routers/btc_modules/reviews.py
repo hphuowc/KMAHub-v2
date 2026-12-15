@@ -3,10 +3,11 @@ KMA Hub — BTC Attendance Monitor, Exception Reviews & Makeup Reviews Sub-Route
 File: backend/app/routers/btc_modules/reviews.py
 """
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from ...core.database import get_db
@@ -59,11 +60,21 @@ def get_attendance_monitor(
         query = query.filter(Attendance.validation_status == status_filter)
 
     logs = query.order_by(Attendance.checked_at.desc()).all()
+    recent_cutoff = vn_now() - timedelta(days=90)
     results = []
     for log_row in logs:
         ev = log_row.event
         u = log_row.user
         ref_url = u.face_profile.image_url if (u and u.face_profile) else None
+        # Sync with media.py 90-day RBAC window: non-Admin BTC callers never receive broken 403 URLs
+        if current_user.role != "admin":
+            if (
+                not ev
+                or ev.moderation_status == "locked"
+                or ev.status == "cancelled"
+                or (ev.end_time is not None and ev.end_time < recent_cutoff)
+            ):
+                ref_url = None
         results.append(
             AttendanceLogResponse(
                 id=log_row.id,
@@ -218,6 +229,7 @@ def _apply_attendance_review(
         db.add(
             Notification(
                 user_id=att.user_id,
+                event_id=ev.id,
                 target_role="student",
                 title="Điểm danh đã được phê duyệt",
                 content=f"Lượt {att.check_type} tại \"{ev.title}\" đã được duyệt hợp lệ.",
@@ -237,6 +249,7 @@ def _apply_attendance_review(
         db.add(
             Notification(
                 user_id=att.user_id,
+                event_id=ev.id,
                 target_role="student",
                 title="Điểm danh không được phê duyệt",
                 content=f"Lượt {att.check_type} tại \"{ev.title}\" bị từ chối: {clean_reason}",
@@ -291,10 +304,19 @@ def bulk_review_attendance(
         authorized_targets.append(meta)
 
     authorized_targets.sort(key=lambda m: (str(m.event_id), str(m.user_id), int(m.id)))
-    target_event_ids = {m.event_id for m in authorized_targets if m.event_id}
+    sorted_event_ids = sorted({m.event_id for m in authorized_targets if m.event_id})
+    # BUG-02: Lock referenced Event rows with shared lock (global order: Event -> EventRegistration -> Attendance -> MakeupRequest)
     events_by_id = (
-        {ev.id: ev for ev in db.query(Event).filter(Event.id.in_(target_event_ids)).all()}
-        if target_event_ids
+        {
+            ev.id: ev
+            for ev in db.query(Event)
+            .filter(Event.id.in_(sorted_event_ids))
+            .order_by(Event.id.asc())
+            .populate_existing()
+            .with_for_update(read=True)
+            .all()
+        }
+        if sorted_event_ids
         else {}
     )
     target_user_ids = {m.user_id for m in authorized_targets if m.user_id}
@@ -313,19 +335,20 @@ def bulk_review_attendance(
         aid = meta.id
         label_holder: Dict[str, str] = {"label": f"#{aid}"}
         try:
-            att, ev = _apply_attendance_review(
-                db,
-                att_id=aid,
-                event_id=meta.event_id,
-                user_id=meta.user_id,
-                action=payload.action,
-                current_user=current_user,
-                now=now,
-                reason=review_reason,
-                ev=events_by_id.get(meta.event_id),
-                user_info_map=user_info_map,
-                label_out=label_holder,
-            )
+            with db.begin_nested():
+                att, ev = _apply_attendance_review(
+                    db,
+                    att_id=aid,
+                    event_id=meta.event_id,
+                    user_id=meta.user_id,
+                    action=payload.action,
+                    current_user=current_user,
+                    now=now,
+                    reason=review_reason,
+                    ev=events_by_id.get(meta.event_id),
+                    user_info_map=user_info_map,
+                    label_out=label_holder,
+                )
             succeeded_ids.append(att.id)
             succeeded_event_ids.add(ev.id)
         except HTTPException as exc:
@@ -334,6 +357,14 @@ def bulk_review_attendance(
                     id=aid,
                     label=label_holder["label"],
                     reason=str(exc.detail),
+                )
+            )
+        except IntegrityError:
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=aid,
+                    label=label_holder["label"],
+                    reason="Xung đột dữ liệu khi xử lý bản ghi điểm danh (có thể đã được xử lý đồng thời).",
                 )
             )
 
@@ -394,27 +425,34 @@ def approve_attendance(
             detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
         )
 
-    att, ev = _apply_attendance_review(
-        db,
-        att_id=attendance_id,
-        event_id=meta.event_id,
-        user_id=meta.user_id,
-        action="approve",
-        current_user=current_user,
-        now=vn_now(),
-        user_info_map={meta.user_id: (meta.student_code, meta.full_name or meta.user_id)},
-    )
+    try:
+        att, ev = _apply_attendance_review(
+            db,
+            att_id=attendance_id,
+            event_id=meta.event_id,
+            user_id=meta.user_id,
+            action="approve",
+            current_user=current_user,
+            now=vn_now(),
+            user_info_map={meta.user_id: (meta.student_code, meta.full_name or meta.user_id)},
+        )
 
-    student_label = meta.full_name or att.user_id
-    record_audit_log(
-        db,
-        current_user,
-        action="Phê duyệt điểm danh ngoại lệ",
-        target=f"{meta.student_code or att.user_id} — {ev.title}",
-        detail=f"Duyệt lượt {att.check_type} cho {student_label}.",
-        event_id=ev.id,
-    )
-    db.commit()
+        student_label = meta.full_name or att.user_id
+        record_audit_log(
+            db,
+            current_user,
+            action="Phê duyệt điểm danh ngoại lệ",
+            target=f"{meta.student_code or att.user_id} — {ev.title}",
+            detail=f"Duyệt lượt {att.check_type} cho {student_label}.",
+            event_id=ev.id,
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Xung đột dữ liệu khi phê duyệt bản ghi điểm danh (có thể đã được xử lý đồng thời).",
+        )
     return MessageResponse(message=f"Đã phê duyệt lượt điểm danh của {student_label} thành HỢP LỆ.")
 
 
@@ -458,28 +496,35 @@ def reject_attendance(
             detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
         )
 
-    att, ev = _apply_attendance_review(
-        db,
-        att_id=attendance_id,
-        event_id=meta.event_id,
-        user_id=meta.user_id,
-        action="reject",
-        current_user=current_user,
-        now=vn_now(),
-        reason=clean_reason,
-        user_info_map={meta.user_id: (meta.student_code, meta.full_name or meta.user_id)},
-    )
+    try:
+        att, ev = _apply_attendance_review(
+            db,
+            att_id=attendance_id,
+            event_id=meta.event_id,
+            user_id=meta.user_id,
+            action="reject",
+            current_user=current_user,
+            now=vn_now(),
+            reason=clean_reason,
+            user_info_map={meta.user_id: (meta.student_code, meta.full_name or meta.user_id)},
+        )
 
-    student_label = meta.full_name or att.user_id
-    record_audit_log(
-        db,
-        current_user,
-        action="Từ chối điểm danh ngoại lệ",
-        target=f"{meta.student_code or att.user_id} — {ev.title}",
-        detail=clean_reason,
-        event_id=ev.id,
-    )
-    db.commit()
+        student_label = meta.full_name or att.user_id
+        record_audit_log(
+            db,
+            current_user,
+            action="Từ chối điểm danh ngoại lệ",
+            target=f"{meta.student_code or att.user_id} — {ev.title}",
+            detail=clean_reason,
+            event_id=ev.id,
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Xung đột dữ liệu khi từ chối bản ghi điểm danh (có thể đã được xử lý đồng thời).",
+        )
     return MessageResponse(message=f"Đã từ chối lượt điểm danh của {student_label}.")
 
 
@@ -566,12 +611,13 @@ def _apply_makeup_review(
     clean_review_note = (review_note or "").strip() or None
 
     # Step 1: Lock EventRegistration
-    (
-        db.query(EventRegistration.id)
+    locked_reg = (
+        db.query(EventRegistration)
         .filter(
             EventRegistration.event_id == event_id,
             EventRegistration.user_id == user_id,
         )
+        .populate_existing()
         .with_for_update()
         .first()
     )
@@ -626,6 +672,13 @@ def _apply_makeup_review(
             detail="Đơn xin điểm danh bù này đã được xử lý trước đó.",
         )
 
+    # BUG-02: Verify locked EventRegistration exists AND status == "registered" before approving
+    if is_approve and (not locked_reg or locked_reg.status != "registered"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sinh viên không còn trạng thái đăng ký hợp lệ cho sự kiện này nên không thể phê duyệt điểm danh bù.",
+        )
+
     phases_to_insert: List[str] = []
     if is_approve:
         if makeup.check_type == "BOTH":
@@ -672,6 +725,7 @@ def _apply_makeup_review(
                 face_distance=None,
                 face_valid=False,
                 liveness_passed=False,
+                verification_mode="makeup",
                 is_valid=True,
                 validation_status="MANUAL_APPROVED",
                 note="Duyệt bù qua đơn giải trình",
@@ -686,6 +740,7 @@ def _apply_makeup_review(
     db.add(
         Notification(
             user_id=makeup.user_id,
+            event_id=ev.id,
             target_role="student",
             title="Đơn điểm danh bù đã bị từ chối" if not is_approve else "Đơn điểm danh bù đã được duyệt",
             content=f"Đơn bổ sung {makeup.check_type} cho \"{ev.title}\": {note_text}.",
@@ -736,10 +791,19 @@ def bulk_review_makeup_requests(
         authorized_targets.append(meta)
 
     authorized_targets.sort(key=lambda m: (str(m.event_id), str(m.user_id), int(m.id)))
-    target_event_ids = {m.event_id for m in authorized_targets if m.event_id}
+    sorted_event_ids = sorted({m.event_id for m in authorized_targets if m.event_id})
+    # BUG-02: Lock referenced Event rows with shared lock (global order: Event -> EventRegistration -> Attendance -> MakeupRequest)
     events_by_id = (
-        {ev.id: ev for ev in db.query(Event).filter(Event.id.in_(target_event_ids)).all()}
-        if target_event_ids
+        {
+            ev.id: ev
+            for ev in db.query(Event)
+            .filter(Event.id.in_(sorted_event_ids))
+            .order_by(Event.id.asc())
+            .populate_existing()
+            .with_for_update(read=True)
+            .all()
+        }
+        if sorted_event_ids
         else {}
     )
     target_user_ids = {m.user_id for m in authorized_targets if m.user_id}
@@ -758,19 +822,20 @@ def bulk_review_makeup_requests(
         mid = meta.id
         label_holder: Dict[str, str] = {"label": f"#{mid}"}
         try:
-            makeup, ev = _apply_makeup_review(
-                db,
-                makeup_id=mid,
-                event_id=meta.event_id,
-                user_id=meta.user_id,
-                target_status=target_status,
-                current_user=current_user,
-                now=now,
-                review_note=clean_reason,
-                ev=events_by_id.get(meta.event_id),
-                user_info_map=user_info_map,
-                label_out=label_holder,
-            )
+            with db.begin_nested():
+                makeup, ev = _apply_makeup_review(
+                    db,
+                    makeup_id=mid,
+                    event_id=meta.event_id,
+                    user_id=meta.user_id,
+                    target_status=target_status,
+                    current_user=current_user,
+                    now=now,
+                    review_note=clean_reason,
+                    ev=events_by_id.get(meta.event_id),
+                    user_info_map=user_info_map,
+                    label_out=label_holder,
+                )
             succeeded_ids.append(makeup.id)
             succeeded_event_ids.add(ev.id)
         except HTTPException as exc:
@@ -779,6 +844,14 @@ def bulk_review_makeup_requests(
                     id=mid,
                     label=label_holder["label"],
                     reason=str(exc.detail),
+                )
+            )
+        except IntegrityError:
+            skipped.append(
+                BulkActionSkippedItem(
+                    id=mid,
+                    label=label_holder["label"],
+                    reason="Xung đột dữ liệu khi xử lý đơn điểm danh bù (có thể đã được xử lý đồng thời).",
                 )
             )
 
@@ -836,26 +909,33 @@ def review_makeup_request(
         raise HTTPException(status_code=404, detail="Không tìm thấy đơn điểm danh bù.")
 
     clean_note = (payload.review_note or "").strip() or None
-    makeup, ev = _apply_makeup_review(
-        db,
-        makeup_id=makeup_id,
-        event_id=ev_id,
-        user_id=stu_id,
-        target_status=payload.status,
-        current_user=current_user,
-        now=vn_now(),
-        review_note=clean_note,
-        user_info_map={stu_id: (stu_code, stu_name or stu_id)},
-    )
-
     verdict = "PHÊ DUYỆT" if payload.status == "APPROVED" else "TỪ CHỐI"
-    record_audit_log(
-        db,
-        current_user,
-        action=f"{verdict.capitalize()} đơn điểm danh bù",
-        target=f"{stu_code or makeup.user_id} — {ev.title}",
-        detail=clean_note or "",
-        event_id=ev.id,
-    )
-    db.commit()
+    try:
+        makeup, ev = _apply_makeup_review(
+            db,
+            makeup_id=makeup_id,
+            event_id=ev_id,
+            user_id=stu_id,
+            target_status=payload.status,
+            current_user=current_user,
+            now=vn_now(),
+            review_note=clean_note,
+            user_info_map={stu_id: (stu_code, stu_name or stu_id)},
+        )
+
+        record_audit_log(
+            db,
+            current_user,
+            action=f"{verdict.capitalize()} đơn điểm danh bù",
+            target=f"{stu_code or makeup.user_id} — {ev.title}",
+            detail=clean_note or "",
+            event_id=ev.id,
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Xung đột dữ liệu khi xử lý đơn điểm danh bù (có thể đã được xử lý đồng thời).",
+        )
     return MessageResponse(message=f"Đã {verdict} yêu cầu điểm danh bù thành công.")

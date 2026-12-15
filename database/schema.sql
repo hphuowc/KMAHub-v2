@@ -2,7 +2,7 @@
 -- KMA Hub — Hệ thống Quản lý Sự kiện & Điểm danh Sinh viên KMA
 -- Database Schema: MySQL 8.0+
 -- File: database/schema.sql
--- Gồm 16 bảng chuẩn hóa quan hệ 3NF, hỗ trợ UTF8MB4 & InnoDB Foreign Keys
+-- Gồm 18 bảng chuẩn hóa quan hệ 3NF, hỗ trợ UTF8MB4 & InnoDB Foreign Keys
 -- (Múi giờ thống nhất: Asia/Ho_Chi_Minh +07:00)
 -- ============================================================================
 
@@ -14,6 +14,7 @@ USE `kma_hub`;
 
 SET FOREIGN_KEY_CHECKS = 0;
 
+DROP TABLE IF EXISTS `refresh_tokens`;
 DROP TABLE IF EXISTS `revoked_tokens`;
 DROP TABLE IF EXISTS `login_history`;
 DROP TABLE IF EXISTS `audit_logs`;
@@ -241,7 +242,7 @@ CREATE TABLE `attendances` (
   `liveness_passed` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '1 nếu đạt Active Liveness (quay đầu) + MiniFASNet',
   `liveness_score` DECIMAL(5, 2) DEFAULT NULL COMMENT 'Điểm xác suất người thật MiniFASNet (0-100%)',
   `liveness_challenge` VARCHAR(30) DEFAULT NULL COMMENT 'Thử thách quay đầu (LEFT / RIGHT)',
-  `verification_mode` VARCHAR(20) NOT NULL DEFAULT 'gps_only' COMMENT 'kiosk_qr hoặc gps_only',
+  `verification_mode` VARCHAR(20) NOT NULL DEFAULT 'gps_only' COMMENT 'kiosk_qr, gps_only hoặc makeup',
   `attempt_count` INT NOT NULL DEFAULT 1 COMMENT 'Số lần thử trước khi chốt bản ghi',
 
   -- Kết quả đánh giá
@@ -291,7 +292,8 @@ CREATE TABLE `attendance_challenges` (
 
   CONSTRAINT `fk_challenge_event` FOREIGN KEY (`event_id`) REFERENCES `events` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_challenge_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
-  INDEX `idx_challenge_user_event` (`user_id`, `event_id`, `expires_at`)
+  INDEX `idx_challenge_user_event` (`user_id`, `event_id`, `expires_at`),
+  INDEX `idx_challenge_expires_at` (`expires_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Phiên thử thách Liveness 1 lần dùng';
 
 
@@ -315,7 +317,9 @@ CREATE TABLE `makeup_requests` (
   CONSTRAINT `fk_makeup_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_makeup_reviewer` FOREIGN KEY (`reviewer_id`) REFERENCES `users` (`id`) ON DELETE SET NULL,
   INDEX `idx_makeup_status` (`status`),
-  INDEX `idx_makeup_user` (`user_id`)
+  INDEX `idx_makeup_user` (`user_id`),
+  INDEX `idx_makeup_event_user_status` (`event_id`, `user_id`, `status`),
+  INDEX `idx_makeup_event_status` (`event_id`, `status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Yêu cầu xin điểm danh bù';
 
 
@@ -327,6 +331,7 @@ CREATE TABLE `makeup_evidences` (
   `makeup_request_id` INT NOT NULL,
   `image_url` VARCHAR(255) NOT NULL COMMENT 'Đường dẫn ảnh minh chứng có mặt tại sự kiện',
   `image_sha256` VARCHAR(64) DEFAULT NULL COMMENT 'SHA-256 ảnh minh chứng chống dùng chung giữa nhiều SV (AC-05)',
+  `image_phash` VARCHAR(16) DEFAULT NULL COMMENT '64-bit dHash ảnh minh chứng chống tái sử dụng ảnh đã chỉnh sửa nhẹ',
   `file_name` VARCHAR(150) DEFAULT NULL COMMENT 'Tên file gốc',
   `image_order` TINYINT NOT NULL DEFAULT 1 COMMENT 'Thứ tự ảnh 1, 2, 3',
   `uploaded_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -334,7 +339,8 @@ CREATE TABLE `makeup_evidences` (
   CONSTRAINT `fk_evidence_makeup` FOREIGN KEY (`makeup_request_id`) REFERENCES `makeup_requests` (`id`) ON DELETE CASCADE,
   INDEX `idx_evidence_req` (`makeup_request_id`),
   INDEX `idx_makeup_evidences_image_url` (`image_url`),
-  INDEX `idx_makeup_evidences_sha256` (`image_sha256`)
+  INDEX `idx_makeup_evidences_sha256` (`image_sha256`),
+  INDEX `idx_makeup_evidences_phash` (`image_phash`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Minh chứng ảnh đính kèm đơn điểm danh bù';
 
 
@@ -357,6 +363,7 @@ CREATE TABLE `system_configs` (
 CREATE TABLE `notifications` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `user_id` VARCHAR(36) DEFAULT NULL COMMENT 'Người nhận cụ thể (NULL nếu gửi theo role/toàn trường)',
+  `event_id` VARCHAR(50) DEFAULT NULL COMMENT 'Mã sự kiện liên quan (nếu có, SET NULL khi xóa SK)',
   `target_role` ENUM('all', 'student', 'btc', 'admin') NOT NULL DEFAULT 'all' COMMENT 'Vai trò đích nhận thông báo',
   `title` VARCHAR(150) NOT NULL COMMENT 'Tiêu đề thông báo',
   `content` TEXT NOT NULL COMMENT 'Nội dung thông báo (văn bản thuần, chống XSS)',
@@ -366,7 +373,11 @@ CREATE TABLE `notifications` (
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
   CONSTRAINT `fk_notif_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
-  INDEX `idx_notif_role_user` (`target_role`, `user_id`, `is_read`)
+  CONSTRAINT `fk_notif_event` FOREIGN KEY (`event_id`) REFERENCES `events` (`id`) ON DELETE SET NULL,
+  INDEX `idx_notif_event_id` (`event_id`),
+  INDEX `idx_notif_role_user` (`target_role`, `user_id`, `is_read`),
+  INDEX `idx_notif_user_created` (`user_id`, `created_at`),
+  INDEX `idx_notif_role_created` (`target_role`, `created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Hệ thống thông báo đẩy';
 
 
@@ -439,3 +450,26 @@ CREATE TABLE `revoked_tokens` (
 
   INDEX `idx_revoked_tokens_expires_at` (`expires_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Danh sách JWT đã thu hồi (denylist)';
+
+
+-- ----------------------------------------------------------------------------
+-- 17. Bảng `refresh_tokens`: Refresh Token xoay vòng (HttpOnly Cookie + Reuse Detection)
+-- ----------------------------------------------------------------------------
+CREATE TABLE `refresh_tokens` (
+  `id` BIGINT AUTO_INCREMENT PRIMARY KEY,
+  `user_id` VARCHAR(36) NOT NULL COMMENT 'Khóa ngoại người dùng (users.id)',
+  `token_hash` VARCHAR(64) NOT NULL UNIQUE COMMENT 'SHA-256 hex digest của refresh token',
+  `family_id` VARCHAR(36) NOT NULL COMMENT 'UUID định danh chuỗi xoay vòng phát hiện tái sử dụng',
+  `remember_me` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '1: Persistent 7 ngày, 0: Session cookie 12 giờ',
+  `expires_at` DATETIME NOT NULL COMMENT 'Thời điểm hết hạn (UTC naive)',
+  `revoked_at` DATETIME DEFAULT NULL COMMENT 'Thời điểm bị thu hồi (UTC naive)',
+  `replaced_by_id` BIGINT DEFAULT NULL COMMENT 'ID refresh token kế nhiệm sau khi xoay vòng',
+  `ip_address` VARCHAR(64) DEFAULT NULL COMMENT 'Địa chỉ IP cấp/xoay vòng token',
+  `user_agent` VARCHAR(255) DEFAULT NULL COMMENT 'User-Agent thiết bị',
+  `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT 'Thời điểm tạo (UTC naive)',
+
+  CONSTRAINT `fk_refresh_tokens_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+  INDEX `idx_refresh_tokens_user_id` (`user_id`),
+  INDEX `idx_refresh_tokens_family_id` (`family_id`),
+  INDEX `idx_refresh_tokens_expires_at` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Refresh Token xoay vòng qua HttpOnly Cookie';

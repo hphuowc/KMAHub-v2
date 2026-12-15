@@ -19,8 +19,12 @@ logger = logging.getLogger(__name__)
 
 MODELS_DIR = os.path.realpath(os.path.join(os.path.dirname(__file__), "..", "models"))
 
-# Optional SHA-256 checksums for model integrity verification (populate with pinned digests to enforce)
-EXPECTED_MODEL_SHA256: Dict[str, str] = {}
+# Mandatory pinned SHA-256 checksums for ONNX model supply-chain integrity (fail-closed)
+EXPECTED_MODEL_SHA256: Dict[str, str] = {
+    "det_500m.onnx": "5e4447f50245bbd7966bd6c0fa52938c61474a04ec7def48753668a9d8b4ea3a",
+    "w600k_mbf.onnx": "9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f",
+    "minifasnet_v2.onnx": "b32929adc2d9c34b9486f8c4c7bc97c1b69bc0ea9befefc380e4faae4e463907",
+}
 
 BUFFALO_SC_URL = "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_sc.zip"
 MINIFASNET_URLS = [
@@ -42,11 +46,15 @@ def compute_file_sha256(path: str) -> str:
 
 
 def verify_model_checksum(path: str, expected_map: Dict[str, str] = EXPECTED_MODEL_SHA256) -> str:
-    """Computes SHA-256 and raises ValueError if an expected digest is configured and does not match."""
+    """Computes SHA-256 and fails closed if a pinned digest is missing or does not match."""
     fname = os.path.basename(path)
-    actual = compute_file_sha256(path)
     expected = (expected_map or {}).get(fname)
-    if expected and actual.lower() != expected.strip().lower():
+    if not expected or not expected.strip():
+        raise ValueError(
+            f"Missing pinned SHA-256 digest for model '{fname}' in EXPECTED_MODEL_SHA256 (fail-closed)."
+        )
+    actual = compute_file_sha256(path)
+    if actual.lower() != expected.strip().lower():
         raise ValueError(
             f"SHA-256 mismatch for {fname}: expected {expected}, got {actual}"
         )

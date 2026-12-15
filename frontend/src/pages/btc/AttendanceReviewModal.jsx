@@ -122,7 +122,11 @@ export default function AttendanceReviewModal({
             <div>
               <strong>Chế độ:</strong>{' '}
               <span className="badge badge-neutral">
-                {modalItem.data.verification_mode === 'kiosk_qr' ? 'Kiosk QR 5s' : 'Định vị GPS'}
+                {modalItem.data.verification_mode === 'kiosk_qr'
+                  ? 'Kiosk QR'
+                  : modalItem.data.verification_mode === 'makeup'
+                  ? 'Điểm danh bù'
+                  : 'Định vị GPS'}
               </span>
             </div>
           </div>

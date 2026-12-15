@@ -19,10 +19,14 @@ export default function MakeupRequestsView({
   onReviewMakeup,
 }) {
   const selectAllRef = useRef(null);
+  const mobileSelectAllRef = useRef(null);
 
   useEffect(() => {
     if (selectAllRef.current) {
       selectAllRef.current.indeterminate = somePageSelected;
+    }
+    if (mobileSelectAllRef.current) {
+      mobileSelectAllRef.current.indeterminate = somePageSelected;
     }
   }, [somePageSelected]);
 
@@ -151,6 +155,26 @@ export default function MakeupRequestsView({
           </tbody>
         </table>
       </div>
+
+      {selectablePageCount > 0 && (
+        <div className="kma-mobile-select-all-bar">
+          <label>
+            <input
+              ref={mobileSelectAllRef}
+              type="checkbox"
+              aria-label="Chọn tất cả đơn điểm danh bù trên trang này"
+              checked={allPageSelected}
+              onChange={onToggleSelectPage}
+            />
+            <span>Chọn tất cả trên trang này ({selectablePageCount})</span>
+          </label>
+          {selectedIds.size > 0 && (
+            <span style={{ color: 'var(--color-primary)', fontSize: 12.5 }}>
+              Đã chọn {selectedIds.size}
+            </span>
+          )}
+        </div>
+      )}
 
       <div className="kma-mobile-card-list">
         {rows.map((mk) => {

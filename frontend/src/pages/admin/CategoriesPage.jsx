@@ -176,17 +176,23 @@ export default function CategoriesPage() {
       <div className="grid grid-cols-3 gap-6" style={{ marginBottom: 24 }}>
         <div className="stat-card">
           <div className="stat-label">Tổng nhóm danh mục</div>
-          <div className="stat-value">{categories.length}</div>
+          <div className="stat-value">
+            {loading ? '—' : categories.length.toLocaleString('vi-VN')}
+          </div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Đang kích hoạt</div>
           <div className="stat-value" style={{ color: 'var(--color-success)' }}>
-            {categories.filter((c) => c.is_active !== false).length}
+            {loading
+              ? '—'
+              : categories.filter((c) => c.is_active !== false).length.toLocaleString('vi-VN')}
           </div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Sự kiện toàn trường</div>
-          <div className="stat-value text-primary">{totalEventsInCats}</div>
+          <div className="stat-value text-primary">
+            {loading ? '—' : totalEventsInCats.toLocaleString('vi-VN')}
+          </div>
         </div>
       </div>
 
@@ -198,7 +204,8 @@ export default function CategoriesPage() {
         ) : categories.length === 0 ? (
           <div className="kma-table-empty">Chưa có danh mục sự kiện nào trong hệ thống.</div>
         ) : (
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <>
+          <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
             <table className="admin-compact-table">
               <thead>
                 <tr>
@@ -265,6 +272,70 @@ export default function CategoriesPage() {
               </tbody>
             </table>
           </div>
+
+          <div className="kma-mobile-card-list">
+            {categories.map((c) => {
+              const drlLabel =
+                c.min_drl === c.max_drl ? `+${c.min_drl} ĐRL` : `+${c.min_drl} đến +${c.max_drl} ĐRL`;
+              const inUse = (c.event_count || 0) > 0;
+              return (
+                <article key={c.id} className="kma-mobile-card">
+                  <div className="kma-mobile-card-head">
+                    <div style={{ minWidth: 0 }}>
+                      <div className="kma-mobile-card-title">{c.name}</div>
+                      <div className="kma-mobile-card-sub" style={{ color: 'var(--color-primary)', fontWeight: 700 }}>
+                        {c.code}
+                      </div>
+                    </div>
+                    <span className={`badge ${c.is_active !== false ? 'badge-success' : 'badge-neutral'}`}>
+                      {c.is_active !== false ? 'Đang áp dụng' : 'Đang ẩn'}
+                    </span>
+                  </div>
+
+                  {c.description && (
+                    <div className="kma-mobile-card-meta">
+                      <div>{c.description}</div>
+                    </div>
+                  )}
+
+                  <div className="kma-mobile-card-kv-grid">
+                    <div>
+                      <span className="kma-mobile-kv-label">Khung ĐRL</span>
+                      <span className="badge badge-success">{drlLabel}</span>
+                    </div>
+                    <div>
+                      <span className="kma-mobile-kv-label">Số sự kiện</span>
+                      <strong>{c.event_count || 0} sự kiện</strong>
+                    </div>
+                  </div>
+
+                  <div className="kma-mobile-card-actions">
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      onClick={() => openEdit(c)}
+                    >
+                      Sửa
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${inUse ? 'btn-ghost' : 'btn-danger'}`}
+                      disabled={inUse || deletingId === c.id}
+                      title={
+                        inUse
+                          ? `Không thể xóa danh mục đang có ${c.event_count} sự kiện sử dụng`
+                          : 'Xóa danh mục'
+                      }
+                      onClick={() => handleDelete(c)}
+                    >
+                      {deletingId === c.id ? 'Đang xóa...' : 'Xóa'}
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+          </>
         )}
       </div>
 
@@ -292,7 +363,7 @@ export default function CategoriesPage() {
             </div>
             <div className="form-group">
               <label className="form-label" htmlFor="catSlug">
-                Nhóm bộ lọc sinh viên
+                Màu sắc thẻ sự kiện (Theme)
               </label>
               <select
                 id="catSlug"

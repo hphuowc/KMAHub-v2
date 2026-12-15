@@ -72,6 +72,13 @@ export default function AccountInfoPage({ roleOverride }) {
     else if (role === 'admin') document.title = 'Hồ sơ Quản trị viên — KMA Hub';
     else document.title = 'Thông tin sinh viên — KMA Hub';
     refreshProfile();
+  }, [role, refreshProfile]);
+
+  useEffect(() => {
+    if (user.mustChangePassword) {
+      setLoadingLogins(false);
+      return undefined;
+    }
     loadLoginHistory();
     return () => {
       if (loginAbortRef.current) {
@@ -79,7 +86,7 @@ export default function AccountInfoPage({ roleOverride }) {
         loginAbortRef.current = null;
       }
     };
-  }, [role, refreshProfile, loadLoginHistory]);
+  }, [user.mustChangePassword, loadLoginHistory]);
 
   const loginYears = useMemo(
     () => extractAvailableYears(loginHistory, (r) => r.logged_in_at),
@@ -114,6 +121,7 @@ export default function AccountInfoPage({ roleOverride }) {
   }, [user.mustChangePassword]);
 
   const closePasswordModal = useCallback(() => {
+    if (savingPw) return;
     setPasswordModalOpen(false);
     setOldPassword('');
     setNewPassword('');
@@ -122,12 +130,18 @@ export default function AccountInfoPage({ roleOverride }) {
     setShowNewPw(false);
     setShowConfirmPw(false);
     setPwError('');
-  }, []);
+  }, [savingPw]);
 
   const handlePasswordSubmit = async (e) => {
     e.preventDefault();
     if (savingPw) return;
     setPwError('');
+    if (!oldPassword) {
+      const msg = 'Vui lòng nhập mật khẩu hiện tại.';
+      setPwError(msg);
+      toast.error(msg);
+      return;
+    }
     if (newPassword.length < 6) {
       const msg = 'Mật khẩu mới phải có ít nhất 6 ký tự.';
       setPwError(msg);
@@ -668,6 +682,7 @@ export default function AccountInfoPage({ roleOverride }) {
             <button
               type="button"
               className="btn btn-ghost btn-sm"
+              disabled={savingPw}
               onClick={closePasswordModal}
             >
               Hủy

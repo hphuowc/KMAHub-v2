@@ -3,12 +3,19 @@ KMA Hub — Authentication API Router (Hardened SEC-05, SEC-11, R2-DEC-02)
 File: backend/app/routers/auth.py
 """
 
+from datetime import datetime, timedelta, timezone
+import hashlib
+import secrets
 from typing import List, Optional
+from urllib.parse import urlparse
+import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
 
+from ..core.config import settings
 from ..core.database import get_db
 from ..core.time_utils import apply_year_month_filter
 from ..core.security import (
@@ -19,7 +26,7 @@ from ..core.security import (
     decode_access_token,
 )
 from ..core.dependencies import get_current_user, security_scheme
-from ..models.models import AuditLog, Event, LoginHistory, User
+from ..models.models import AuditLog, Event, LoginHistory, RefreshToken, User
 from ..schemas.schemas import (
     AuditLogResponse,
     LoginRequest,
@@ -30,7 +37,12 @@ from ..schemas.schemas import (
     LoginHistoryResponse,
 )
 from ..services.event_helpers import serialize_user
-from ..services.login_history_service import extract_client_ip, parse_device_label, record_login_event
+from ..services.login_history_service import (
+    extract_client_ip,
+    normalize_ip_for_rate_limit,
+    parse_device_label,
+    record_login_event,
+)
 from ..services.rate_limiter import SlidingWindowLimiter, revoke_jti
 from ..services.system_config_service import apply_audit_action_group_filter, escape_like, record_audit_log
 
@@ -38,14 +50,135 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 
 # -----------------------------------------------------------------------------
 # SEC-11, SEC-02 & F-04: Shared bounded sliding-window login brute-force rate limiters
-# - Per IP (20 / 5 min)
-# - Per (IP, raw_username) and (IP, canonical uid) (8 / 5 min) -> prevents username/email/MSSV alias doubling
+# - Per IP / IPv6 /64 (100 / 5 min) -> accommodates shared KMA campus Wi-Fi NAT
+# - Per (IP, raw_username) and (IP, canonical uid) (6 / 5 min) -> prevents alias doubling
 # - Progressive per-account burst limiter across IPs (20 / 5 min) -> mitigates distributed brute force
 # -----------------------------------------------------------------------------
-_IP_LOGIN_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=20, max_keys=5000)
-_USER_IP_LOGIN_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=8, max_keys=5000)
-_ACCOUNT_BURST_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=20, max_keys=5000)
-_CHANGE_PW_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=5, max_keys=5000)
+_IP_LOGIN_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=100, max_keys=25000)
+_USER_IP_LOGIN_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=6, max_keys=25000)
+_ACCOUNT_BURST_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=20, max_keys=25000)
+_CHANGE_PW_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=5, max_keys=25000)
+
+_LOCAL_DEV_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]", "testserver"}
+
+
+def _utc_now_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _hash_refresh_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _should_use_secure_cookie(request: Request) -> bool:
+    """
+    Sets `Secure` on HTTPS or non-local production hosts.
+    Never sets `Secure=True` on plain HTTP localhost / 127.0.0.1 / testserver so local dev & tests work.
+    """
+    scheme = (request.url.scheme or "").strip().lower()
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+    if scheme == "https" or forwarded_proto == "https":
+        return True
+
+    raw_host = (request.headers.get("host") or request.url.hostname or "").strip().lower()
+    if raw_host.startswith("["):
+        host_only = raw_host.split("]", 1)[0] + "]"
+    else:
+        host_only = raw_host.split(":", 1)[0]
+    if host_only in _LOCAL_DEV_HOSTS:
+        return False
+
+    return (settings.APP_ENV or "").strip().lower() == "production"
+
+
+def _refresh_cookie_path() -> str:
+    return f"{settings.API_PREFIX}/auth"
+
+
+def _set_refresh_cookie(response: Response, request: Request, raw_token: str, remember_me: bool) -> None:
+    kwargs = {
+        "key": settings.REFRESH_COOKIE_NAME,
+        "value": raw_token,
+        "httponly": True,
+        "samesite": "lax",
+        "secure": _should_use_secure_cookie(request),
+        "path": _refresh_cookie_path(),
+    }
+    if remember_me:
+        kwargs["max_age"] = int(settings.REFRESH_TOKEN_EXPIRE_DAYS) * 86400
+    if settings.COOKIE_DOMAIN:
+        kwargs["domain"] = settings.COOKIE_DOMAIN
+    response.set_cookie(**kwargs)
+
+
+def _clear_refresh_cookie(response: Response, request: Request) -> None:
+    kwargs = {
+        "key": settings.REFRESH_COOKIE_NAME,
+        "httponly": True,
+        "samesite": "lax",
+        "secure": _should_use_secure_cookie(request),
+        "path": _refresh_cookie_path(),
+    }
+    if settings.COOKIE_DOMAIN:
+        kwargs["domain"] = settings.COOKIE_DOMAIN
+    response.delete_cookie(**kwargs)
+
+
+def _create_refresh_token_row(
+    db: Session,
+    user: User,
+    request: Request,
+    *,
+    remember_me: bool,
+    family_id: Optional[str] = None,
+) -> tuple[str, RefreshToken]:
+    raw_token = secrets.token_urlsafe(48)
+    now_utc = _utc_now_naive()
+    ttl = (
+        timedelta(days=int(settings.REFRESH_TOKEN_EXPIRE_DAYS))
+        if remember_me
+        else timedelta(hours=int(settings.REFRESH_SESSION_EXPIRE_HOURS))
+    )
+    row = RefreshToken(
+        user_id=user.id,
+        token_hash=_hash_refresh_token(raw_token),
+        family_id=family_id or str(uuid.uuid4()),
+        remember_me=bool(remember_me),
+        expires_at=now_utc + ttl,
+        ip_address=extract_client_ip(request)[:64],
+        user_agent=((request.headers.get("user-agent") or "")[:255] or None),
+        created_at=now_utc,
+    )
+    db.add(row)
+    db.flush()
+    return raw_token, row
+
+
+def _verify_refresh_csrf(request: Request) -> None:
+    """Verifies CSRF via Origin (or Referer fallback) against CORS_ORIGINS or same Host when present."""
+    origin_hdr = (request.headers.get("origin") or "").strip()
+    referer_hdr = (request.headers.get("referer") or "").strip()
+    candidate = origin_hdr or referer_hdr
+    if not candidate:
+        return
+
+    parsed = urlparse(candidate)
+    if not parsed.scheme or not parsed.netloc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Nguồn yêu cầu không hợp lệ (CSRF origin/referer check failed).",
+        )
+
+    normalized_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    allowed_origins = {o.rstrip("/").lower() for o in (settings.CORS_ORIGINS or []) if o}
+    req_host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
+    if normalized_origin in allowed_origins or (req_host and parsed.netloc.lower() == req_host):
+        return
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Nguồn yêu cầu không được phép làm mới phiên đăng nhập.",
+    )
 
 
 def _canonicalize_login_identifier(raw_user: str) -> str:
@@ -157,8 +290,9 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
     user_lower = raw_user.lower()
     pre_lookup_key = _canonicalize_login_identifier(raw_user)
     client_ip = extract_client_ip(request)
+    rate_limit_ip = normalize_ip_for_rate_limit(client_ip)
 
-    _consume_login_rate_limit(client_ip, pre_lookup_key)
+    _consume_login_rate_limit(rate_limit_ip, pre_lookup_key)
 
     user = (
         db.query(User)
@@ -190,7 +324,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         )
 
     canonical_key = f"uid:{user.id}"
-    _consume_canonical_login_rate_limit(client_ip, pre_lookup_key, canonical_key)
+    _consume_canonical_login_rate_limit(rate_limit_ip, pre_lookup_key, canonical_key)
 
     if not verify_password(payload.password, user.password_hash):
         record_login_event(
@@ -223,8 +357,15 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
             detail="Tài khoản của bạn hiện đang bị khóa. Vui lòng liên hệ Quản trị viên.",
         )
 
-    _clear_login_failure(client_ip, pre_lookup_key, canonical_key)
+    _clear_login_failure(rate_limit_ip, pre_lookup_key, canonical_key)
     token = _issue_user_token(user)
+    remember_me = bool(payload.remember_me)
+    raw_refresh_token, _ = _create_refresh_token_row(
+        db,
+        user,
+        request,
+        remember_me=remember_me,
+    )
     fp = user.face_profile
 
     device_label = parse_device_label(request.headers.get("user-agent", ""))
@@ -246,6 +387,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
     db.commit()
 
     response.headers["Cache-Control"] = "no-store"
+    _set_refresh_cookie(response, request, raw_refresh_token, remember_me=remember_me)
     return TokenResponse(
         access_token=token,
         token_type="Bearer",
@@ -266,6 +408,116 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
     )
 
 
+@router.post("/refresh")
+def refresh_access_token(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """
+    Rotates the HttpOnly refresh cookie and returns a short-lived access JWT.
+    - Verifies Origin/Referer CSRF check against CORS_ORIGINS / same Host.
+    - Detects refresh-token reuse (`revoked_at is not None`) and immediately revokes the entire token family.
+    """
+    _verify_refresh_csrf(request)
+
+    raw_cookie = (request.cookies.get(settings.REFRESH_COOKIE_NAME) or "").strip()
+    if not raw_cookie:
+        err_resp = JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": "Không tìm thấy phiên làm mới đăng nhập. Vui lòng đăng nhập lại."},
+            headers={"Cache-Control": "no-store"},
+        )
+        _clear_refresh_cookie(err_resp, request)
+        return err_resp
+
+    token_hash = _hash_refresh_token(raw_cookie)
+    now_utc = _utc_now_naive()
+    token_row = (
+        db.query(RefreshToken)
+        .filter(RefreshToken.token_hash == token_hash)
+        .with_for_update()
+        .first()
+    )
+    if not token_row:
+        err_resp = JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": "Phiên làm mới không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại."},
+            headers={"Cache-Control": "no-store"},
+        )
+        _clear_refresh_cookie(err_resp, request)
+        return err_resp
+
+    # Reuse detection: an already-revoked refresh token was replayed -> revoke entire family!
+    if token_row.revoked_at is not None:
+        (
+            db.query(RefreshToken)
+            .filter(
+                RefreshToken.family_id == token_row.family_id,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .update({RefreshToken.revoked_at: now_utc}, synchronize_session=False)
+        )
+        db.commit()
+        err_resp = JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={
+                "detail": "Phát hiện tái sử dụng phiên đăng nhập bất thường. Toàn bộ phiên liên quan đã bị thu hồi."
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+        _clear_refresh_cookie(err_resp, request)
+        return err_resp
+
+    if token_row.expires_at <= now_utc:
+        token_row.revoked_at = now_utc
+        db.commit()
+        err_resp = JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": "Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại."},
+            headers={"Cache-Control": "no-store"},
+        )
+        _clear_refresh_cookie(err_resp, request)
+        return err_resp
+
+    user = db.query(User).filter(User.id == token_row.user_id).first()
+    if not user or not user.is_active:
+        token_row.revoked_at = now_utc
+        db.commit()
+        err_resp = JSONResponse(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            content={"detail": "Tài khoản không tồn tại hoặc đã bị vô hiệu hóa."},
+            headers={"Cache-Control": "no-store"},
+        )
+        _clear_refresh_cookie(err_resp, request)
+        return err_resp
+
+    # Rotate refresh token atomically inside the same family
+    new_raw_token, new_row = _create_refresh_token_row(
+        db,
+        user,
+        request,
+        remember_me=bool(token_row.remember_me),
+        family_id=token_row.family_id,
+    )
+    token_row.revoked_at = now_utc
+    token_row.replaced_by_id = new_row.id
+    db.commit()
+
+    fresh_access = _issue_user_token(user)
+    user_payload = serialize_user(user).model_dump(mode="json")
+    user_payload["user_id"] = user.student_code or user.username
+    user_payload["db_user_id"] = user.id
+
+    response.headers["Cache-Control"] = "no-store"
+    _set_refresh_cookie(response, request, new_raw_token, remember_me=bool(token_row.remember_me))
+    return {
+        "access_token": fresh_access,
+        "token_type": "bearer",
+        "user": user_payload,
+    }
+
+
 @router.get("/me", response_model=UserResponse)
 def get_me(current_user: User = Depends(get_current_user)):
     """Returns the authenticated user profile information including Admin-managed face status."""
@@ -275,16 +527,17 @@ def get_me(current_user: User = Depends(get_current_user)):
 @router.post("/change-password", response_model=MessageResponse)
 def change_password(
     payload: ChangePasswordRequest,
+    request: Request,
     response: Response,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
     Changes password for the current authenticated user.
-    - SEC-05: Increments `token_version` to revoke all previously issued tokens across devices
-      and returns a fresh `access_token` for the current session.
+    - SEC-05: Increments `token_version` to revoke all previously issued tokens across devices,
+      revokes all active refresh tokens, and issues a fresh access token + refresh cookie.
     - SEC-M01: Per-user sliding-window rate limit (5 failed attempts / 5 min).
-    - R2-DEC-02: Clears `must_change_password` and rejects reusing the default ID/current password.
+    - R2-DEC-02: Clears `must_change_password` and rejects reusing ID/username/email prefix/weak passwords.
     """
     _consume_change_pw_rate_limit(current_user.id)
 
@@ -302,17 +555,20 @@ def change_password(
             detail="Mật khẩu mới không được trùng với mật khẩu hiện tại.",
         )
 
-    default_id_val = (current_user.student_code or current_user.username or "").strip().lower()
-    if default_id_val and payload.new_password.strip().lower() == default_id_val:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Mật khẩu mới không được trùng với mã sinh viên / tên đăng nhập.",
+    new_pw_norm = payload.new_password.strip().lower()
+    disallowed_identity_vals = {
+        v
+        for v in (
+            (current_user.student_code or "").strip().lower(),
+            (current_user.username or "").strip().lower(),
+            (current_user.email or "").split("@", 1)[0].strip().lower(),
         )
-
-    if current_user.role in ("admin", "btc") and payload.new_password.strip() == "123456@":
+        if v
+    }
+    if new_pw_norm in disallowed_identity_vals:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Mật khẩu mới không được trùng với mật khẩu mặc định của hệ thống.",
+            detail="Mật khẩu mới không được trùng với mã sinh viên, tên đăng nhập hoặc tiền tố email.",
         )
 
     new_password_hash = get_password_hash(payload.new_password)
@@ -329,10 +585,41 @@ def change_password(
             detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
         )
 
+    # Preserve remember_me preference if caller currently holds an active refresh cookie
+    remember_me = False
+    raw_cookie = (request.cookies.get(settings.REFRESH_COOKIE_NAME) or "").strip()
+    if raw_cookie:
+        existing_rt = (
+            db.query(RefreshToken)
+            .filter(
+                RefreshToken.token_hash == _hash_refresh_token(raw_cookie),
+                RefreshToken.user_id == locked_user.id,
+            )
+            .first()
+        )
+        if existing_rt is not None:
+            remember_me = bool(existing_rt.remember_me)
+
+    now_utc = _utc_now_naive()
+    (
+        db.query(RefreshToken)
+        .filter(
+            RefreshToken.user_id == locked_user.id,
+            RefreshToken.revoked_at.is_(None),
+        )
+        .update({RefreshToken.revoked_at: now_utc}, synchronize_session=False)
+    )
+
     _clear_change_pw_failure(locked_user.id)
     locked_user.password_hash = new_password_hash
     locked_user.must_change_password = False
     locked_user.token_version = int(locked_user.token_version or 1) + 1
+    fresh_refresh_raw, _ = _create_refresh_token_row(
+        db,
+        locked_user,
+        request,
+        remember_me=remember_me,
+    )
     record_audit_log(
         db,
         locked_user,
@@ -345,6 +632,7 @@ def change_password(
 
     fresh_token = _issue_user_token(locked_user)
     response.headers["Cache-Control"] = "no-store"
+    _set_refresh_cookie(response, request, fresh_refresh_raw, remember_me=remember_me)
     return MessageResponse(
         message="Đổi mật khẩu thành công. Các phiên đăng nhập cũ trên thiết bị khác đã được thu hồi.",
         data={
@@ -356,15 +644,30 @@ def change_password(
 
 @router.post("/logout", response_model=MessageResponse)
 def logout_current_session(
+    request: Request,
+    response: Response,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """F-02: Revokes the current session JWT immediately via transactional server-side `jti` denylist."""
+    """F-02: Revokes the current session JWT (`jti` denylist) and current HttpOnly refresh cookie."""
     if credentials and credentials.credentials:
         payload = decode_access_token(credentials.credentials)
         if payload:
             revoke_jti(payload.get("jti"), payload.get("exp"), db=db)
+
+    raw_cookie = (request.cookies.get(settings.REFRESH_COOKIE_NAME) or "").strip()
+    if raw_cookie:
+        now_utc = _utc_now_naive()
+        (
+            db.query(RefreshToken)
+            .filter(
+                RefreshToken.token_hash == _hash_refresh_token(raw_cookie),
+                RefreshToken.revoked_at.is_(None),
+            )
+            .update({RefreshToken.revoked_at: now_utc}, synchronize_session=False)
+        )
+
     record_audit_log(
         db,
         current_user,
@@ -373,15 +676,18 @@ def logout_current_session(
         detail="Người dùng đăng xuất và thu hồi phiên hiện tại.",
     )
     db.commit()
+    _clear_refresh_cookie(response, request)
     return MessageResponse(message="Đã đăng xuất phiên hiện tại thành công.")
 
 
 @router.post("/logout-all", response_model=MessageResponse)
 def logout_all_sessions(
+    request: Request,
+    response: Response,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """SEC-05: Revokes ALL active JWT tokens for the user by atomically incrementing `token_version`."""
+    """SEC-05: Revokes ALL active JWT tokens and refresh tokens for the user across all devices."""
     locked_user = (
         db.query(User)
         .filter(User.id == current_user.id)
@@ -394,6 +700,15 @@ def logout_all_sessions(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
         )
+    now_utc = _utc_now_naive()
+    (
+        db.query(RefreshToken)
+        .filter(
+            RefreshToken.user_id == locked_user.id,
+            RefreshToken.revoked_at.is_(None),
+        )
+        .update({RefreshToken.revoked_at: now_utc}, synchronize_session=False)
+    )
     locked_user.token_version = int(locked_user.token_version or 1) + 1
     record_audit_log(
         db,
@@ -403,6 +718,7 @@ def logout_all_sessions(
         detail="Thu hồi toàn bộ phiên đăng nhập trên mọi thiết bị.",
     )
     db.commit()
+    _clear_refresh_cookie(response, request)
     return MessageResponse(
         message="Đã thu hồi toàn bộ phiên đăng nhập trên tất cả thiết bị.",
     )

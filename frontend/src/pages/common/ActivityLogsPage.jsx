@@ -217,52 +217,85 @@ export default function ActivityLogsPage({ roleOverride }) {
               : 'Chưa có nhật ký hoạt động nào khớp điều kiện lọc.'}
           </div>
         ) : (
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-            <table>
-              <thead>
-                <tr>
-                  <th>Thời gian</th>
-                  <th>Nhóm</th>
-                  <th>Hành động</th>
-                  <th>Đối tượng</th>
-                  <th>Chi tiết</th>
-                </tr>
-              </thead>
-              <tbody>
-                {pagedLogs.map((l) => {
-                  const grpKey = classifyActionGroup(l);
-                  const grpMeta = ACTION_GROUP_BADGES[grpKey] || ACTION_GROUP_BADGES.system;
-                  return (
-                    <tr key={l.id}>
-                      <td style={{ whiteSpace: 'nowrap', fontSize: 12.5 }}>
-                        {formatDateTimeVN(l.created_at)}
-                      </td>
-                      <td style={{ whiteSpace: 'nowrap' }}>
-                        <span className={`badge ${grpMeta.cls}`}>{grpMeta.label}</span>
-                      </td>
-                      <td style={{ fontWeight: 600, color: 'var(--color-primary)', maxWidth: 220 }}>
+          <>
+            <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Thời gian</th>
+                    <th>Nhóm</th>
+                    <th>Hành động</th>
+                    <th>Đối tượng</th>
+                    <th>Chi tiết</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {pagedLogs.map((l) => {
+                    const grpKey = classifyActionGroup(l);
+                    const grpMeta = ACTION_GROUP_BADGES[grpKey] || ACTION_GROUP_BADGES.system;
+                    return (
+                      <tr key={l.id}>
+                        <td style={{ whiteSpace: 'nowrap', fontSize: 12.5 }}>
+                          {formatDateTimeVN(l.created_at)}
+                        </td>
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          <span className={`badge ${grpMeta.cls}`}>{grpMeta.label}</span>
+                        </td>
+                        <td style={{ fontWeight: 600, color: 'var(--color-primary)', maxWidth: 220 }}>
+                          {formatMetaSeparator(l.action)}
+                        </td>
+                        <td style={{ fontWeight: 600, maxWidth: 240, wordBreak: 'break-word' }}>
+                          {formatMetaSeparator(l.target)}
+                        </td>
+                        <td
+                          style={{
+                            color: 'var(--color-text-secondary)',
+                            fontSize: 12.5,
+                            maxWidth: 320,
+                            wordBreak: 'break-word',
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          {formatMetaSeparator(l.detail) || '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="kma-mobile-card-list">
+              {pagedLogs.map((l) => {
+                const grpKey = classifyActionGroup(l);
+                const grpMeta = ACTION_GROUP_BADGES[grpKey] || ACTION_GROUP_BADGES.system;
+                const detailText = formatMetaSeparator(l.detail);
+                return (
+                  <article key={l.id} className="kma-mobile-card">
+                    <div className="kma-mobile-card-head">
+                      <div className="kma-mobile-card-title" style={{ color: 'var(--color-primary)', fontSize: 14 }}>
                         {formatMetaSeparator(l.action)}
-                      </td>
-                      <td style={{ fontWeight: 600, maxWidth: 240, wordBreak: 'break-word' }}>
-                        {formatMetaSeparator(l.target)}
-                      </td>
-                      <td
-                        style={{
-                          color: 'var(--color-text-secondary)',
-                          fontSize: 12.5,
-                          maxWidth: 320,
-                          wordBreak: 'break-word',
-                          lineHeight: 1.45,
-                        }}
-                      >
-                        {formatMetaSeparator(l.detail) || '—'}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                      </div>
+                      <span className={`badge ${grpMeta.cls}`}>{grpMeta.label}</span>
+                    </div>
+                    <div className="kma-mobile-card-meta">
+                      <div>{formatDateTimeVN(l.created_at)}</div>
+                      {l.target && (
+                        <div style={{ fontWeight: 600, color: 'var(--color-text-primary)', wordBreak: 'break-word' }}>
+                          {formatMetaSeparator(l.target)}
+                        </div>
+                      )}
+                      {detailText && (
+                        <div style={{ color: 'var(--color-text-secondary)', wordBreak: 'break-word', lineHeight: 1.45 }}>
+                          {detailText}
+                        </div>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </>
         )}
         <Pagination
           page={page}

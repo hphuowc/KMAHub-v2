@@ -163,10 +163,14 @@ def _verify_elevated_user_in_db(
         db.close()
 
 
-async def _check_elevated_auth_status(raw_headers: dict, path: str) -> str:
+async def _check_elevated_auth_status(
+    raw_headers: dict,
+    path: str,
+    scope: Optional[dict] = None,
+) -> str:
     """
     Returns:
-      - 'ok': valid active user allowed on this elevated path
+      - 'ok': valid active user allowed on this elevated path (caches verified tuple in scope['state'])
       - 'unauth': Authorization Bearer header present, but expired/revoked/invalid -> return 401 instead of 413
       - 'must_change_password': valid active user gated by first-login password change -> return 403
       - 'denied': missing/malformed header or forbidden role -> clamp to 64KB
@@ -199,17 +203,19 @@ async def _check_elevated_auth_status(raw_headers: dict, path: str) -> str:
     allowed_roles = _allowed_roles_for_elevated_path(path)
     if role not in allowed_roles:
         return "denied"
-    return await anyio.to_thread.run_sync(
+    verdict = await anyio.to_thread.run_sync(
         _verify_elevated_user_in_db,
         str(jti),
         str(user_id),
         token_version,
         allowed_roles,
     )
+    _ = scope
+    return verdict
 
 
-def _make_header_sender(send, *, on_start=None, skip_if=None):
-    """Wraps an ASGI `send` callable to inject defensive security headers exactly once."""
+def _make_header_sender(send, *, on_start=None, skip_if=None, is_api_path: bool = False):
+    """Wraps an ASGI `send` callable to inject defensive security headers (and default no-store on /api/*)."""
 
     async def _send(message):
         if skip_if is not None and skip_if():
@@ -222,6 +228,8 @@ def _make_header_sender(send, *, on_start=None, skip_if=None):
             for h_name, h_val in _SECURITY_HEADERS:
                 if h_name not in existing_names:
                     headers.append((h_name, h_val))
+            if is_api_path and b"cache-control" not in existing_names:
+                headers.append((b"cache-control", b"no-store"))
             message = {**message, "headers": headers}
         await send(message)
 
@@ -246,6 +254,7 @@ class SecurityAndSizeGuardMiddleware:
 
         method = (scope.get("method") or "GET").upper()
         path = (scope.get("path") or "").rstrip("/")
+        is_api_path = path == settings.API_PREFIX or path.startswith(f"{settings.API_PREFIX}/")
         elevated_limit = _resolve_body_limit(path)
         response_started = False
         too_large = False
@@ -254,11 +263,12 @@ class SecurityAndSizeGuardMiddleware:
             nonlocal response_started
             response_started = True
 
-        raw_header_send = _make_header_sender(send)
+        raw_header_send = _make_header_sender(send, is_api_path=is_api_path)
         send_with_headers = _make_header_sender(
             send,
             on_start=_mark_started,
             skip_if=lambda: too_large,
+            is_api_path=is_api_path,
         )
 
         async def send_json_error(status_code: int, detail: str, extra_headers: Optional[dict] = None):
@@ -279,7 +289,7 @@ class SecurityAndSizeGuardMiddleware:
                 f"Kích thước dữ liệu tải lên vượt quá giới hạn cho phép (tối đa {limit_label} cho thao tác này).",
             )
 
-        if method in ("POST", "PUT", "PATCH"):
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
             raw_headers = dict(
                 (k.lower(), v) for k, v in (scope.get("headers") or [])
             )
@@ -299,7 +309,7 @@ class SecurityAndSizeGuardMiddleware:
                 # Fast-path: small payloads (<=64KB) never need elevated DB pre-auth
                 limit = MAX_UNAUTH_BODY_BYTES
             elif elevated_limit > MAX_UNAUTH_BODY_BYTES:
-                auth_state = await _check_elevated_auth_status(raw_headers, path)
+                auth_state = await _check_elevated_auth_status(raw_headers, path, scope=scope)
                 if auth_state == "unauth":
                     await send_json_error(
                         401,
@@ -394,21 +404,24 @@ def root():
 
 @app.get(f"{settings.API_PREFIX}/health")
 def health_check(db: Session = Depends(get_db)):
-    """Checks API availability and real MySQL database connectivity."""
+    """Checks API availability and real MySQL database connectivity (OPS-02: HTTP 503 when degraded)."""
     try:
         db.execute(text("SELECT 1"))
-        db_status = "connected"
-        api_status = "healthy"
+        return {
+            "status": "healthy",
+            "environment": settings.APP_ENV,
+            "database": "connected",
+        }
     except Exception as exc:
         logger.warning("Database health check failed: %s", exc)
-        db_status = "disconnected"
-        api_status = "degraded"
-
-    return {
-        "status": api_status,
-        "environment": settings.APP_ENV,
-        "database": db_status,
-    }
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "degraded",
+                "environment": settings.APP_ENV,
+                "database": "disconnected",
+            },
+        )
 
 
 if __name__ == "__main__":

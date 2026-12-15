@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import { formatShortDate, formatTimeOnly, deriveSemester } from '../../core/dataStore.js';
 import { useClientPagination } from '../../hooks/useClientPagination.js';
@@ -11,17 +11,48 @@ import MonthYearFilter, {
   matchesMonthYear,
 } from '../../components/MonthYearFilter.jsx';
 
+function compareSemestersDesc(a, b) {
+  const parse = (s) => {
+    const m = String(s || '').match(/HK(\d+)\s+(\d{4})/i);
+    if (!m) return { year: -1, term: -1 };
+    return { year: Number(m[2]), term: Number(m[1]) };
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (pa.year !== pb.year) return pb.year - pa.year;
+  if (pa.term !== pb.term) return pb.term - pa.term;
+  return String(b || '').localeCompare(String(a || ''), 'vi');
+}
+
 export default function HistoryPage() {
   const { toast } = useFeedback();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
-  const [semesterFilter, setSemesterFilter] = useState('all');
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [monthFilter, setMonthFilter] = useState('');
-  const [yearFilter, setYearFilter] = useState('');
-  const [searchTerm, setSearchTerm] = useState('');
+  const [semesterFilter, setSemesterFilter] = useState(() => searchParams.get('semester') || 'all');
+  const [statusFilter, setStatusFilter] = useState(() => searchParams.get('status') || 'all');
+  const [monthFilter, setMonthFilter] = useState(() => searchParams.get('month') || '');
+  const [yearFilter, setYearFilter] = useState(() => searchParams.get('year') || '');
+  const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
+
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (semesterFilter !== 'all') next.set('semester', semesterFilter);
+    else next.delete('semester');
+    if (statusFilter !== 'all') next.set('status', statusFilter);
+    else next.delete('status');
+    if (monthFilter) next.set('month', monthFilter);
+    else next.delete('month');
+    if (yearFilter) next.set('year', yearFilter);
+    else next.delete('year');
+    if (searchTerm.trim()) next.set('q', searchTerm.trim());
+    else next.delete('q');
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [semesterFilter, statusFilter, monthFilter, yearFilter, searchTerm, searchParams, setSearchParams]);
 
   const loadHistory = useCallback(async () => {
     setLoading(true);
@@ -106,7 +137,7 @@ export default function HistoryPage() {
 
   const semesters = useMemo(() => {
     const unique = new Set(rows.map((r) => r.semester).filter(Boolean));
-    return Array.from(unique);
+    return Array.from(unique).sort(compareSemestersDesc);
   }, [rows]);
 
   const availableYears = useMemo(
@@ -160,18 +191,20 @@ export default function HistoryPage() {
       <div className="grid grid-cols-3 gap-6 history-kpi-grid" style={{ marginBottom: 24 }}>
         <div className="stat-card">
           <div className="stat-label">Tổng ĐRL tích lũy</div>
-          <div className="stat-value text-primary">+{totalDrl}</div>
+          <div className="stat-value text-primary">
+            {loading ? '—' : `+${totalDrl.toLocaleString('vi-VN')}`}
+          </div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Sự kiện hợp lệ</div>
           <div className="stat-value" style={{ color: 'var(--color-success)' }}>
-            {validCount}
+            {loading ? '—' : validCount.toLocaleString('vi-VN')}
           </div>
         </div>
         <div className="stat-card">
           <div className="stat-label">Cần xử lý / Chờ duyệt</div>
           <div className="stat-value" style={{ color: 'var(--color-warning)' }}>
-            {pendingCount}
+            {loading ? '—' : pendingCount.toLocaleString('vi-VN')}
           </div>
         </div>
       </div>

@@ -1,7 +1,10 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { KmaApi, isAbortError } from '../../core/api.js';
+import { getVietnamDateParts } from '../../core/config.js';
 import { downloadCsv, deriveSemester, describeSemesterMonths } from '../../core/dataStore.js';
 import { useClientPagination } from '../../hooks/useClientPagination.js';
+import { useAuth } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import LoadErrorState from '../../components/LoadErrorState.jsx';
@@ -23,10 +26,23 @@ function compareSemestersDesc(a, b) {
   return String(b || '').localeCompare(String(a || ''), 'vi');
 }
 
-export default function ReportsPage() {
-  const { toast } = useFeedback();
+function formatCompletionPct(attended, registered) {
+  const regs = Number(registered) || 0;
+  const att = Number(attended) || 0;
+  if (regs <= 0) return { num: 0, label: '0.0' };
+  const clamped = Math.min(100, Math.max(0, (att / regs) * 100));
+  return { num: clamped, label: clamped.toFixed(1) };
+}
 
-  const [activeTab, setActiveTab] = useState('events'); // events | drl
+export default function ReportsPage() {
+  const { user } = useAuth();
+  const { toast } = useFeedback();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const isAdmin = user?.role === 'admin';
+
+  const [activeTab, setActiveTab] = useState(() =>
+    searchParams.get('tab') === 'drl' ? 'drl' : 'events'
+  ); // events | drl
   const [exportingXlsx, setExportingXlsx] = useState(false);
 
   // Tab 1: Events overview state
@@ -35,25 +51,79 @@ export default function ReportsPage() {
   const [semesterBounds, setSemesterBounds] = useState({ hk1Start: 8, hk1End: 12 });
   const [loadingEvents, setLoadingEvents] = useState(true);
   const [eventsLoadError, setEventsLoadError] = useState('');
-  const [eventSearch, setEventSearch] = useState('');
-  const [semesterFilter, setSemesterFilter] = useState('all');
-  const [categoryFilter, setCategoryFilter] = useState('all');
-  const [eventMonth, setEventMonth] = useState('');
-  const [eventYear, setEventYear] = useState('');
+  const [eventSearch, setEventSearch] = useState(() => searchParams.get('q') || '');
+  const [semesterFilter, setSemesterFilter] = useState(() => searchParams.get('semester') || 'all');
+  const [categoryFilter, setCategoryFilter] = useState(() => searchParams.get('category') || 'all');
+  const [organizerFilter, setOrganizerFilter] = useState(() => searchParams.get('organizer') || 'all');
+  const [eventMonth, setEventMonth] = useState(() => searchParams.get('month') || '');
+  const [eventYear, setEventYear] = useState(() => searchParams.get('year') || '');
   const [mobileEventFiltersOpen, setMobileEventFiltersOpen] = useState(false);
 
   // Tab 2: Student DRL summary state
   const [drlData, setDrlData] = useState(null);
   const [loadingDrl, setLoadingDrl] = useState(false);
   const [drlLoadError, setDrlLoadError] = useState('');
-  const [drlSearch, setDrlSearch] = useState('');
-  const [debouncedDrlSearch, setDebouncedDrlSearch] = useState('');
-  const [drlSemester, setDrlSemester] = useState('');
-  const [drlCohort, setDrlCohort] = useState('');
-  const [drlClass, setDrlClass] = useState('');
-  const [drlMonth, setDrlMonth] = useState('');
-  const [drlYear, setDrlYear] = useState('');
+  const [drlSearch, setDrlSearch] = useState(() => searchParams.get('drl_q') || '');
+  const [debouncedDrlSearch, setDebouncedDrlSearch] = useState(() => (searchParams.get('drl_q') || '').trim());
+  const [drlSemester, setDrlSemester] = useState(() => searchParams.get('drl_sem') || '');
+  const [drlCohort, setDrlCohort] = useState(() => searchParams.get('drl_cohort') || '');
+  const [drlClass, setDrlClass] = useState(() => searchParams.get('drl_class') || '');
+  const [drlMonth, setDrlMonth] = useState(() => searchParams.get('drl_month') || '');
+  const [drlYear, setDrlYear] = useState(() => searchParams.get('drl_year') || '');
   const [mobileDrlFiltersOpen, setMobileDrlFiltersOpen] = useState(false);
+
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (activeTab === 'drl') next.set('tab', 'drl');
+    else next.delete('tab');
+
+    if (eventSearch.trim()) next.set('q', eventSearch.trim());
+    else next.delete('q');
+    if (semesterFilter !== 'all') next.set('semester', semesterFilter);
+    else next.delete('semester');
+    if (categoryFilter !== 'all') next.set('category', categoryFilter);
+    else next.delete('category');
+    if (isAdmin && organizerFilter !== 'all') next.set('organizer', organizerFilter);
+    else next.delete('organizer');
+    if (eventMonth) next.set('month', eventMonth);
+    else next.delete('month');
+    if (eventYear) next.set('year', eventYear);
+    else next.delete('year');
+
+    if (drlSearch.trim()) next.set('drl_q', drlSearch.trim());
+    else next.delete('drl_q');
+    if (drlSemester) next.set('drl_sem', drlSemester);
+    else next.delete('drl_sem');
+    if (drlCohort) next.set('drl_cohort', drlCohort);
+    else next.delete('drl_cohort');
+    if (drlClass) next.set('drl_class', drlClass);
+    else next.delete('drl_class');
+    if (drlMonth) next.set('drl_month', drlMonth);
+    else next.delete('drl_month');
+    if (drlYear) next.set('drl_year', drlYear);
+    else next.delete('drl_year');
+
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [
+    activeTab,
+    eventSearch,
+    semesterFilter,
+    categoryFilter,
+    isAdmin,
+    organizerFilter,
+    eventMonth,
+    eventYear,
+    drlSearch,
+    drlSemester,
+    drlCohort,
+    drlClass,
+    drlMonth,
+    drlYear,
+    searchParams,
+    setSearchParams,
+  ]);
 
   const eventsReqSeqRef = useRef(0);
   const drlReqSeqRef = useRef(0);
@@ -90,9 +160,9 @@ export default function ReportsPage() {
   }, [toast]);
 
   useEffect(() => {
-    document.title = 'Thống kê & Báo cáo — KMA Hub';
+    document.title = isAdmin ? 'Báo cáo toàn trường & ĐRL — KMA Hub' : 'Thống kê & Báo cáo — KMA Hub';
     loadEventsData();
-  }, [loadEventsData]);
+  }, [isAdmin, loadEventsData]);
 
   // Debounce DRL search input so typing does not spam API requests
   useEffect(() => {
@@ -145,7 +215,6 @@ export default function ReportsPage() {
       const msg = err.message || 'Không thể tải báo cáo tổng hợp ĐRL sinh viên.';
       setDrlLoadError(msg);
       toast.error(msg);
-      setDrlData(null);
     } finally {
       if (drlReqSeqRef.current === reqId) {
         setLoadingDrl(false);
@@ -190,24 +259,51 @@ export default function ReportsPage() {
 
   const availableYears = useMemo(() => {
     const fromEvents = extractAvailableYears(events, (e) => e.start_time);
-    const curYear = new Date().getFullYear();
+    const curYear = getVietnamDateParts(new Date())?.year || new Date().getFullYear();
     const merged = new Set([...fromEvents, curYear]);
     return Array.from(merged).sort((a, b) => b - a);
   }, [events]);
+
+  const organizerOptions = useMemo(() => {
+    if (!isAdmin) return [];
+    const map = new Map();
+    events.forEach((ev) => {
+      const id = String(ev.organizer_id || ev.organizer_name || '').trim();
+      const name = String(ev.organizer_name || '').trim();
+      if (id && name && !map.has(id)) {
+        map.set(id, name);
+      }
+    });
+    return Array.from(map.entries())
+      .map(([id, name]) => ({ id, name }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'vi'));
+  }, [isAdmin, events]);
 
   const filteredEvents = useMemo(() => {
     const q = eventSearch.trim().toLowerCase();
     return enrichedEvents.filter((ev) => {
       const semOk = semesterFilter === 'all' || ev.semester === semesterFilter;
       const catOk = categoryFilter === 'all' || String(ev.category_id) === categoryFilter;
+      const orgKey = String(ev.organizer_id || ev.organizer_name || '').trim();
+      const orgOk = !isAdmin || organizerFilter === 'all' || orgKey === organizerFilter;
       const dateOk = matchesMonthYear(ev.start_time, eventMonth, eventYear);
       const qOk =
         !q ||
         (ev.title || '').toLowerCase().includes(q) ||
-        (ev.location_name || '').toLowerCase().includes(q);
-      return semOk && catOk && dateOk && qOk;
+        (ev.location_name || '').toLowerCase().includes(q) ||
+        (isAdmin && (ev.organizer_name || '').toLowerCase().includes(q));
+      return semOk && catOk && orgOk && dateOk && qOk;
     });
-  }, [enrichedEvents, eventSearch, semesterFilter, categoryFilter, eventMonth, eventYear]);
+  }, [
+    enrichedEvents,
+    eventSearch,
+    semesterFilter,
+    categoryFilter,
+    isAdmin,
+    organizerFilter,
+    eventMonth,
+    eventYear,
+  ]);
 
   const {
     page: eventPage,
@@ -219,7 +315,7 @@ export default function ReportsPage() {
 
   const totalRegs = filteredEvents.reduce((acc, e) => acc + (e.current_seats || 0), 0);
   const totalAttended = filteredEvents.reduce((acc, e) => acc + (e.attended_count || 0), 0);
-  const rate = totalRegs > 0 ? ((totalAttended / totalRegs) * 100).toFixed(1) : '0.0';
+  const rate = formatCompletionPct(totalAttended, totalRegs).label;
 
   // Tab 2 derived data
   const drlItems = useMemo(
@@ -259,6 +355,7 @@ export default function ReportsPage() {
       if (eventSearch.trim()) params.set('search', eventSearch.trim());
       if (semesterFilter !== 'all') params.set('semester', semesterFilter);
       if (categoryFilter !== 'all') params.set('category_id', categoryFilter);
+      if (isAdmin && organizerFilter !== 'all') params.set('organizer_id', organizerFilter);
       if (eventMonth) params.set('month', eventMonth);
       if (eventYear) params.set('year', eventYear);
       const qs = params.toString();
@@ -279,23 +376,36 @@ export default function ReportsPage() {
   };
 
   const handleExportEventsCsv = () => {
+    const headers = isAdmin
+      ? ['Mã sự kiện', 'Tên sự kiện', 'Đơn vị tổ chức (BTC)', 'Học kỳ', 'Địa điểm', 'Đăng ký', 'Điểm danh hợp lệ', 'Tỷ lệ (%)', 'ĐRL']
+      : ['Mã sự kiện', 'Tên sự kiện', 'Học kỳ', 'Địa điểm', 'Đăng ký', 'Điểm danh hợp lệ', 'Tỷ lệ (%)', 'ĐRL'];
     downloadCsv(
       `bao_cao_su_kien_kma_${semesterFilter.replace(/\s+/g, '_')}.csv`,
-      ['Mã sự kiện', 'Tên sự kiện', 'Học kỳ', 'Địa điểm', 'Đăng ký', 'Điểm danh hợp lệ', 'Tỷ lệ (%)', 'ĐRL'],
+      headers,
       filteredEvents.map((ev) => {
-        const pct = ev.current_seats
-          ? (((ev.attended_count || 0) / ev.current_seats) * 100).toFixed(1)
-          : '0.0';
-        return [
-          ev.id,
-          ev.title,
-          ev.semester,
-          ev.location_name,
-          ev.current_seats || 0,
-          ev.attended_count || 0,
-          `${pct}%`,
-          `+${ev.drl_points ?? 0}`,
-        ];
+        const pct = formatCompletionPct(ev.attended_count, ev.current_seats).label;
+        return isAdmin
+          ? [
+              ev.id,
+              ev.title,
+              ev.organizer_name || 'Ban Tổ Chức',
+              ev.semester,
+              ev.location_name,
+              ev.current_seats || 0,
+              ev.attended_count || 0,
+              `${pct}%`,
+              `+${ev.drl_points ?? 0}`,
+            ]
+          : [
+              ev.id,
+              ev.title,
+              ev.semester,
+              ev.location_name,
+              ev.current_seats || 0,
+              ev.attended_count || 0,
+              `${pct}%`,
+              `+${ev.drl_points ?? 0}`,
+            ];
       })
     );
     toast.success(`Đã xuất báo cáo CSV tổng hợp (${filteredEvents.length} sự kiện).`);
@@ -322,6 +432,7 @@ export default function ReportsPage() {
   const activeEventFilterCount = [
     semesterFilter !== 'all',
     categoryFilter !== 'all',
+    isAdmin && organizerFilter !== 'all',
     Boolean(eventMonth),
     Boolean(eventYear),
   ].filter(Boolean).length;
@@ -347,7 +458,7 @@ export default function ReportsPage() {
         }}
       >
         <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', margin: 0 }}>
-          Thống kê &amp; Báo cáo
+          {isAdmin ? 'Báo cáo toàn trường & ĐRL' : 'Thống kê & Báo cáo'}
         </h1>
         <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
           {activeTab === 'events' ? (
@@ -406,21 +517,25 @@ export default function ReportsPage() {
           <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 24 }}>
             <div className="stat-card">
               <div className="stat-label">Sự kiện trong kỳ lọc</div>
-              <div className="stat-value">{filteredEvents.length}</div>
+              <div className="stat-value">
+                {loadingEvents ? '—' : filteredEvents.length.toLocaleString('vi-VN')}
+              </div>
             </div>
             <div className="stat-card">
               <div className="stat-label">Tổng lượt đăng ký</div>
-              <div className="stat-value text-primary">{totalRegs.toLocaleString('vi-VN')}</div>
+              <div className="stat-value text-primary">
+                {loadingEvents ? '—' : totalRegs.toLocaleString('vi-VN')}
+              </div>
             </div>
             <div className="stat-card">
               <div className="stat-label">Đã điểm danh hợp lệ</div>
               <div className="stat-value" style={{ color: 'var(--color-success)' }}>
-                {totalAttended.toLocaleString('vi-VN')}
+                {loadingEvents ? '—' : totalAttended.toLocaleString('vi-VN')}
               </div>
             </div>
             <div className="stat-card">
               <div className="stat-label">Tỷ lệ hoàn tất trung bình</div>
-              <div className="stat-value">{rate}%</div>
+              <div className="stat-value">{loadingEvents ? '—' : `${rate}%`}</div>
             </div>
           </div>
 
@@ -490,6 +605,26 @@ export default function ReportsPage() {
                     ))}
                   </select>
 
+                  {isAdmin && (
+                    <select
+                      className="form-select"
+                      style={{ width: 220 }}
+                      aria-label="Lọc theo Đơn vị tổ chức (BTC)"
+                      value={organizerFilter}
+                      onChange={(e) => {
+                        setOrganizerFilter(e.target.value);
+                        setEventPage(1);
+                      }}
+                    >
+                      <option value="all">Tất cả đơn vị tổ chức (BTC)</option>
+                      {organizerOptions.map((org) => (
+                        <option key={org.id} value={org.id}>
+                          {org.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+
                   <MonthYearFilter
                     month={eventMonth}
                     year={eventYear}
@@ -519,62 +654,106 @@ export default function ReportsPage() {
             ) : pagedEvents.length === 0 ? (
               <div className="kma-table-empty">Không có sự kiện nào trong kỳ lọc.</div>
             ) : (
-              <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Sự kiện</th>
-                      <th>Học kỳ</th>
-                      <th>Đăng ký / Sức chứa</th>
-                      <th>Điểm danh hợp lệ</th>
-                      <th>Tỷ lệ hoàn tất</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pagedEvents.map((ev) => {
-                      const regs = ev.current_seats || 0;
-                      const att = ev.attended_count || 0;
-                      const pct = regs > 0 ? Math.round((att / regs) * 1000) / 10 : 0;
-                      return (
-                        <tr key={ev.id}>
-                          <td>
-                            <div style={{ fontWeight: 700 }}>{ev.title}</div>
-                            <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>
-                              {ev.location_name} | +{ev.drl_points ?? 0} ĐRL
-                            </div>
-                          </td>
-                          <td style={{ whiteSpace: 'nowrap' }}>{ev.semester}</td>
-                          <td style={{ whiteSpace: 'nowrap' }}>
-                            <strong>{regs}</strong> / {ev.max_seats ?? 0}
-                          </td>
-                          <td style={{ fontWeight: 700, color: 'var(--color-success)', whiteSpace: 'nowrap' }}>
-                            {att} SV
-                          </td>
-                          <td style={{ minWidth: 168 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                              <div className="progress-bar" style={{ flex: 1, minWidth: 72 }}>
-                                <div className="progress-fill" style={{ width: `${Math.min(100, pct)}%` }} />
+              <>
+                <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Sự kiện</th>
+                        {isAdmin && <th>Đơn vị tổ chức (BTC)</th>}
+                        <th>Học kỳ</th>
+                        <th>Đăng ký / Sức chứa</th>
+                        <th>Điểm danh hợp lệ</th>
+                        <th>Tỷ lệ hoàn tất</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pagedEvents.map((ev) => {
+                        const regs = ev.current_seats || 0;
+                        const att = ev.attended_count || 0;
+                        const { num: pctNum, label: pctLabel } = formatCompletionPct(att, regs);
+                        return (
+                          <tr key={ev.id}>
+                            <td>
+                              <div style={{ fontWeight: 700 }}>{ev.title}</div>
+                              <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>
+                                {ev.location_name} | +{ev.drl_points ?? 0} ĐRL
                               </div>
-                              <span
-                                style={{
-                                  fontWeight: 700,
-                                  fontSize: 13,
-                                  minWidth: 44,
-                                  textAlign: 'right',
-                                  flexShrink: 0,
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                {pct}%
-                              </span>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                            </td>
+                            {isAdmin && (
+                              <td style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>
+                                {ev.organizer_name || 'Ban Tổ Chức'}
+                              </td>
+                            )}
+                            <td style={{ whiteSpace: 'nowrap' }}>{ev.semester}</td>
+                            <td style={{ whiteSpace: 'nowrap' }}>
+                              <strong>{regs.toLocaleString('vi-VN')}</strong> / {(ev.max_seats ?? 0).toLocaleString('vi-VN')}
+                            </td>
+                            <td style={{ fontWeight: 700, color: 'var(--color-success)', whiteSpace: 'nowrap' }}>
+                              {att.toLocaleString('vi-VN')} SV
+                            </td>
+                            <td style={{ minWidth: 168 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                                <div className="progress-bar" style={{ flex: 1, minWidth: 72 }}>
+                                  <div className="progress-fill" style={{ width: `${pctNum}%` }} />
+                                </div>
+                                <span
+                                  style={{
+                                    fontWeight: 700,
+                                    fontSize: 13,
+                                    minWidth: 44,
+                                    textAlign: 'right',
+                                    flexShrink: 0,
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {pctLabel}%
+                                </span>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="kma-mobile-card-list">
+                  {pagedEvents.map((ev) => {
+                    const regs = ev.current_seats || 0;
+                    const att = ev.attended_count || 0;
+                    const { num: pctNum, label: pctLabel } = formatCompletionPct(att, regs);
+                    return (
+                      <article key={ev.id} className="kma-mobile-card">
+                        <div className="kma-mobile-card-head">
+                          <div className="kma-mobile-card-title">{ev.title}</div>
+                          <span className="badge badge-neutral">{ev.semester}</span>
+                        </div>
+                        <div className="kma-mobile-card-meta">
+                          {isAdmin && <div>BTC: {ev.organizer_name || 'Ban Tổ Chức'}</div>}
+                          <div>{ev.location_name} | +{ev.drl_points ?? 0} ĐRL</div>
+                        </div>
+                        <div className="kma-mobile-card-kv-grid">
+                          <div>
+                            <span className="kma-mobile-kv-label">Đăng ký / Sức chứa</span>
+                            <strong>{regs.toLocaleString('vi-VN')} / {(ev.max_seats ?? 0).toLocaleString('vi-VN')}</strong>
+                          </div>
+                          <div>
+                            <span className="kma-mobile-kv-label">Điểm danh hợp lệ</span>
+                            <strong style={{ color: 'var(--color-success)' }}>{att.toLocaleString('vi-VN')} SV</strong>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                          <div className="progress-bar" style={{ flex: 1 }}>
+                            <div className="progress-fill" style={{ width: `${pctNum}%` }} />
+                          </div>
+                          <span style={{ fontWeight: 700, fontSize: 13, whiteSpace: 'nowrap' }}>{pctLabel}%</span>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </>
             )}
             <Pagination
               page={eventPage}
@@ -588,7 +767,7 @@ export default function ReportsPage() {
         </>
       ) : (
         <>
-          <div className="grid grid-cols-3 gap-6" style={{ marginBottom: 24 }}>
+          <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 24 }}>
             <div className="stat-card">
               <div className="stat-label">Tổng sinh viên</div>
               <div className="stat-value">
@@ -605,6 +784,16 @@ export default function ReportsPage() {
               <div className="stat-label">Tổng ĐRL đã cộng</div>
               <div className="stat-value" style={{ color: 'var(--color-success)' }}>
                 {loadingDrl ? '—' : `+${(drlData?.total_drl_awarded ?? 0).toLocaleString('vi-VN')}`}
+              </div>
+            </div>
+            <div className="stat-card">
+              <div className="stat-label">ĐRL trung bình / SV</div>
+              <div className="stat-value">
+                {loadingDrl
+                  ? '—'
+                  : (drlData?.total_students ?? 0) > 0
+                  ? ((drlData?.total_drl_awarded ?? 0) / drlData.total_students).toFixed(1)
+                  : '0.0'}
               </div>
             </div>
           </div>
@@ -730,76 +919,122 @@ export default function ReportsPage() {
             ) : pagedDrlItems.length === 0 ? (
               <div className="kma-table-empty">Chưa có dữ liệu điểm rèn luyện phù hợp bộ lọc.</div>
             ) : (
-              <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
-                <table>
-                  <thead>
-                    <tr>
-                      <th>MSSV</th>
-                      <th>Họ tên</th>
-                      <th>Lớp / Khóa</th>
-                      <th>Khoa</th>
-                      <th>Hoàn thành / ĐK</th>
-                      <th>Tổng ĐRL</th>
-                      <th>Chi tiết sự kiện</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pagedDrlItems.map((row) => {
-                      const titles = Array.isArray(row.event_titles) ? row.event_titles : [];
-                      return (
-                        <tr key={row.user_id}>
-                          <td style={{ fontWeight: 700, color: 'var(--color-primary)', whiteSpace: 'nowrap' }}>
-                            {row.student_code || '—'}
-                          </td>
-                          <td style={{ fontWeight: 600, minWidth: 150 }}>{row.full_name}</td>
-                          <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>
-                            <div>{row.class_name || '—'}</div>
-                            {row.cohort && (
-                              <div style={{ fontSize: 11.5, color: 'var(--color-text-muted)' }}>
-                                Khóa {row.cohort}
-                              </div>
-                            )}
-                          </td>
-                          <td style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>
-                            {row.department || '—'}
-                          </td>
-                          <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>
-                            <strong style={{ color: 'var(--color-success)' }}>{row.completed_events ?? 0}</strong> /{' '}
-                            {row.registered_events ?? 0}
-                          </td>
-                          <td style={{ whiteSpace: 'nowrap' }}>
-                            <span
-                              className={`badge ${
-                                (row.total_drl ?? 0) > 0 ? 'badge-success' : 'badge-neutral'
-                              }`}
-                            >
-                              +{row.total_drl ?? 0} ĐRL
-                            </span>
-                          </td>
-                          <td style={{ fontSize: 12.5, color: 'var(--color-text-secondary)', maxWidth: 300 }}>
-                            {titles.length === 0 ? (
-                              <span style={{ color: 'var(--color-text-muted)' }}>—</span>
-                            ) : (
-                              <div
-                                title={titles.join(' • ')}
-                                style={{
-                                  display: '-webkit-box',
-                                  WebkitLineClamp: 2,
-                                  WebkitBoxOrient: 'vertical',
-                                  overflow: 'hidden',
-                                  lineHeight: 1.4,
-                                }}
+              <>
+                <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
+                  <table className="admin-compact-table">
+                    <thead>
+                      <tr>
+                        <th>MSSV</th>
+                        <th>Họ tên</th>
+                        <th>Lớp / Khóa</th>
+                        <th>Khoa</th>
+                        <th>Hoàn thành / ĐK</th>
+                        <th>Tổng ĐRL</th>
+                        <th>Chi tiết sự kiện</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pagedDrlItems.map((row) => {
+                        const titles = Array.isArray(row.event_titles) ? row.event_titles : [];
+                        return (
+                          <tr key={row.user_id}>
+                            <td style={{ fontWeight: 700, color: 'var(--color-primary)', whiteSpace: 'nowrap' }}>
+                              {row.student_code || '—'}
+                            </td>
+                            <td style={{ fontWeight: 600, maxWidth: 170, wordBreak: 'break-word' }}>
+                              {row.full_name}
+                            </td>
+                            <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>
+                              <div>{row.class_name || '—'}</div>
+                              {row.cohort && (
+                                <div style={{ fontSize: 11.5, color: 'var(--color-text-muted)' }}>
+                                  Khóa {row.cohort}
+                                </div>
+                              )}
+                            </td>
+                            <td style={{ fontSize: 13, color: 'var(--color-text-secondary)', maxWidth: 160, wordBreak: 'break-word' }}>
+                              {row.department || '—'}
+                            </td>
+                            <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>
+                              <strong style={{ color: 'var(--color-success)' }}>{row.completed_events ?? 0}</strong> /{' '}
+                              {row.registered_events ?? 0}
+                            </td>
+                            <td style={{ whiteSpace: 'nowrap' }}>
+                              <span
+                                className={`badge ${
+                                  (row.total_drl ?? 0) > 0 ? 'badge-success' : 'badge-neutral'
+                                }`}
                               >
-                                {titles.join(' | ')}
-                              </div>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                                +{row.total_drl ?? 0} ĐRL
+                              </span>
+                            </td>
+                            <td style={{ fontSize: 12.5, color: 'var(--color-text-secondary)', maxWidth: 240, wordBreak: 'break-word' }}>
+                              {titles.length === 0 ? (
+                                <span style={{ color: 'var(--color-text-muted)' }}>—</span>
+                              ) : (
+                                <div
+                                  title={titles.join(' | ')}
+                                  style={{
+                                    display: '-webkit-box',
+                                    WebkitLineClamp: 2,
+                                    WebkitBoxOrient: 'vertical',
+                                    overflow: 'hidden',
+                                    lineHeight: 1.4,
+                                  }}
+                                >
+                                  {titles.join(' | ')}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="kma-mobile-card-list">
+                  {pagedDrlItems.map((row) => {
+                    const titles = Array.isArray(row.event_titles) ? row.event_titles : [];
+                    return (
+                      <article key={row.user_id} className="kma-mobile-card">
+                        <div className="kma-mobile-card-head">
+                          <div>
+                            <div className="kma-mobile-card-title">{row.full_name}</div>
+                            <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--color-primary)' }}>
+                              {row.student_code || '—'}
+                            </div>
+                          </div>
+                          <span
+                            className={`badge ${
+                              (row.total_drl ?? 0) > 0 ? 'badge-success' : 'badge-neutral'
+                            }`}
+                          >
+                            +{row.total_drl ?? 0} ĐRL
+                          </span>
+                        </div>
+                        <div className="kma-mobile-card-meta">
+                          <div>
+                            {row.class_name || '—'}
+                            {row.cohort ? ` · Khóa ${row.cohort}` : ''}
+                            {row.department ? ` · ${row.department}` : ''}
+                          </div>
+                          <div>
+                            Hoàn thành:{' '}
+                            <strong style={{ color: 'var(--color-success)' }}>{row.completed_events ?? 0}</strong> /{' '}
+                            {row.registered_events ?? 0} sự kiện
+                          </div>
+                          {titles.length > 0 && (
+                            <div style={{ color: 'var(--color-text-secondary)', lineHeight: 1.4 }}>
+                              {titles.join(' | ')}
+                            </div>
+                          )}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </>
             )}
             <Pagination
               page={drlPage}

@@ -15,6 +15,8 @@ from .models import (
     NotificationRead,
     AuditLog,
     LoginHistory,
+    RevokedToken,
+    RefreshToken,
 )
 
 __all__ = [
@@ -34,4 +36,6 @@ __all__ = [
     "NotificationRead",
     "AuditLog",
     "LoginHistory",
+    "RevokedToken",
+    "RefreshToken",
 ]

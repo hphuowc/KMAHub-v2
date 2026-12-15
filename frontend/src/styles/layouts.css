@@ -113,7 +113,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 64px;
+  height: 60px;
   flex-shrink: 0;
 }
 
@@ -570,6 +570,8 @@
   }
   .navbar-user {
     gap: 6px;
+    height: 60px;
+    margin-left: auto;
   }
   .navbar-user .avatar {
     width: 32px;
@@ -577,7 +579,7 @@
     font-size: 12.5px;
   }
   .navbar-profile-info {
-    max-width: 118px;
+    max-width: 104px;
     overflow: hidden;
   }
   .navbar-profile-info > div {
@@ -586,8 +588,18 @@
     white-space: nowrap;
   }
   .navbar-user .btn-sm {
-    padding: 5px 10px;
-    font-size: 12.5px;
+    padding: 5px 9px;
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 1180px) and (min-width: 641px) {
+  .navbar-user .kma-notif-wrap {
+    order: 10;
+  }
+  .navbar-user .kma-notif-popover {
+    right: 0;
+    left: auto;
   }
 }
 
@@ -736,8 +748,9 @@
     display: grid;
   }
 
-  .student-shell .page-content {
-    padding-bottom: calc(88px + env(safe-area-inset-bottom, 0px));
+  .student-shell .page-content,
+  .student-main {
+    padding-bottom: calc(116px + env(safe-area-inset-bottom, 0px));
   }
 
   /* Sidebar off-canvas for BTC & Admin (above btc-topbar z-index 300) */
@@ -749,13 +762,19 @@
     width: 280px;
     min-height: 100vh;
     z-index: 400;
-    transform: translateX(-100%);
+    transform: translateX(-105%);
+    visibility: hidden;
+    pointer-events: none;
     box-shadow: none;
+    transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), visibility 0s linear 0.3s;
   }
 
   .sidebar.open {
     transform: translateX(0);
+    visibility: visible;
+    pointer-events: auto;
     box-shadow: 4px 0 24px rgba(0, 0, 0, 0.35);
+    transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), visibility 0s linear 0s;
   }
 
   /* BTC main content margin reset */
@@ -805,8 +824,8 @@
     font-size: 22px;
   }
 
-  /* Filter Tabs wrap cleanly on mobile so rightmost tabs are never clipped */
-  .filter-tabs {
+  /* Filter Tabs wrap cleanly on mobile so rightmost tabs are never clipped (except horizontal .filter-scroll) */
+  .filter-tabs:not(.filter-scroll) {
     max-width: 100%;
     overflow-x: visible;
     flex-wrap: wrap;
@@ -1007,6 +1026,16 @@
   .auth-container {
     transition: none !important;
     animation: none !important;
+  }
+  .btn,
+  .card,
+  .stat-card,
+  .event-card,
+  .filter-tab,
+  .sidebar-link,
+  .kma-toast,
+  .kma-modal-dialog,
+  .auth-container {
     transform: none !important;
   }
 }

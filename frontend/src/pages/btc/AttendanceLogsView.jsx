@@ -20,10 +20,14 @@ export default function AttendanceLogsView({
   onRejectLog,
 }) {
   const selectAllRef = useRef(null);
+  const mobileSelectAllRef = useRef(null);
 
   useEffect(() => {
     if (selectAllRef.current) {
       selectAllRef.current.indeterminate = somePageSelected;
+    }
+    if (mobileSelectAllRef.current) {
+      mobileSelectAllRef.current.indeterminate = somePageSelected;
     }
   }, [somePageSelected]);
 
@@ -206,6 +210,26 @@ export default function AttendanceLogsView({
         </table>
       </div>
 
+      {selectablePageCount > 0 && (
+        <div className="kma-mobile-select-all-bar">
+          <label>
+            <input
+              ref={mobileSelectAllRef}
+              type="checkbox"
+              aria-label="Chọn tất cả lượt điểm danh trên trang này"
+              checked={allPageSelected}
+              onChange={onToggleSelectPage}
+            />
+            <span>Chọn tất cả trên trang này ({selectablePageCount})</span>
+          </label>
+          {selectedIds.size > 0 && (
+            <span style={{ color: 'var(--color-primary)', fontSize: 12.5 }}>
+              Đã chọn {selectedIds.size}
+            </span>
+          )}
+        </div>
+      )}
+
       <div className="kma-mobile-card-list">
         {rows.map((row) => {
           const isReview =
@@ -279,31 +303,43 @@ export default function AttendanceLogsView({
                   >
                     {row.distance_meters == null
                       ? row.validation_status === 'MANUAL_APPROVED'
-                        ? 'Thủ công'
+                        ? 'Duyệt thủ công'
                         : '—'
                       : row.gps_valid
                       ? `Trong ${row.distance_meters}m`
-                      : `Lệch ${row.distance_meters}m`}
+                      : `Lệch ${row.distance_meters}m / ${row.radius_meters}m`}
                   </strong>
                 </div>
                 <div>
-                  <span className="kma-mobile-kv-label">Khuôn mặt</span>
-                  <strong
-                    style={{
-                      color:
-                        row.face_match_percent == null
-                          ? 'var(--color-text-muted)'
-                          : row.face_valid
-                          ? 'var(--color-success)'
-                          : 'var(--color-error)',
-                    }}
-                  >
-                    {row.face_match_percent != null
-                      ? `${row.face_match_percent}%`
-                      : row.validation_status === 'MANUAL_APPROVED'
-                      ? 'Thủ công'
-                      : '—'}
-                  </strong>
+                  <span className="kma-mobile-kv-label">Khuôn mặt &amp; Liveness</span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+                    <strong
+                      style={{
+                        color:
+                          row.face_match_percent == null
+                            ? 'var(--color-text-muted)'
+                            : row.face_valid
+                            ? 'var(--color-success)'
+                            : 'var(--color-error)',
+                      }}
+                    >
+                      {row.face_match_percent != null
+                        ? `${row.face_match_percent}%`
+                        : row.validation_status === 'MANUAL_APPROVED'
+                        ? 'Duyệt thủ công'
+                        : '—'}
+                    </strong>
+                    {row.liveness_score !== null && row.liveness_score !== undefined && (
+                      <span
+                        className={`badge ${row.liveness_passed ? 'badge-success' : 'badge-warning'}`}
+                        style={{ fontSize: 11, padding: '2px 7px' }}
+                      >
+                        {row.liveness_passed
+                          ? `Live ✓ (${row.liveness_score}%)`
+                          : `Liveness ${row.liveness_score}%`}
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
 

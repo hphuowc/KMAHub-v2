@@ -21,6 +21,29 @@ export default function StudentLayout() {
   }, [location.pathname]);
 
   useEffect(() => {
+    const mql = window.matchMedia('(max-width: 1024px)');
+    const handleViewportChange = () => {
+      if (!mql.matches || window.innerWidth > 1023) {
+        setMobileMenuOpen(false);
+      }
+    };
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', handleViewportChange);
+    } else if (typeof mql.addListener === 'function') {
+      mql.addListener(handleViewportChange);
+    }
+    window.addEventListener('resize', handleViewportChange);
+    return () => {
+      if (typeof mql.removeEventListener === 'function') {
+        mql.removeEventListener('change', handleViewportChange);
+      } else if (typeof mql.removeListener === 'function') {
+        mql.removeListener(handleViewportChange);
+      }
+      window.removeEventListener('resize', handleViewportChange);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!mobileMenuOpen) return undefined;
     const onKeyDown = (e) => {
       if (e.key === 'Escape') setMobileMenuOpen(false);

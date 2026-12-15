@@ -99,6 +99,7 @@ def bulk_action_events_admin(
                 db.add(
                     Notification(
                         user_id=ev.organizer_id,
+                        event_id=ev.id,
                         target_role="all",
                         title="Tạm khóa sự kiện vi phạm",
                         content=f"Sự kiện \"{ev.title}\": {detail_msg}",
@@ -128,6 +129,7 @@ def bulk_action_events_admin(
                 db.add(
                     Notification(
                         user_id=ev.organizer_id,
+                        event_id=ev.id,
                         target_role="all",
                         title="Mở khóa sự kiện",
                         content=f"Sự kiện \"{ev.title}\": {detail_msg}",
@@ -203,6 +205,7 @@ def update_event_moderation(
         db.add(
             Notification(
                 user_id=ev.organizer_id,
+                event_id=ev.id,
                 target_role="all",
                 title=action,
                 content=f"Sự kiện \"{ev.title}\": {detail}",

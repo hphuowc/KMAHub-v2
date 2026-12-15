@@ -27,7 +27,7 @@ from ...services.system_config_service import (
     get_runtime_config,
     parse_semester_bounds,
 )
-from .common import _owned_events_query
+from .common import _enforce_excel_export_rate_limit, _owned_events_query
 
 router = APIRouter()
 
@@ -270,6 +270,7 @@ def export_btc_drl_summary_excel(
     db: Session = Depends(get_db),
 ):
     """Exports the Student DRL Summary report as a styled .xlsx workbook."""
+    _enforce_excel_export_rate_limit(current_user.id)
     summary = _compute_drl_summary(
         db=db,
         current_user=current_user,
@@ -314,6 +315,7 @@ def export_btc_events_report_excel(
     db: Session = Depends(get_db),
 ):
     """Exports BTC-owned (or all Admin) events report as a styled .xlsx workbook."""
+    _enforce_excel_export_rate_limit(current_user.id)
     cfg = get_runtime_config(db)
     hk1_start = cfg["hk1_start_month"]
     hk1_end = cfg["hk1_end_month"]

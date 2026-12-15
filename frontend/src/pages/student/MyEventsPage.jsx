@@ -1,9 +1,10 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import { KmaApi, isAbortError } from '../../core/api.js';
 import { normalizeVietnamIso } from '../../core/config.js';
 import { formatDateTimeVN, formatEventTimeRange } from '../../core/dataStore.js';
+import { downloadEventIcs } from '../../core/calendarUtils.js';
 import {
   broadcastEventsChanged,
   subscribeEventsChanged,
@@ -18,14 +19,29 @@ import EventStatusBadge from '../../components/EventStatusBadge.jsx';
 export default function MyEventsPage() {
   const { toast, confirm } = useFeedback();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [myEvents, setMyEvents] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [busyEventIds, setBusyEventIds] = useState(() => new Set());
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [searchTerm, setSearchTerm] = useState('');
+  const [statusFilter, setStatusFilter] = useState(() => {
+    const raw = searchParams.get('status') || 'all';
+    return ['all', 'ongoing', 'upcoming', 'ended'].includes(raw) ? raw : 'all';
+  });
+  const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
   const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (statusFilter && statusFilter !== 'all') next.set('status', statusFilter);
+    else next.delete('status');
+    if (searchTerm.trim()) next.set('q', searchTerm.trim());
+    else next.delete('q');
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [statusFilter, searchTerm, searchParams, setSearchParams]);
 
   const loadMyEvents = useCallback(
     async (silent = false) => {
@@ -116,6 +132,14 @@ export default function MyEventsPage() {
         next.delete(ev.id);
         return next;
       });
+    }
+  };
+
+  const handleAddToCalendar = (ev) => {
+    if (downloadEventIcs(ev)) {
+      toast.success(`Đã tải tệp lịch (.ics) cho "${ev.title}".`);
+    } else {
+      toast.error('Sự kiện chưa có thông tin thời gian hợp lệ.');
     }
   };
 
@@ -268,6 +292,16 @@ export default function MyEventsPage() {
                             >
                               Chi tiết
                             </Link>
+                            {ev.status === 'upcoming' && (
+                              <button
+                                type="button"
+                                className="btn btn-outline btn-sm"
+                                title="Tải tệp lịch .ics"
+                                onClick={() => handleAddToCalendar(ev)}
+                              >
+                                Thêm vào lịch
+                              </button>
+                            )}
                             {(ev.status === 'ongoing' || isManualPhaseActive(ev)) && (
                               <button
                                 type="button"
@@ -358,6 +392,15 @@ export default function MyEventsPage() {
                       >
                         Chi tiết
                       </Link>
+                      {ev.status === 'upcoming' && (
+                        <button
+                          type="button"
+                          className="btn btn-outline btn-sm"
+                          onClick={() => handleAddToCalendar(ev)}
+                        >
+                          Thêm vào lịch
+                        </button>
+                      )}
                       {(ev.status === 'ongoing' || isManualPhaseActive(ev)) && (
                         <button
                           type="button"

@@ -3,7 +3,7 @@ KMA Hub — BTC Kiosk QR, Phase Control & Event Registrants Sub-Router
 File: backend/app/routers/btc_modules/kiosk_registrants.py
 """
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Dict, List, Optional
 
@@ -35,13 +35,19 @@ from .common import (
     _assert_event_access,
     _assert_event_mutable,
     _assert_kiosk_phase_window,
+    _enforce_excel_export_rate_limit,
     phase_label_vn,
 )
 
 router = APIRouter()
 
 
-@router.get("/events/{event_id}/kiosk-token", response_model=KioskTokenResponse)
+class KioskTokenSyncResponse(KioskTokenResponse):
+    server_time_ms: int
+    session_nonce_ttl_seconds: int
+
+
+@router.get("/events/{event_id}/kiosk-token", response_model=KioskTokenSyncResponse)
 def get_event_kiosk_token(
     event_id: str,
     current_user: User = Depends(require_role(["btc", "admin"])),
@@ -103,7 +109,10 @@ def get_event_kiosk_token(
         or 0
     )
 
-    return KioskTokenResponse(
+    server_time_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    session_nonce_ttl = max(15, int(settings.SESSION_NONCE_TTL_SECONDS))
+
+    return KioskTokenSyncResponse(
         event_id=ev.id,
         event_title=ev.title,
         location_name=ev.location_name,
@@ -123,6 +132,8 @@ def get_event_kiosk_token(
         checkout_valid_count=phase_counts.get("CHECKOUT", 0),
         pending_review_count=pending_cnt,
         server_time=now,
+        server_time_ms=server_time_ms,
+        session_nonce_ttl_seconds=session_nonce_ttl,
     )
 
 
@@ -356,6 +367,7 @@ def export_event_registrants_excel(
     db: Session = Depends(get_db),
 ):
     """Exports an event's registrants and phase attendance summary as an .xlsx workbook."""
+    _enforce_excel_export_rate_limit(current_user.id)
     ev = _assert_event_access(db, event_id, current_user)
     rows = _load_event_registrant_rows(db, ev, search)
     export_rows = [

@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { KMA_CONFIG, KmaTimeRules } from '../../core/config.js';
 import { KmaApi } from '../../core/api.js';
 import { formatDateTimeVN } from '../../core/dataStore.js';
@@ -14,6 +15,27 @@ import MonthYearFilter, {
   extractAvailableYears,
   matchesMonthYear,
 } from '../../components/MonthYearFilter.jsx';
+
+const MAKEUP_DRAFT_KEY = 'kma_draft_makeup_v1';
+
+function readMakeupDraft() {
+  try {
+    const raw = sessionStorage.getItem(MAKEUP_DRAFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearMakeupDraft() {
+  try {
+    sessionStorage.removeItem(MAKEUP_DRAFT_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function mapMakeupRow(r) {
   const statusMap = {
@@ -44,42 +66,75 @@ function mapMakeupRow(r) {
 export default function MakeupPage() {
   const { refreshNotifications } = useNotifications();
   const { toast } = useFeedback();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialDraftRef = useRef(readMakeupDraft());
 
-  const [activeTab, setActiveTab] = useState('new');
+  const [activeTab, setActiveTab] = useState(() =>
+    searchParams.get('tab') === 'history' ? 'history' : 'new'
+  );
   const [events, setEvents] = useState([]);
+  const [completedEventIds, setCompletedEventIds] = useState(() => new Set());
   const [allowedHours, setAllowedHours] = useState(KMA_CONFIG.TIME_WINDOWS.MAKEUP_AFTER_END_HOURS);
   const [checkoutWindowAfter, setCheckoutWindowAfter] = useState(
     KMA_CONFIG.TIME_WINDOWS.CHECKOUT_AFTER_END_MIN
   );
-  const [selectedEventId, setSelectedEventId] = useState('');
-  const [checkType, setCheckType] = useState('CHECKIN');
-  const [reasonText, setReasonText] = useState('');
+  const [selectedEventId, setSelectedEventId] = useState(() => initialDraftRef.current?.eventId || '');
+  const [checkType, setCheckType] = useState(() => initialDraftRef.current?.checkType || 'CHECKIN');
+  const [reasonText, setReasonText] = useState(() => initialDraftRef.current?.reason || '');
   const [files, setFiles] = useState([]);
+  const [formErrors, setFormErrors] = useState([]);
   const filesRef = useRef([]);
   const [submitting, setSubmitting] = useState(false);
 
   filesRef.current = files;
 
   const [historyRows, setHistoryRows] = useState([]);
-  const [historySearch, setHistorySearch] = useState('');
-  const [historyStatus, setHistoryStatus] = useState('all');
-  const [historyMonth, setHistoryMonth] = useState('');
-  const [historyYear, setHistoryYear] = useState('');
+  const [historySearch, setHistorySearch] = useState(() => searchParams.get('q') || '');
+  const [historyStatus, setHistoryStatus] = useState(() => searchParams.get('status') || 'all');
+  const [historyMonth, setHistoryMonth] = useState(() => searchParams.get('month') || '');
+  const [historyYear, setHistoryYear] = useState(() => searchParams.get('year') || '');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [modalDetail, setModalDetail] = useState(null);
 
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (activeTab === 'history') next.set('tab', 'history');
+    else next.delete('tab');
+    if (historyStatus && historyStatus !== 'all') next.set('status', historyStatus);
+    else next.delete('status');
+    if (historySearch.trim()) next.set('q', historySearch.trim());
+    else next.delete('q');
+    if (historyMonth) next.set('month', historyMonth);
+    else next.delete('month');
+    if (historyYear) next.set('year', historyYear);
+    else next.delete('year');
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [activeTab, historyStatus, historySearch, historyMonth, historyYear, searchParams, setSearchParams]);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setLoadError('');
     try {
-      const [evRes, reqRes, cfgRes] = await Promise.all([
+      const [evRes, reqRes, cfgRes, summaryRes] = await Promise.all([
         KmaApi.get('/events?registered_only=true'),
         KmaApi.get('/makeup/my-requests'),
         KmaApi.get('/attendance/window-config').catch(() => null),
+        KmaApi.get('/attendance/my-summary').catch(() => []),
       ]);
       const evList = Array.isArray(evRes) ? evRes : [];
+      const summaryList = Array.isArray(summaryRes) ? summaryRes : [];
+      const doneSet = new Set(
+        summaryList
+          .filter((row) => row && (row.status === 'valid' || Number(row.earned_drl) > 0))
+          .map((row) => row.event_id)
+      );
+      setCompletedEventIds(doneSet);
+      const selectableEvents = evList.filter((ev) => !doneSet.has(ev.id));
+
       const rawHours = Number(cfgRes?.makeup_hours_after_end);
       const hours =
         Number.isFinite(rawHours) && rawHours > 0
@@ -100,13 +155,17 @@ export default function MakeupPage() {
         setHistoryRows(reqRes.map(mapMakeupRow));
       }
 
-      if (evList.length > 0) {
-        const eligible = evList.find(
+      if (selectableEvents.length > 0) {
+        const eligible = selectableEvents.find(
           (ev) => KmaTimeRules.evaluateMakeupWindow(ev, Date.now(), hours, checkoutAfter).allowed
         );
         setSelectedEventId((prev) =>
-          prev && evList.some((e) => e.id === prev) ? prev : eligible?.id || evList[0].id
+          prev && selectableEvents.some((e) => e.id === prev)
+            ? prev
+            : eligible?.id || selectableEvents[0].id
         );
+      } else {
+        setSelectedEventId('');
       }
     } catch (err) {
       const msg = err.message || 'Không thể tải dữ liệu điểm danh bù.';
@@ -120,9 +179,37 @@ export default function MakeupPage() {
   useEffect(() => {
     document.title = 'Yêu cầu điểm danh bù — KMA Hub';
     loadData();
-    const id = setInterval(() => setNowMs(Date.now()), 30000);
-    return () => clearInterval(id);
   }, [loadData]);
+
+  useEffect(() => {
+    let id = null;
+    const startTimer = () => {
+      if (id !== null) return;
+      id = setInterval(() => {
+        if (!document.hidden) setNowMs(Date.now());
+      }, 30000);
+    };
+    const stopTimer = () => {
+      if (id !== null) {
+        clearInterval(id);
+        id = null;
+      }
+    };
+    const handleVisibility = () => {
+      if (document.hidden) {
+        stopTimer();
+      } else {
+        setNowMs(Date.now());
+        startTimer();
+      }
+    };
+    if (!document.hidden) startTimer();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      stopTimer();
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -130,7 +217,45 @@ export default function MakeupPage() {
     };
   }, []);
 
-  const selectedEv = events.find((e) => e.id === selectedEventId) || events[0] || null;
+  // Auto-save form draft to sessionStorage & warn on unload when dirty
+  const isDirty = reasonText.trim().length > 0 || files.length > 0;
+  useEffect(() => {
+    if (loading) return;
+    try {
+      if (selectedEventId || reasonText.trim()) {
+        sessionStorage.setItem(
+          MAKEUP_DRAFT_KEY,
+          JSON.stringify({
+            eventId: selectedEventId,
+            checkType,
+            reason: reasonText,
+          })
+        );
+      } else {
+        clearMakeupDraft();
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [loading, selectedEventId, checkType, reasonText]);
+
+  useEffect(() => {
+    if (!isDirty) return undefined;
+    const handleBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isDirty]);
+
+  const eligibleEvents = useMemo(
+    () => events.filter((e) => !completedEventIds.has(e.id)),
+    [events, completedEventIds]
+  );
+  const completedCount = events.length - eligibleEvents.length;
+  const selectedEv = eligibleEvents.find((e) => e.id === selectedEventId) || eligibleEvents[0] || null;
+  const isSelectedEventCompleted = Boolean(selectedEv && completedEventIds.has(selectedEv.id));
   useEffect(() => {
     if (selectedEv && !selectedEv.midcheck_enabled && checkType === 'MIDCHECK') {
       setCheckType('CHECKIN');
@@ -140,7 +265,10 @@ export default function MakeupPage() {
     ? KmaTimeRules.evaluateMakeupWindow(selectedEv, nowMs, allowedHours, checkoutWindowAfter)
     : {
         allowed: false,
-        message: 'Bạn chưa có sự kiện đã đăng ký nào để gửi đơn điểm danh bù.',
+        message:
+          completedCount > 0
+            ? 'Tất cả sự kiện bạn đã đăng ký đều đã hoàn tất đủ lượt điểm danh và cộng điểm rèn luyện.'
+            : 'Bạn chưa có sự kiện đã đăng ký nào để gửi đơn điểm danh bù.',
       };
 
   const existingMakeupRequest = useMemo(() => {
@@ -167,10 +295,11 @@ export default function MakeupPage() {
     );
   }, [historyRows, selectedEv?.id, selectedEv?.midcheck_enabled, checkType]);
 
-  const dropzoneDisabled = !makeupWindow.allowed || submitting || files.length >= 3;
+  const dropzoneDisabled =
+    !makeupWindow.allowed || isSelectedEventCompleted || Boolean(existingMakeupRequest) || submitting || files.length >= 3;
 
   const handleFileChange = (e) => {
-    if (!makeupWindow.allowed || submitting || filesRef.current.length >= 3) {
+    if (!makeupWindow.allowed || Boolean(existingMakeupRequest) || submitting || filesRef.current.length >= 3) {
       e.target.value = '';
       return;
     }
@@ -220,16 +349,36 @@ export default function MakeupPage() {
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (submitting) return;
+    setFormErrors([]);
+
+    if (isSelectedEventCompleted) {
+      const msg = 'Sự kiện này bạn đã hoàn tất đủ các lượt điểm danh (+ĐRL), không cần gửi đơn điểm danh bù.';
+      setFormErrors([msg]);
+      toast.warning(msg);
+      return;
+    }
+    if (existingMakeupRequest) {
+      const msg = 'Bạn đã có yêu cầu điểm danh bù cho lượt này.';
+      setFormErrors([msg]);
+      toast.warning(msg);
+      return;
+    }
     if (!selectedEv || !makeupWindow.allowed) {
+      setFormErrors([makeupWindow.message]);
       toast.warning(makeupWindow.message);
       return;
     }
+
+    const errors = [];
     if (reasonText.trim().length < 10) {
-      toast.warning('Vui lòng mô tả lý do gửi đơn rõ ràng (tối thiểu 10 ký tự).');
-      return;
+      errors.push('Vui lòng nhập lý do gửi đơn điểm danh bù rõ ràng (tối thiểu 10 ký tự).');
     }
     if (files.length === 0) {
-      toast.warning('Vui lòng đính kèm ít nhất 1 ảnh minh chứng tham gia sự kiện.');
+      errors.push('Vui lòng đính kèm ít nhất 1 ảnh minh chứng tham gia sự kiện.');
+    }
+    if (errors.length > 0) {
+      setFormErrors(errors);
+      toast.warning(errors[0]);
       return;
     }
 
@@ -244,6 +393,8 @@ export default function MakeupPage() {
       const res = await KmaApi.uploadForm('/makeup/submit', formData);
       toast.success(res?.message || 'Đã gửi yêu cầu điểm danh bù kèm minh chứng thành công!');
 
+      clearMakeupDraft();
+      setFormErrors([]);
       setReasonText('');
       files.forEach((f) => URL.revokeObjectURL(f.previewUrl));
       setFiles([]);
@@ -252,7 +403,9 @@ export default function MakeupPage() {
       await loadData();
       refreshNotifications();
     } catch (err) {
-      toast.error(err.message || 'Không thể gửi đơn điểm danh bù.');
+      const msg = err.message || 'Không thể gửi đơn điểm danh bù.';
+      setFormErrors([msg]);
+      toast.error(msg);
     } finally {
       setSubmitting(false);
     }
@@ -327,7 +480,21 @@ export default function MakeupPage() {
             <h3 style={{ fontSize: 16, margin: 0 }}>Mẫu đơn yêu cầu điểm danh bù</h3>
           </div>
           <div className="card-body">
-            <form onSubmit={handleSubmit}>
+            {formErrors.length > 0 && (
+              <div className="kma-inline-error" role="alert" style={{ marginBottom: 16 }}>
+                {formErrors.length === 1 ? (
+                  formErrors[0]
+                ) : (
+                  <ul style={{ margin: 0, paddingLeft: 18, listStyle: 'disc' }}>
+                    {formErrors.map((errMsg) => (
+                      <li key={errMsg}>{errMsg}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            <form noValidate onSubmit={handleSubmit}>
               <div className="grid grid-cols-2 gap-4">
                 <div className="form-group">
                   <label className="form-label" htmlFor="makeupEventSelect">
@@ -337,19 +504,31 @@ export default function MakeupPage() {
                     id="makeupEventSelect"
                     className="form-select"
                     value={selectedEventId}
-                    onChange={(e) => setSelectedEventId(e.target.value)}
-                    disabled={events.length === 0}
+                    onChange={(e) => {
+                      setSelectedEventId(e.target.value);
+                      if (formErrors.length) setFormErrors([]);
+                    }}
+                    disabled={eligibleEvents.length === 0}
                   >
-                    {events.length === 0 ? (
-                      <option value="">Chưa có sự kiện nào đã đăng ký</option>
+                    {eligibleEvents.length === 0 ? (
+                      <option value="">
+                        {completedCount > 0
+                          ? 'Đã hoàn tất điểm danh mọi sự kiện đã đăng ký'
+                          : 'Chưa có sự kiện nào đã đăng ký'}
+                      </option>
                     ) : (
-                      events.map((ev) => (
+                      eligibleEvents.map((ev) => (
                         <option key={ev.id} value={ev.id}>
                           {ev.title}
                         </option>
                       ))
                     )}
                   </select>
+                  {completedCount > 0 && (
+                    <div className="form-hint">
+                      Đã tự động ẩn {completedCount} sự kiện bạn đã hoàn tất đủ lượt điểm danh (+ĐRL).
+                    </div>
+                  )}
                 </div>
 
                 <div className="form-group">
@@ -440,11 +619,13 @@ export default function MakeupPage() {
                   className="form-input"
                   rows={4}
                   minLength={10}
-                  placeholder="Nhập lý do điểm danh bù"
+                  placeholder="Nhập lý do điểm danh bù (VD: Điện thoại mất kết nối GPS trong hội trường khi check-out...)"
                   value={reasonText}
-                  onChange={(e) => setReasonText(e.target.value)}
-                  disabled={!makeupWindow.allowed || submitting}
-                  required
+                  onChange={(e) => {
+                    setReasonText(e.target.value);
+                    if (formErrors.length) setFormErrors([]);
+                  }}
+                  disabled={!makeupWindow.allowed || isSelectedEventCompleted || submitting}
                 />
                 <div className="form-hint">
                   Tối thiểu 10 ký tự ({reasonText.trim().length}/10).
@@ -542,7 +723,7 @@ export default function MakeupPage() {
                 <button
                   type="submit"
                   className="btn btn-primary"
-                  disabled={submitting || !makeupWindow.allowed}
+                  disabled={submitting || !makeupWindow.allowed || Boolean(existingMakeupRequest)}
                 >
                   {submitting ? 'Đang gửi hồ sơ...' : 'Gửi yêu cầu điểm danh bù'}
                 </button>

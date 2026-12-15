@@ -299,20 +299,20 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
             self.student_user.email,
             self.student_user.student_code,
         ]
-        # 8 failed attempts rotating across username/email/MSSV must fill canonical bucket
-        for i in range(8):
+        # 6 failed attempts rotating across username/email/MSSV must fill canonical bucket
+        for i in range(6):
             r = self.client.post(
                 "/api/auth/login",
                 json={"username": aliases[i % len(aliases)], "password": "wrong_password_123"},
             )
             self.assertEqual(r.status_code, 401, f"Attempt {i + 1} should return 401")
 
-        # 9th attempt via a different alias MUST be blocked with 429
-        r9 = self.client.post(
+        # 7th attempt via a different alias MUST be blocked with 429
+        r7 = self.client.post(
             "/api/auth/login",
             json={"username": self.student_user.email, "password": self.pw_plain},
         )
-        self.assertEqual(r9.status_code, 429)
+        self.assertEqual(r7.status_code, 429)
 
     # ------------------------------------------------------------------
     # SEC-01 / SEC-06 / F-11: RBAC, Security Headers, Body Guard & Password Reset Gate
@@ -485,6 +485,7 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         secret = generate_kiosk_secret()
         slot, _ = compute_kiosk_slot(step_seconds=5)
         payload = build_kiosk_qr_payload("kma_ev_1", secret, slot)
+        self.assertEqual(len(payload.split(":")[2]), 16)
         ok, _ = verify_kiosk_qr_payload(payload, "kma_ev_1", secret, step_seconds=5, grace_slots=1)
         self.assertTrue(ok)
 
@@ -856,7 +857,7 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
 
         # SEC-04: Non-existent institutional alias triggers same canonical 429 threshold before DB lookup
         ghost_id = f"ghost_{self.tag}"
-        for _ in range(4):
+        for _ in range(3):
             r1 = self.client.post("/api/auth/login", json={"username": ghost_id, "password": "wrong"})
             self.assertEqual(r1.status_code, 401)
             r2 = self.client.post(
@@ -2154,6 +2155,1054 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
             [],
             f"Non-owner BTC update_event must reject with 403 BEFORE acquiring FOR UPDATE: {for_update_sqls}",
         )
+
+    # ------------------------------------------------------------------
+    # Production Hardening Regressions (SEC-01, OPS-02, LOG-03, LOG-09)
+    # ------------------------------------------------------------------
+    def test_sec01_rate_limiter_fails_closed_on_bucket_saturation(self):
+        from fastapi import HTTPException
+        from app.services.rate_limiter import SlidingWindowLimiter
+
+        limiter = SlidingWindowLimiter(window_seconds=60, max_requests=3, max_keys=100)
+        # 1. Low-hit (len(q) <= 1) keys are count-aware evicted so 1-hit floods cannot DoS legit logins
+        for i in range(100):
+            allowed, retry_after = limiter.check(f"low_{i}")
+            self.assertTrue(allowed)
+            self.assertEqual(retry_after, 0)
+
+        allowed_legit, retry_legit = limiter.check("legit_user")
+        self.assertTrue(allowed_legit, "Low-hit 1-entry buckets must be evicted to prevent global login DoS")
+        self.assertEqual(retry_legit, 0)
+        self.assertEqual(len(limiter._buckets), 100)
+
+        # 2. When 100% of max_keys are active high-hit buckets (len(q) > 1), limiter MUST fail closed
+        limiter.reset_all()
+        for i in range(100):
+            for _ in range(2):
+                allowed, retry_after = limiter.check(f"key_{i}")
+                self.assertTrue(allowed)
+                self.assertEqual(retry_after, 0)
+
+        allowed_extra, retry_after_extra = limiter.check("key_overflow")
+        self.assertFalse(allowed_extra)
+        self.assertGreater(retry_after_extra, 0)
+        self.assertEqual(len(limiter._buckets), 100)
+        self.assertIn("key_0", limiter._buckets)
+
+        with self.assertRaises(HTTPException) as ctx:
+            limiter.consume("key_overflow_2", "Rate limit saturated")
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertGreater(int(ctx.exception.headers["Retry-After"]), 0)
+
+        # 3. Overly long keys are normalized/hashed to prevent memory exhaustion
+        huge_key = "A" * 50000
+        limiter.reset_all()
+        ok_big, _ = limiter.check(huge_key)
+        self.assertTrue(ok_big)
+        stored_key = next(iter(limiter._buckets.keys()))
+        self.assertLessEqual(len(str(stored_key)), 128)
+
+    def test_ops02_health_endpoint_returns_503_on_db_failure(self):
+        from app.core.database import get_db
+
+        class _BrokenSession:
+            def execute(self, *args, **kwargs):
+                raise RuntimeError("Simulated DB outage")
+
+        def _broken_db():
+            yield _BrokenSession()
+
+        prev_override = app.dependency_overrides.get(get_db)
+        app.dependency_overrides[get_db] = _broken_db
+        try:
+            resp = self.client.get("/api/health")
+            self.assertEqual(resp.status_code, 503, resp.text)
+            body = resp.json()
+            self.assertEqual(body["status"], "degraded")
+            self.assertEqual(body["database"], "disconnected")
+        finally:
+            if prev_override is None:
+                app.dependency_overrides.pop(get_db, None)
+            else:
+                app.dependency_overrides[get_db] = prev_override
+
+    def test_log03_btc_dashboard_total_registrants_excludes_locked_and_cancelled(self):
+        iso_btc = self._create_temp_user("btc", f"btc_dash_{self.tag}", get_password_hash(self.pw_plain))
+        ev_ok = self._create_temp_event(status_val="upcoming", start_offset_hours=3)
+        ev_locked = self._create_temp_event(status_val="upcoming", start_offset_hours=4)
+        ev_locked.moderation_status = "locked"
+        ev_cancelled = self._create_temp_event(status_val="cancelled", start_offset_hours=5)
+        for ev in (ev_ok, ev_locked, ev_cancelled):
+            ev.organizer_id = iso_btc.id
+            ev.organizer_name = iso_btc.full_name
+            self.db.add(EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"))
+        self.db.commit()
+
+        resp = self.client.get("/api/btc/dashboard", headers=_auth_header(iso_btc))
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["total_registrants"], 1)
+
+    def test_log09_makeup_approval_sets_verification_mode_makeup(self):
+        ev = self._create_temp_event(status_val="upcoming", start_offset_hours=3)
+        self.db.add(EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"))
+        mk = MakeupRequest(
+            event_id=ev.id,
+            user_id=self.student_user.id,
+            check_type="CHECKIN",
+            reason="Kiểm thử verification_mode=makeup",
+            status="PENDING_REVIEW",
+        )
+        self.db.add(mk)
+        self.db.commit()
+        self.db.refresh(mk)
+
+        resp = self.client.post(
+            "/api/btc/makeup/bulk-review",
+            headers=_auth_header(self.btc_user),
+            json={"makeup_ids": [mk.id], "action": "approve", "reason": "Hợp lệ"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.json()["succeeded_count"], 1)
+
+        self.db.rollback()
+        att = (
+            self.db.query(Attendance)
+            .filter(
+                Attendance.event_id == ev.id,
+                Attendance.user_id == self.student_user.id,
+                Attendance.check_type == "CHECKIN",
+            )
+            .first()
+        )
+        self.assertIsNotNone(att)
+        self.assertEqual(att.verification_mode, "makeup")
+
+    # ------------------------------------------------------------------
+    # Wave 1 Track A1 Regression Tests (Refresh Cookies, Proxy IP, Media RBAC, Locations, ONNX)
+    # ------------------------------------------------------------------
+    def test_a1_refresh_cookie_rotation_reuse_detection_and_csrf(self):
+        from app.core.config import settings
+        from app.models.models import RefreshToken
+
+        cookie_name = settings.REFRESH_COOKIE_NAME
+        c1 = TestClient(app)
+
+        # 1. Login issues 30-min access token + HttpOnly refresh cookie + Cache-Control: no-store
+        r_login = c1.post(
+            "/api/auth/login",
+            json={"username": self.student_user.username, "password": self.pw_plain, "remember_me": True},
+        )
+        self.assertEqual(r_login.status_code, 200, r_login.text)
+        self.assertEqual(r_login.headers.get("cache-control"), "no-store")
+        set_cookie_hdr = r_login.headers.get("set-cookie") or ""
+        self.assertIn(f"{cookie_name}=", set_cookie_hdr)
+        self.assertIn("HttpOnly", set_cookie_hdr)
+        self.assertIn("SameSite=lax", set_cookie_hdr)
+        rt1 = c1.cookies.get(cookie_name)
+        self.assertTrue(rt1)
+
+        jwt_payload = decode_access_token(r_login.json()["access_token"])
+        self.assertIsNotNone(jwt_payload)
+        ttl_sec = int(jwt_payload["exp"]) - int(jwt_payload["iat"])
+        self.assertLessEqual(ttl_sec, 31 * 60)
+        self.assertGreaterEqual(ttl_sec, 29 * 60)
+
+        # 2. CSRF protection blocks mismatched Origin
+        r_bad_origin = c1.post(
+            "/api/auth/refresh",
+            headers={"Origin": "https://evil-attacker.example"},
+        )
+        self.assertEqual(r_bad_origin.status_code, 403)
+
+        # 3. Valid refresh rotates cookie and returns new access_token + user payload
+        r_ref1 = c1.post("/api/auth/refresh", headers={"Origin": "http://localhost:5173"})
+        self.assertEqual(r_ref1.status_code, 200, r_ref1.text)
+        self.assertEqual(r_ref1.headers.get("cache-control"), "no-store")
+        body1 = r_ref1.json()
+        self.assertEqual(body1["token_type"], "bearer")
+        self.assertTrue(body1["access_token"])
+        self.assertEqual(body1["user"]["id"], self.student_user.id)
+        rt2 = c1.cookies.get(cookie_name)
+        self.assertTrue(rt2)
+        self.assertNotEqual(rt1, rt2)
+
+        # 4. Reuse detection: replaying rt1 revokes ENTIRE family (including rt2!)
+        c_replay = TestClient(app)
+        c_replay.cookies.set(cookie_name, rt1)
+        r_replay = c_replay.post("/api/auth/refresh")
+        self.assertEqual(r_replay.status_code, 401)
+        self.assertEqual(r_replay.headers.get("cache-control"), "no-store")
+
+        # Subsequent refresh with rt2 MUST now also fail with 401 because the family was revoked
+        r_rt2_after_reuse = c1.post("/api/auth/refresh")
+        self.assertEqual(r_rt2_after_reuse.status_code, 401)
+
+        # 5. Logout revokes active refresh cookie
+        c2 = TestClient(app)
+        r_login2 = c2.post(
+            "/api/auth/login",
+            json={"username": self.student_user.username, "password": self.pw_plain, "remember_me": False},
+        )
+        self.assertEqual(r_login2.status_code, 200)
+        tok2 = r_login2.json()["access_token"]
+        rt_before_logout = c2.cookies.get(cookie_name)
+        self.assertTrue(rt_before_logout)
+
+        r_out = c2.post("/api/auth/logout", headers={"Authorization": f"Bearer {tok2}"})
+        self.assertEqual(r_out.status_code, 200)
+
+        c_check = TestClient(app)
+        c_check.cookies.set(cookie_name, rt_before_logout)
+        self.assertEqual(c_check.post("/api/auth/refresh").status_code, 401)
+
+        # Ensure DB rows exist and are revoked
+        self.db.rollback()
+        active_rows = (
+            self.db.query(RefreshToken)
+            .filter(RefreshToken.user_id == self.student_user.id, RefreshToken.revoked_at.is_(None))
+            .count()
+        )
+        self.assertEqual(active_rows, 0)
+
+    def test_a1_change_password_policy_weak_denylist_and_email_prefix(self):
+        from app.core.config import settings
+
+        pw_user = self._create_temp_user(
+            "student",
+            f"pwpol_{self.tag}",
+            get_password_hash("InitStrong@1"),
+            student_code=f"PP{self.tag.upper()[:6]}",
+            must_change_password=True,
+        )
+        self.db.commit()
+
+        c = TestClient(app)
+        r_login = c.post(
+            "/api/auth/login",
+            json={"username": pw_user.username, "password": "InitStrong@1"},
+        )
+        self.assertEqual(r_login.status_code, 200)
+        hdrs = {"Authorization": f"Bearer {r_login.json()['access_token']}"}
+        old_rt = c.cookies.get(settings.REFRESH_COOKIE_NAME)
+
+        # <8 chars -> 422
+        r_short = c.post(
+            "/api/auth/change-password",
+            headers=hdrs,
+            json={"old_password": "InitStrong@1", "new_password": "Abc123!"},
+        )
+        self.assertEqual(r_short.status_code, 422)
+
+        # Whitespace-only -> 422
+        r_ws = c.post(
+            "/api/auth/change-password",
+            headers=hdrs,
+            json={"old_password": "InitStrong@1", "new_password": "        "},
+        )
+        self.assertEqual(r_ws.status_code, 422)
+
+        # Weak password denylist -> 422
+        for weak_pw in ("12345678", "password", "kmahub123", "qwerty123"):
+            r_weak = c.post(
+                "/api/auth/change-password",
+                headers=hdrs,
+                json={"old_password": "InitStrong@1", "new_password": weak_pw},
+            )
+            self.assertEqual(r_weak.status_code, 422, f"Weak password '{weak_pw}' must be rejected")
+
+        # Email prefix match -> 400
+        email_prefix = pw_user.email.split("@", 1)[0]
+        r_prefix = c.post(
+            "/api/auth/change-password",
+            headers=hdrs,
+            json={"old_password": "InitStrong@1", "new_password": email_prefix},
+        )
+        self.assertEqual(r_prefix.status_code, 400)
+
+        # Valid strong password succeeds and rotates refresh cookie
+        r_ok = c.post(
+            "/api/auth/change-password",
+            headers=hdrs,
+            json={"old_password": "InitStrong@1", "new_password": "BrandNew@2026"},
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        new_rt = c.cookies.get(settings.REFRESH_COOKIE_NAME)
+        self.assertTrue(new_rt)
+        self.assertNotEqual(old_rt, new_rt)
+
+        # Old refresh cookie is revoked, new refresh cookie works
+        c_old = TestClient(app)
+        c_old.cookies.set(settings.REFRESH_COOKIE_NAME, old_rt)
+        self.assertEqual(c_old.post("/api/auth/refresh").status_code, 401)
+        self.assertEqual(c.post("/api/auth/refresh").status_code, 200)
+
+    def test_a1_extract_client_ip_getlist_cf_connecting_ip_and_ipv6_bucket(self):
+        from types import SimpleNamespace
+        from starlette.datastructures import Headers
+        from app.core.config import settings
+        from app.services.login_history_service import extract_client_ip, normalize_ip_for_rate_limit
+
+        orig_proxies = list(settings.TRUSTED_PROXY_IPS)
+        orig_cf = bool(settings.TRUST_CF_CONNECTING_IP)
+        try:
+            settings.TRUSTED_PROXY_IPS = ["172.30.99.0/24", "::1/128"]
+            settings.TRUST_CF_CONNECTING_IP = True
+
+            # 1. CF-Connecting-IP prioritized when peer is trusted
+            req_cf = SimpleNamespace(
+                client=SimpleNamespace(host="::ffff:172.30.99.5"),
+                headers=Headers(
+                    raw=[
+                        (b"cf-connecting-ip", b"198.51.100.77"),
+                        (b"x-forwarded-for", b"203.0.113.10, 172.30.99.5"),
+                    ]
+                ),
+            )
+            self.assertEqual(extract_client_ip(req_cf), "198.51.100.77")
+
+            # 2. Untrusted peer cannot spoof CF-Connecting-IP or XFF
+            req_untrusted = SimpleNamespace(
+                client=SimpleNamespace(host="198.51.100.99"),
+                headers=Headers(
+                    raw=[
+                        (b"cf-connecting-ip", b"203.0.113.1"),
+                        (b"x-forwarded-for", b"203.0.113.2"),
+                    ]
+                ),
+            )
+            self.assertEqual(extract_client_ip(req_untrusted), "198.51.100.99")
+
+            # 3. Multiple X-Forwarded-For headers flattened via getlist() right-to-left
+            settings.TRUST_CF_CONNECTING_IP = False
+            req_multi_xff = SimpleNamespace(
+                client=SimpleNamespace(host="::1"),
+                headers=Headers(
+                    raw=[
+                        (b"x-forwarded-for", b"198.51.100.1"),
+                        (b"x-forwarded-for", b"203.0.113.55, 172.30.99.10"),
+                    ]
+                ),
+            )
+            self.assertEqual(extract_client_ip(req_multi_xff), "203.0.113.55")
+        finally:
+            settings.TRUSTED_PROXY_IPS = orig_proxies
+            settings.TRUST_CF_CONNECTING_IP = orig_cf
+
+        # 4. IPv6 /64 rate-limit bucketing groups addresses in same /64 prefix
+        b1 = normalize_ip_for_rate_limit("2001:db8:abcd:1234::1")
+        b2 = normalize_ip_for_rate_limit("2001:db8:abcd:1234:ffff:eeee:dddd:cccc")
+        b3 = normalize_ip_for_rate_limit("2001:db8:abcd:5678::1")
+        self.assertEqual(b1, b2)
+        self.assertNotEqual(b1, b3)
+
+    def test_a1_media_rbac_blocks_locked_events_and_allows_90day_window(self):
+        from datetime import timedelta
+        from app.core.time_utils import vn_now
+        from app.models.models import MakeupEvidence, StudentFaceProfile
+        from app.services.uploads import save_image_bytes
+
+        jpeg_bytes = _make_jpeg_with_exif_and_trailing_bytes()
+        face_url, _ = save_image_bytes(jpeg_bytes, f"face_{self.tag}.jpg", "faces")
+        att_url, _ = save_image_bytes(jpeg_bytes, f"att_{self.tag}.jpg", "attendance")
+        evd_url, _ = save_image_bytes(jpeg_bytes, f"evd_{self.tag}.jpg", "evidences")
+        self.created_upload_urls.extend([face_url, att_url, evd_url])
+
+        self.db.add(
+            StudentFaceProfile(
+                user_id=self.student_user.id,
+                image_url=face_url,
+                file_name="face.jpg",
+            )
+        )
+
+        # Locked BTC-owned event WITH PENDING_REVIEW attendance & makeup
+        ev = self._create_temp_event(status_val="ended", start_offset_hours=-720)  # ended ~30 days ago
+        ev.end_time = vn_now() - timedelta(days=30)
+        ev.moderation_status = "locked"
+        self.db.add(EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"))
+        self.db.add(
+            Attendance(
+                event_id=ev.id,
+                user_id=self.student_user.id,
+                check_type="CHECKIN",
+                captured_image_url=att_url,
+                validation_status="PENDING_REVIEW",
+                is_valid=False,
+            )
+        )
+        mk = MakeupRequest(
+            event_id=ev.id,
+            user_id=self.student_user.id,
+            check_type="CHECKOUT",
+            reason="Test locked media RBAC",
+            status="PENDING_REVIEW",
+        )
+        self.db.add(mk)
+        self.db.flush()
+        self.db.add(MakeupEvidence(makeup_request_id=mk.id, image_url=evd_url, file_name="evd.jpg"))
+        self.db.commit()
+
+        btc_hdrs = _auth_header(self.btc_user)
+        admin_hdrs = _auth_header(self.admin_user)
+        stu_hdrs = _auth_header(self.student_user)
+
+        # Locked event MUST block BTC on faces, attendance, and evidences (even with PENDING_REVIEW!)
+        self.assertEqual(self.client.get(face_url, headers=btc_hdrs).status_code, 403)
+        self.assertEqual(self.client.get(att_url, headers=btc_hdrs).status_code, 403)
+        self.assertEqual(self.client.get(evd_url, headers=btc_hdrs).status_code, 403)
+
+        # Admin & owning student still allowed
+        self.assertEqual(self.client.get(face_url, headers=admin_hdrs).status_code, 200)
+        self.assertEqual(self.client.get(att_url, headers=stu_hdrs).status_code, 200)
+        self.assertEqual(self.client.get(evd_url, headers=stu_hdrs).status_code, 200)
+
+        # Unlocking event (ended 30 days ago, inside 90-day window) restores BTC access
+        ev.moderation_status = "approved"
+        self.db.commit()
+        self.assertEqual(self.client.get(face_url, headers=btc_hdrs).status_code, 200)
+        self.assertEqual(self.client.get(att_url, headers=btc_hdrs).status_code, 200)
+        self.assertEqual(self.client.get(evd_url, headers=btc_hdrs).status_code, 200)
+
+    def test_a1_admin_locations_event_count_config_safety_and_onnx_checksums(self):
+        from scripts.download_models import EXPECTED_MODEL_SHA256, MODELS_DIR, verify_model_checksum
+        from app.core.config import Settings
+
+        # 1. GET /api/admin/locations returns accurate event_count and is_in_use
+        used_loc = self._create_temp_location()
+        unused_loc = self._create_temp_location()
+        ev = self._create_temp_event()
+        ev.location_id = used_loc.id
+        self.db.commit()
+
+        r_locs = self.client.get("/api/admin/locations", headers=_auth_header(self.admin_user))
+        self.assertEqual(r_locs.status_code, 200, r_locs.text)
+        self.assertEqual(r_locs.headers.get("cache-control"), "no-store")
+        loc_by_id = {item["id"]: item for item in r_locs.json()}
+        self.assertGreaterEqual(loc_by_id[used_loc.id]["event_count"], 1)
+        self.assertTrue(loc_by_id[used_loc.id]["is_in_use"])
+        self.assertEqual(loc_by_id[unused_loc.id]["event_count"], 0)
+        self.assertFalse(loc_by_id[unused_loc.id]["is_in_use"])
+
+        # 2. ONNX SHA-256 verification pins all 3 models and fails closed on unpinned file
+        for fname in ("det_500m.onnx", "w600k_mbf.onnx", "minifasnet_v2.onnx"):
+            self.assertIn(fname, EXPECTED_MODEL_SHA256)
+            fpath = os.path.join(MODELS_DIR, fname)
+            if os.path.isfile(fpath):
+                digest = verify_model_checksum(fpath)
+                self.assertEqual(digest.lower(), EXPECTED_MODEL_SHA256[fname].lower())
+
+        with self.assertRaises(ValueError):
+            verify_model_checksum(os.path.join(MODELS_DIR, "unpinned_unknown_model.onnx"))
+
+        # 3. Fail-fast config rejects ALLOW_DEMO_FACE_AUTO_PASS=True in production
+        with self.assertRaises(ValueError):
+            Settings(
+                APP_ENV="production",
+                ALLOW_DEMO_FACE_AUTO_PASS=True,
+                JWT_SECRET="a" * 40,
+            )
+
+    # ------------------------------------------------------------------
+    # Wave 2 Track A2 Regression Tests
+    # ------------------------------------------------------------------
+    def test_a2_verify_3phase_503_burns_zero_attempts_and_strong_spoof_never_retries(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app.models.models import AttendanceChallenge, StudentFaceProfile
+        from app.routers import attendance as att_router
+        from app.services.gps_geofence import is_within_geofence
+
+        # 0. Uncertainty-adjusted geofencing check in gps_geofence.py
+        # 240m away with 200m radius and 60m accuracy -> 240 - min(60, 80) = 180 <= 200 -> inside!
+        # Without allowance -> outside!
+        inside_strict, dist = is_within_geofence(
+            20.9806, 105.7962, 20.98276, 105.7962, 200.0, gps_accuracy=None, max_accuracy_allowance=0.0
+        )
+        self.assertGreater(dist, 200.0)
+        self.assertFalse(inside_strict)
+        inside_adj, _ = is_within_geofence(
+            20.9806, 105.7962, 20.98276, 105.7962, 200.0, gps_accuracy=60.0, max_accuracy_allowance=80.0
+        )
+        self.assertTrue(inside_adj)
+
+        # 1. GET /api/attendance/window-config exposes server_time_ms, server_time, max_gps_acc, kiosk_max_gps_acc
+        stu_headers = {
+            **_auth_header(self.student_user),
+            "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) Mobile",
+        }
+        r_cfg = self.client.get("/api/attendance/window-config", headers=stu_headers)
+        self.assertEqual(r_cfg.status_code, 200, r_cfg.text)
+        cfg_body = r_cfg.json()
+        self.assertIsInstance(cfg_body.get("server_time_ms"), int)
+        self.assertTrue(cfg_body.get("server_time"))
+        self.assertGreaterEqual(float(cfg_body.get("max_gps_acc", 0)), 10.0)
+        self.assertGreaterEqual(float(cfg_body.get("kiosk_max_gps_acc", 0)), 250.0)
+
+        # Helper to produce distinct patterned JPEGs
+        def _jpeg_bytes(seed: int) -> bytes:
+            im = Image.new("RGB", (64, 64))
+            px = im.load()
+            for y in range(64):
+                for x in range(64):
+                    px[x, y] = ((x * (seed + 2)) % 256, (y * (seed + 3)) % 256, ((x ^ y) * (seed + 1)) % 256)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=90)
+            return buf.getvalue()
+
+        # Register face profile so has_registered_profile=True
+        self.db.add(
+            StudentFaceProfile(
+                user_id=self.student_user.id,
+                image_url="/api/media/faces/00000000000000000000000000000001.jpg",
+                file_name="ref.jpg",
+                face_encoding=[0.05] * 512,
+            )
+        )
+
+        # Create 3 ongoing events for distinct scenarios
+        ev_503 = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev_503.attendance_mode = "gps_only"
+        ev_503.latitude = 20.9806
+        ev_503.longitude = 105.7962
+        ev_503.radius_meters = 100
+
+        ev_spoof = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev_spoof.attendance_mode = "kiosk_qr"
+        ev_spoof.latitude = 20.9806
+        ev_spoof.longitude = 105.7962
+        ev_spoof.radius_meters = 100
+
+        ev_kiosk_gps = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev_kiosk_gps.attendance_mode = "kiosk_qr"
+        ev_kiosk_gps.latitude = 20.9806
+        ev_kiosk_gps.longitude = 105.7962
+        ev_kiosk_gps.radius_meters = 100
+
+        now = vn_now()
+        n_503 = f"a2n503_{self.tag}"
+        n_spoof = f"a2nspf_{self.tag}"
+        n_kiosk = f"a2nksk_{self.tag}"
+        for ev, nonce, qr_ok in (
+            (ev_503, n_503, False),
+            (ev_spoof, n_spoof, True),
+            (ev_kiosk_gps, n_kiosk, True),
+        ):
+            self.db.add(EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"))
+            self.db.add(
+                AttendanceChallenge(
+                    nonce=nonce,
+                    event_id=ev.id,
+                    user_id=self.student_user.id,
+                    check_type="CHECKIN",
+                    direction="LEFT",
+                    qr_verified=qr_ok,
+                    attempt_count=0,
+                    expires_at=now + timedelta(seconds=45),
+                    created_at=now,
+                )
+            )
+        self.db.commit()
+
+        # 2. Semaphore timeout -> HTTP 503 AND 0 attempts burned!
+        async def _timeout_wait_for(coro, timeout=None):
+            coro.close()
+            raise asyncio.TimeoutError()
+
+        with patch.object(att_router.asyncio, "wait_for", side_effect=_timeout_wait_for):
+            r_503 = self.client.post(
+                "/api/attendance/verify",
+                headers=stu_headers,
+                data={
+                    "event_id": ev_503.id,
+                    "check_type": "CHECKIN",
+                    "session_nonce": n_503,
+                    "user_latitude": "20.9806",
+                    "user_longitude": "105.7962",
+                    "gps_accuracy": "12.0",
+                },
+                files=[
+                    ("face_image", ("f1.jpg", _jpeg_bytes(1), "image/jpeg")),
+                    ("face_image_2", ("f2.jpg", _jpeg_bytes(2), "image/jpeg")),
+                ],
+            )
+        self.assertEqual(r_503.status_code, 503, r_503.text)
+        self.db.rollback()
+        ch_after_503 = self.db.query(AttendanceChallenge).filter(AttendanceChallenge.nonce == n_503).first()
+        self.assertEqual(int(ch_after_503.attempt_count), 0, "HTTP 503 must burn 0 attempts!")
+
+        # 3. gps_only bad GPS on attempt 1 fast-fails with RETRY + GPS_OUT_OF_RANGE WITHOUT calling ONNX,
+        #    and extends challenge.expires_at by +15s returning nonce_expires_at_ms!
+        orig_exp = ch_after_503.expires_at
+        with patch.object(
+            att_router,
+            "verify_attendance_faces_onnx",
+            side_effect=AssertionError("ONNX must not run when gps_only fails fast on bad GPS!"),
+        ):
+            r_gps_retry = self.client.post(
+                "/api/attendance/verify",
+                headers=stu_headers,
+                data={
+                    "event_id": ev_503.id,
+                    "check_type": "CHECKIN",
+                    "session_nonce": n_503,
+                    "user_latitude": "20.9900",
+                    "user_longitude": "105.8100",
+                    "gps_accuracy": "15.0",
+                },
+                files=[
+                    ("face_image", ("f1.jpg", _jpeg_bytes(3), "image/jpeg")),
+                    ("face_image_2", ("f2.jpg", _jpeg_bytes(4), "image/jpeg")),
+                ],
+            )
+        self.assertEqual(r_gps_retry.status_code, 200, r_gps_retry.text)
+        b_gps = r_gps_retry.json()
+        self.assertEqual(b_gps["action"], "RETRY")
+        self.assertEqual(b_gps["retry_code"], "GPS_OUT_OF_RANGE")
+        self.assertIsInstance(b_gps.get("nonce_expires_at_ms"), int)
+        self.assertIsNone(b_gps.get("captured_image_url"))
+        self.db.rollback()
+        ch_after_retry = self.db.query(AttendanceChallenge).filter(AttendanceChallenge.nonce == n_503).first()
+        self.assertEqual(int(ch_after_retry.attempt_count), 1)
+        self.assertGreater(ch_after_retry.expires_at, orig_exp)
+
+        # 4. Strong spoof (fas_score < 0.28) on attempt 1 MUST NOT enter RETRY;
+        #    routes to PENDING_REVIEW with high-priority warning prefix & preserves frames on disk!
+        spoof_outcome = SimpleNamespace(
+            action="RETRY",  # Even if someone passed RETRY, attendance.py MUST guard against strong spoof!
+            face_valid=True,
+            liveness_passed=False,
+            match_percent=78.0,
+            raw_cosine=0.61,
+            liveness_score=15.0,
+            fas_score=0.15,
+            reason="Cảnh báo MiniFASNet thấp trong hội trường tối",
+            retry_code="GENERIC",
+            frame1_dhash="1111222233334444",
+            frame2_dhash="5555666677778888",
+        )
+        with patch.object(att_router, "verify_attendance_faces_onnx", return_value=spoof_outcome):
+            r_spoof = self.client.post(
+                "/api/attendance/verify",
+                headers=stu_headers,
+                data={
+                    "event_id": ev_spoof.id,
+                    "check_type": "CHECKIN",
+                    "session_nonce": n_spoof,
+                    "user_latitude": "20.9806",
+                    "user_longitude": "105.7962",
+                    "gps_accuracy": "20.0",
+                },
+                files=[
+                    ("face_image", ("f1.jpg", _jpeg_bytes(5), "image/jpeg")),
+                    ("face_image_2", ("f2.jpg", _jpeg_bytes(6), "image/jpeg")),
+                ],
+            )
+        self.assertEqual(r_spoof.status_code, 200, r_spoof.text)
+        b_spoof = r_spoof.json()
+        if b_spoof.get("captured_image_url"):
+            self.created_upload_urls.append(b_spoof["captured_image_url"])
+        if b_spoof.get("frame2_image_url"):
+            self.created_upload_urls.append(b_spoof["frame2_image_url"])
+        self.assertEqual(b_spoof["validation_status"], "PENDING_REVIEW")
+        self.assertNotEqual(b_spoof["action"], "RETRY")
+        self.assertTrue(b_spoof.get("captured_image_url"), "Strong spoof evidence frame 1 must be preserved!")
+        self.assertTrue(b_spoof.get("frame2_image_url"), "Strong spoof evidence frame 2 must be preserved!")
+        self.db.rollback()
+        att_spoof = (
+            self.db.query(Attendance)
+            .filter(Attendance.event_id == ev_spoof.id, Attendance.user_id == self.student_user.id)
+            .first()
+        )
+        self.assertIsNotNone(att_spoof)
+        self.assertEqual(att_spoof.validation_status, "PENDING_REVIEW")
+        self.assertIn("[CẢNH BÁO NGHI VẤN - CẦN BTC KIỂM TRA]", att_spoof.note or "")
+
+        # 5. kiosk_qr indoor GPS jump (> 2x radius) with qr_verified=True & valid Face AI
+        #    routes to PENDING_REVIEW with warning prefix & preserves valid photos (no RETRY / no INVALID!)
+        valid_outcome = SimpleNamespace(
+            action="VALID",
+            face_valid=True,
+            liveness_passed=True,
+            match_percent=88.0,
+            raw_cosine=0.68,
+            liveness_score=94.0,
+            fas_score=0.94,
+            reason="Face AI OK",
+            retry_code=None,
+            frame1_dhash="aaaa1111bbbb2222",
+            frame2_dhash="cccc3333dddd4444",
+        )
+        with patch.object(att_router, "verify_attendance_faces_onnx", return_value=valid_outcome):
+            r_kiosk = self.client.post(
+                "/api/attendance/verify",
+                headers=stu_headers,
+                data={
+                    "event_id": ev_kiosk_gps.id,
+                    "check_type": "CHECKIN",
+                    "session_nonce": n_kiosk,
+                    "user_latitude": "21.0200",  # ~4.4km cell-tower jump
+                    "user_longitude": "105.8400",
+                    "gps_accuracy": "180.0",
+                },
+                files=[
+                    ("face_image", ("f1.jpg", _jpeg_bytes(7), "image/jpeg")),
+                    ("face_image_2", ("f2.jpg", _jpeg_bytes(8), "image/jpeg")),
+                ],
+            )
+        self.assertEqual(r_kiosk.status_code, 200, r_kiosk.text)
+        b_kiosk = r_kiosk.json()
+        if b_kiosk.get("captured_image_url"):
+            self.created_upload_urls.append(b_kiosk["captured_image_url"])
+        if b_kiosk.get("frame2_image_url"):
+            self.created_upload_urls.append(b_kiosk["frame2_image_url"])
+        self.assertEqual(b_kiosk["validation_status"], "PENDING_REVIEW")
+        self.assertTrue(b_kiosk.get("captured_image_url"))
+        self.db.rollback()
+        att_kiosk = (
+            self.db.query(Attendance)
+            .filter(Attendance.event_id == ev_kiosk_gps.id, Attendance.user_id == self.student_user.id)
+            .first()
+        )
+        self.assertEqual(att_kiosk.validation_status, "PENDING_REVIEW")
+        self.assertIn("[CẢNH BÁO NGHI VẤN - CẦN BTC KIỂM TRA]", att_kiosk.note or "")
+
+    def test_a2_kiosk_qr_ntp_minus1_grace2_and_kiosk_token_sync_fields(self):
+        secret = generate_kiosk_secret()
+        now_ts = 1_700_000_000.0
+        cur_slot, _ = compute_kiosk_slot(now_ts=now_ts, step_seconds=7)
+
+        # slot_age == -1 (1-slot future NTP skew) MUST be accepted
+        future_1 = build_kiosk_qr_payload("ev_ntp", secret, cur_slot + 1)
+        ok_f1, _ = verify_kiosk_qr_payload(future_1, "ev_ntp", secret, step_seconds=7, grace_slots=2, now_ts=now_ts)
+        self.assertTrue(ok_f1)
+
+        # slot_age == -2 MUST be rejected
+        future_2 = build_kiosk_qr_payload("ev_ntp", secret, cur_slot + 2)
+        ok_f2, _ = verify_kiosk_qr_payload(future_2, "ev_ntp", secret, step_seconds=7, grace_slots=2, now_ts=now_ts)
+        self.assertFalse(ok_f2)
+
+        # slot_age == 2 (grace_slots=2) MUST be accepted; slot_age == 3 MUST be rejected
+        past_2 = build_kiosk_qr_payload("ev_ntp", secret, cur_slot - 2)
+        ok_p2, _ = verify_kiosk_qr_payload(past_2, "ev_ntp", secret, step_seconds=7, grace_slots=2, now_ts=now_ts)
+        self.assertTrue(ok_p2)
+
+        past_3 = build_kiosk_qr_payload("ev_ntp", secret, cur_slot - 3)
+        ok_p3, _ = verify_kiosk_qr_payload(past_3, "ev_ntp", secret, step_seconds=7, grace_slots=2, now_ts=now_ts)
+        self.assertFalse(ok_p3)
+
+        # GET /api/btc/events/{id}/kiosk-token includes server_time_ms & session_nonce_ttl_seconds
+        ev = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        r_tok = self.client.get(
+            f"/api/btc/events/{ev.id}/kiosk-token",
+            headers=_auth_header(self.btc_user),
+        )
+        self.assertEqual(r_tok.status_code, 200, r_tok.text)
+        tok_body = r_tok.json()
+        self.assertEqual(tok_body["step_seconds"], 7)
+        self.assertIsInstance(tok_body.get("server_time_ms"), int)
+        self.assertGreater(tok_body["server_time_ms"], 1_700_000_000_000)
+        self.assertGreaterEqual(int(tok_body.get("session_nonce_ttl_seconds", 0)), 15)
+
+    def test_a2_public_event_preview_locked_fields_and_attended_count_join(self):
+        # 1. Upcoming event (no activity): public preview 200 without lat/lng/PII; locked_fields == []
+        ev_up = self._create_temp_event(status_val="upcoming", start_offset_hours=5)
+        self.db.add(EventAgenda(event_id=ev_up.id, time_slot="08:00", title="Đón khách", order_index=1))
+        self.db.commit()
+
+        r_pub = self.client.get(f"/api/events/public/{ev_up.id}")
+        self.assertEqual(r_pub.status_code, 200, r_pub.text)
+        pub_body = r_pub.json()
+        self.assertEqual(pub_body["id"], ev_up.id)
+        self.assertEqual(pub_body["effective_status"], "upcoming")
+        self.assertEqual(len(pub_body["agendas"]), 1)
+        for forbidden_key in ("latitude", "longitude", "kiosk_secret", "organizer_id", "radius_meters"):
+            self.assertNotIn(forbidden_key, pub_body)
+
+        # Locked & missing events return 404 on public preview
+        ev_locked = self._create_temp_event(status_val="upcoming", start_offset_hours=5)
+        ev_locked.moderation_status = "locked"
+        self.db.commit()
+        self.assertEqual(self.client.get(f"/api/events/public/{ev_locked.id}").status_code, 404)
+        self.assertEqual(self.client.get("/api/events/public/does_not_exist_999").status_code, 404)
+
+        # 2. locked_fields accuracy on GET /api/events/{event_id}
+        btc_hdrs = _auth_header(self.btc_user)
+        r_det_up = self.client.get(f"/api/events/{ev_up.id}", headers=btc_hdrs)
+        self.assertEqual(r_det_up.status_code, 200)
+        self.assertEqual(r_det_up.json()["locked_fields"], [])
+
+        ev_live = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        r_det_live = self.client.get(f"/api/events/{ev_live.id}", headers=btc_hdrs)
+        self.assertEqual(r_det_live.status_code, 200)
+        self.assertEqual(len(r_det_live.json()["locked_fields"]), 5)
+        self.assertIn("attendance_mode", r_det_live.json()["locked_fields"])
+
+        ev_ended = self._create_temp_event(status_val="ended", start_offset_hours=-5)
+        r_det_ended = self.client.get(f"/api/events/{ev_ended.id}", headers=btc_hdrs)
+        self.assertEqual(r_det_ended.status_code, 200)
+        self.assertEqual(len(r_det_ended.json()["locked_fields"]), 13)
+        self.assertIn("title", r_det_ended.json()["locked_fields"])
+
+        # 3. BUG-02: attended_count joins EventRegistration(status='registered') so cancelled regs never inflate it
+        stu2 = self._create_temp_user(
+            "student",
+            f"sv_a2cnt_{self.tag}",
+            get_password_hash(self.pw_plain),
+            student_code=f"A2{self.tag.upper()[:6]}",
+        )
+        self.db.add_all(
+            [
+                EventRegistration(event_id=ev_ended.id, user_id=self.student_user.id, status="registered"),
+                EventRegistration(event_id=ev_ended.id, user_id=stu2.id, status="cancelled"),
+                Attendance(event_id=ev_ended.id, user_id=self.student_user.id, check_type="CHECKIN", is_valid=True),
+                Attendance(event_id=ev_ended.id, user_id=self.student_user.id, check_type="CHECKOUT", is_valid=True),
+                Attendance(event_id=ev_ended.id, user_id=stu2.id, check_type="CHECKIN", is_valid=True),
+                Attendance(event_id=ev_ended.id, user_id=stu2.id, check_type="CHECKOUT", is_valid=True),
+            ]
+        )
+        self.db.commit()
+
+        r_det_cnt = self.client.get(f"/api/events/{ev_ended.id}", headers=btc_hdrs)
+        self.assertEqual(r_det_cnt.status_code, 200)
+        body_cnt = r_det_cnt.json()
+        self.assertEqual(body_cnt["current_seats"], 1)
+        self.assertEqual(body_cnt["attended_count"], 1)
+        self.assertLessEqual(body_cnt["attended_count"], body_cnt["current_seats"])
+
+    def test_a2_excel_xml_control_chars_strip_and_unicode_lstrip(self):
+        from app.services.excel_report_service import (
+            build_drl_summary_workbook,
+            sanitize_excel_cell,
+        )
+
+        # Illegal XML 1.0 control chars are stripped cleanly
+        self.assertEqual(sanitize_excel_cell("A\x00B\x0bC\x1fD"), "ABCD")
+        self.assertEqual(sanitize_excel_cell("\x00=SUM(1,2)"), "'=SUM(1,2)")
+        # Unicode non-breaking space before formula char is caught by full .lstrip()
+        self.assertEqual(sanitize_excel_cell("\u00a0=1+1"), "'\u00a0=1+1")
+
+        # Building a real openpyxl write_only workbook with control chars does NOT raise IllegalCharacterError
+        buf = build_drl_summary_workbook(
+            [
+                {
+                    "student_code": "CT09\x001",
+                    "full_name": "Sinh viên \x0bTest\x1f",
+                    "class_name": "AT20",
+                    "cohort": "AT20",
+                    "department": "ATTT",
+                    "registered_events": 1,
+                    "completed_events": 1,
+                    "total_drl": 5,
+                    "event_titles": ["Hội thảo \x00\x0c\x1eAn toàn"],
+                }
+            ]
+        )
+        wb = load_workbook(buf)
+        ws = wb["TongHopDRL"]
+        self.assertEqual(ws.cell(row=2, column=2).value, "CT091")
+        self.assertEqual(ws.cell(row=2, column=3).value, "Sinh viên Test")
+        wb.close()
+
+    def test_a2_makeup_blocks_completed_event_and_perceptual_dhash_dedup(self):
+        from app.models.models import MakeupEvidence
+
+        now = vn_now()
+        ev = self._create_temp_event(status_val="ended", start_offset_hours=-5)
+        ev.start_time = now - timedelta(hours=5)
+        ev.end_time = now - timedelta(hours=3)
+        ev.registration_deadline = now - timedelta(hours=6)
+
+        stu2 = self._create_temp_user(
+            "student",
+            f"sv_mk2_{self.tag}",
+            get_password_hash(self.pw_plain),
+            student_code=f"M2{self.tag.upper()[:6]}",
+        )
+        self.db.add_all(
+            [
+                EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"),
+                EventRegistration(event_id=ev.id, user_id=stu2.id, status="registered"),
+                # student_user already completed CHECKIN + CHECKOUT validly
+                Attendance(event_id=ev.id, user_id=self.student_user.id, check_type="CHECKIN", is_valid=True),
+                Attendance(event_id=ev.id, user_id=self.student_user.id, check_type="CHECKOUT", is_valid=True),
+            ]
+        )
+        self.db.commit()
+
+        # Create a rich gradient image and a re-encoded/slightly-cropped copy (different SHA-256, same dHash!)
+        base_img = Image.new("RGB", (128, 128))
+        px = base_img.load()
+        for y in range(128):
+            for x in range(128):
+                px[x, y] = (int(x * 1.8) % 256, int(y * 1.5) % 256, ((x + y) // 2) % 256)
+        buf_a = io.BytesIO()
+        base_img.save(buf_a, format="JPEG", quality=92)
+        bytes_a = buf_a.getvalue()
+
+        # Re-encode at lower quality + 1px crop (Zalo re-encode bypass attempt)
+        cropped = base_img.crop((1, 1, 127, 127)).resize((128, 128))
+        buf_b = io.BytesIO()
+        cropped.save(buf_b, format="JPEG", quality=70)
+        bytes_b = buf_b.getvalue()
+        self.assertNotEqual(bytes_a, bytes_b)
+
+        # 1. student_user already completed the event -> HTTP 400
+        r_done = self.client.post(
+            "/api/makeup/submit",
+            headers=_auth_header(self.student_user),
+            data={
+                "event_id": ev.id,
+                "check_type": "CHECKIN",
+                "reason": "Thử nộp đơn điểm danh bù dù đã hoàn thành hợp lệ.",
+            },
+            files=[("evidences", ("proof.jpg", bytes_a, "image/jpeg"))],
+        )
+        self.assertEqual(r_done.status_code, 400, r_done.text)
+
+        # 2. stu2 submits original evidence -> 200 and image_phash is persisted
+        r_mk1 = self.client.post(
+            "/api/makeup/submit",
+            headers=_auth_header(stu2),
+            data={
+                "event_id": ev.id,
+                "check_type": "CHECKIN",
+                "reason": "Sinh viên 2 gửi minh chứng hợp lệ lần đầu tiên.",
+            },
+            files=[("evidences", ("proof_a.jpg", bytes_a, "image/jpeg"))],
+        )
+        self.assertEqual(r_mk1.status_code, 200, r_mk1.text)
+        self.db.rollback()
+        evd_row = (
+            self.db.query(MakeupEvidence)
+            .join(MakeupRequest, MakeupEvidence.makeup_request_id == MakeupRequest.id)
+            .filter(MakeupRequest.event_id == ev.id, MakeupRequest.user_id == stu2.id)
+            .first()
+        )
+        self.assertIsNotNone(evd_row)
+        self.assertTrue(evd_row.image_phash)
+        self.created_upload_urls.append(evd_row.image_url)
+
+        # 3. stu3 submits re-encoded/1px-cropped copy of stu2's photo -> blocked with HTTP 400 by dHash!
+        stu3 = self._create_temp_user(
+            "student",
+            f"sv_mk3_{self.tag}",
+            get_password_hash(self.pw_plain),
+            student_code=f"M3{self.tag.upper()[:6]}",
+        )
+        self.db.add(EventRegistration(event_id=ev.id, user_id=stu3.id, status="registered"))
+        self.db.commit()
+
+        r_mk2 = self.client.post(
+            "/api/makeup/submit",
+            headers=_auth_header(stu3),
+            data={
+                "event_id": ev.id,
+                "check_type": "CHECKIN",
+                "reason": "Sinh viên 3 dùng lại ảnh đã nén qua Zalo của bạn.",
+            },
+            files=[("evidences", ("proof_b.jpg", bytes_b, "image/jpeg"))],
+        )
+        self.assertEqual(r_mk2.status_code, 400, r_mk2.text)
+
+    def test_a2_reviews_90day_ref_face_sync_and_makeup_cancelled_reg_guard(self):
+        from app.models.models import StudentFaceProfile
+
+        face_url = "/api/media/faces/00000000000000000000000000000099.jpg"
+        self.db.add(
+            StudentFaceProfile(
+                user_id=self.student_user.id,
+                image_url=face_url,
+                file_name="ref99.jpg",
+            )
+        )
+        ev_old = self._create_temp_event(status_val="ended", start_offset_hours=-3000)
+        ev_old.end_time = vn_now() - timedelta(days=100)
+        self.db.add(EventRegistration(event_id=ev_old.id, user_id=self.student_user.id, status="cancelled"))
+        self.db.add(
+            Attendance(
+                event_id=ev_old.id,
+                user_id=self.student_user.id,
+                check_type="CHECKIN",
+                is_valid=True,
+                validation_status="VALID",
+            )
+        )
+        mk_cancelled = MakeupRequest(
+            event_id=ev_old.id,
+            user_id=self.student_user.id,
+            check_type="CHECKOUT",
+            reason="Đơn bù cho sinh viên đã hủy đăng ký",
+            status="PENDING_REVIEW",
+        )
+        self.db.add(mk_cancelled)
+        self.db.commit()
+        self.db.refresh(mk_cancelled)
+
+        # BTC gets reference_face_url=None for event ended >90 days ago; Admin still gets it
+        r_btc_att = self.client.get(
+            "/api/btc/attendance",
+            params={"event_id": ev_old.id},
+            headers=_auth_header(self.btc_user),
+        )
+        self.assertEqual(r_btc_att.status_code, 200, r_btc_att.text)
+        self.assertEqual(len(r_btc_att.json()), 1)
+        self.assertIsNone(r_btc_att.json()[0]["reference_face_url"])
+
+        r_adm_att = self.client.get(
+            "/api/btc/attendance",
+            params={"event_id": ev_old.id},
+            headers=_auth_header(self.admin_user),
+        )
+        self.assertEqual(r_adm_att.status_code, 200)
+        self.assertEqual(r_adm_att.json()[0]["reference_face_url"], face_url)
+
+        # BUG-02: Approving makeup for a student with cancelled registration MUST return HTTP 400
+        r_approve_cancelled = self.client.post(
+            f"/api/btc/makeup/{mk_cancelled.id}/review",
+            headers=_auth_header(self.btc_user),
+            json={"status": "APPROVED", "review_note": "Thử duyệt cho SV đã hủy ĐK"},
+        )
+        self.assertEqual(r_approve_cancelled.status_code, 400, r_approve_cancelled.text)
+
+    def test_a2_face_ai_umeyama_alignment_quality_gate_and_aligned_dhash(self):
+        import numpy as np
+        from app.services.face_ai import (
+            _ARCFACE_DST,
+            _check_face_quality,
+            _estimate_similarity_transform,
+            compute_bgr_dhash,
+        )
+
+        # 1. Umeyama 5-point similarity transform recovers exact rotation + scale + translation
+        angle = np.deg2rad(22.0)
+        scale = 1.65
+        rot = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]], dtype=np.float64)
+        shift = np.array([120.0, 85.0], dtype=np.float64)
+        src = (_ARCFACE_DST.astype(np.float64) @ (scale * rot).T) + shift
+        mat = _estimate_similarity_transform(src.astype(np.float32), _ARCFACE_DST)
+        self.assertIsNotNone(mat)
+        ones = np.ones((5, 1), dtype=np.float64)
+        reproj = np.hstack([src, ones]) @ mat.T
+        self.assertLess(float(np.max(np.abs(reproj - _ARCFACE_DST))), 1e-3)
+
+        # 2. Quality gate rejects dark frames (TOO_DARK) and flat blurred frames (BLURRY)
+        bbox = np.array([10.0, 10.0, 130.0, 130.0], dtype=np.float32)
+        dark_img = np.full((150, 150, 3), 10, dtype=np.uint8)
+        code_dark, _ = _check_face_quality(dark_img, bbox)
+        self.assertEqual(code_dark, "TOO_DARK")
+
+        blur_img = np.full((150, 150, 3), 140, dtype=np.uint8)
+        code_blur, _ = _check_face_quality(blur_img, bbox)
+        self.assertEqual(code_blur, "BLURRY")
+
+        # 3. compute_bgr_dhash returns 16-char hex string on 112x112 BGR crop
+        grad = np.zeros((112, 112, 3), dtype=np.uint8)
+        grad[:, :, 0] = np.linspace(0, 255, 112, dtype=np.uint8)[None, :]
+        grad[:, :, 1] = np.linspace(255, 0, 112, dtype=np.uint8)[:, None]
+        dh = compute_bgr_dhash(grad)
+        self.assertIsNotNone(dh)
+        self.assertEqual(len(dh), 16)
 
 
 if __name__ == "__main__":

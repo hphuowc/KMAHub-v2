@@ -13,7 +13,9 @@ import {
   isManualPhaseActive,
   canCancelRegistration,
   phaseLabelVN,
+  copyTextToClipboard,
 } from '../../core/listUtils.js';
+import { downloadEventIcs, buildGoogleCalendarUrl } from '../../core/calendarUtils.js';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
@@ -120,7 +122,7 @@ export default function EventDetailPage() {
   const isFull = maxSeats > 0 && currentSeats >= maxSeats;
   const pct = maxSeats > 0 ? Math.min(100, Math.round((currentSeats / maxSeats) * 1000) / 10) : 0;
 
-  const cleanDesc = String(ev.description || '').replace(/<\/?[^>]+(>|$)/g, '');
+  const cleanDesc = String(ev.description || '');
   const paragraphs = cleanDesc
     .split('\n')
     .map((p) => p.trim())
@@ -169,6 +171,7 @@ export default function EventDetailPage() {
   };
 
   const handleCancelRegister = async () => {
+    if (busy) return;
     const ok = await confirm({
       title: 'Hủy đăng ký sự kiện',
       message: `Bạn có chắc muốn hủy đăng ký tham gia "${ev.title}"?`,
@@ -202,17 +205,24 @@ export default function EventDetailPage() {
   };
 
   const handleCopyLink = async () => {
-    if (!navigator.clipboard?.writeText) {
-      toast.error('Trình duyệt không hỗ trợ sao chép tự động vào bộ nhớ tạm.');
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(window.location.href);
-      toast.success('Đã sao chép liên kết sự kiện vào bộ nhớ tạm.');
-    } catch {
+    const publicShareUrl = `${window.location.origin}/events/${encodeURIComponent(ev.id)}`;
+    const ok = await copyTextToClipboard(publicShareUrl);
+    if (ok) {
+      toast.success('Đã sao chép liên kết công khai của sự kiện vào bộ nhớ tạm.');
+    } else {
       toast.error('Không thể truy cập bộ nhớ tạm trên trình duyệt này.');
     }
   };
+
+  const handleDownloadIcs = () => {
+    if (downloadEventIcs(ev)) {
+      toast.success('Đã tải tệp lịch (.ics) cho sự kiện.');
+    } else {
+      toast.error('Sự kiện chưa có thông tin thời gian hợp lệ để xuất lịch.');
+    }
+  };
+
+  const googleCalUrl = buildGoogleCalendarUrl(ev);
 
   const isKiosk = (ev.attendance_mode || 'kiosk_qr') === 'kiosk_qr';
   const hasActiveManualPhase = isManualPhaseActive(ev);
@@ -438,6 +448,27 @@ export default function EventDetailPage() {
                   </button>
                 )}
 
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <button type="button" className="btn btn-outline btn-sm" onClick={handleDownloadIcs}>
+                    Thêm vào lịch (.ics)
+                  </button>
+                  {googleCalUrl ? (
+                    <a
+                      href={googleCalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn btn-outline btn-sm"
+                      style={{ textAlign: 'center' }}
+                    >
+                      Google Calendar
+                    </a>
+                  ) : (
+                    <button type="button" className="btn btn-outline btn-sm" disabled>
+                      Google Calendar
+                    </button>
+                  )}
+                </div>
+
                 <button type="button" className="btn btn-outline btn-block btn-sm" onClick={handleCopyLink}>
                   Sao chép liên kết sự kiện
                 </button>
@@ -468,8 +499,21 @@ export default function EventDetailPage() {
               Đã kết thúc
             </button>
           ) : isRegistered ? (
-            <div className="badge badge-success event-mobile-sticky-registered">
-              Đã đăng ký
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <div className="badge badge-success event-mobile-sticky-registered">
+                Đã đăng ký
+              </div>
+              {canCancelReg && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={busy}
+                  onClick={handleCancelRegister}
+                  style={{ whiteSpace: 'nowrap' }}
+                >
+                  {busy ? '...' : 'Hủy đăng ký'}
+                </button>
+              )}
             </div>
           ) : (
             <button

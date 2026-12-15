@@ -3,11 +3,12 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { KmaTimeRules } from '../../core/config.js';
 import { KmaApi, isAbortError } from '../../core/api.js';
 import { haversineMeters, formatDateTimeVN } from '../../core/dataStore.js';
-import { phaseLabelVN } from '../../core/listUtils.js';
+import { phaseLabelVN, copyTextToClipboard } from '../../core/listUtils.js';
 import {
   detectInAppBrowser,
   isCameraSecureContext,
   describeCameraError,
+  getPermissionTroubleshootingText,
   openFrontCameraStream,
   extractQrPayload,
   captureCompressedFrame,
@@ -31,6 +32,16 @@ export default function AttendancePage() {
   const mountedRef = useRef(true);
   const cameraStartTimerRef = useRef(null);
   const videoAttachTimerRef = useRef(null);
+  const videoReadyCheckTimerRef = useRef(null);
+  const autoCaptureIntervalRef = useRef(null);
+  const autoCaptureTimeoutRef = useRef(null);
+  const gpsWatchIdRef = useRef(null);
+  const gpsWarmupTimerRef = useRef(null);
+  const gpsFallbackTimerRef = useRef(null);
+  const html5QrcodePromiseRef = useRef(null);
+  const qrStopPromiseRef = useRef(null);
+  const serverOffsetRef = useRef(0);
+  const handleCaptureFrame2Ref = useRef(null);
   const qrHandlingRef = useRef(false);
   const startingSessionRef = useRef(false);
   const verifyingRef = useRef(false);
@@ -51,18 +62,22 @@ export default function AttendancePage() {
   const [checkingCameraPerm, setCheckingCameraPerm] = useState(false);
   const [events, setEvents] = useState([]);
   const [runtimeCfg, setRuntimeCfg] = useState(null);
+  const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [currentAttEventId, setCurrentAttEventId] = useState(queryEventId);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // GPS state
+  // GPS state (retains last valid coordinates while refreshing)
   const [gpsState, setGpsState] = useState({
     status: 'idle',
+    refreshing: false,
+    denied: false,
     lat: null,
     lng: null,
     accuracy: null,
     distance: null,
+    capturedAt: null,
     message: 'Đang lấy tọa độ GPS từ trình duyệt...',
   });
 
@@ -77,18 +92,55 @@ export default function AttendancePage() {
 
   // Step 2: Zero-WASM Guided 2-Frame Face Capture state
   const [cameraState, setCameraState] = useState({ active: false, error: '' });
+  const [needsCameraGesture, setNeedsCameraGesture] = useState(false);
+  const [autoCountdown, setAutoCountdown] = useState(null);
   const [frame1, setFrame1] = useState(null); // { blob, previewUrl }
   const [frame2, setFrame2] = useState(null); // { blob, previewUrl }
   const [remainingAttempts, setRemainingAttempts] = useState(3);
   const [verifying, setVerifying] = useState(false);
-  const [doneState, setDoneState] = useState(null); // { kind: 'VALID' | 'REVIEW' | 'RETRY', title, desc }
+  const [doneState, setDoneState] = useState(null); // { kind: 'VALID' | 'REVIEW' | 'RETRY' | 'INVALID', title, desc }
 
   verifyingRef.current = verifying;
   frame1Ref.current = frame1;
   frame2Ref.current = frame2;
+  serverOffsetRef.current = serverOffsetMs;
+
+  const cancelAutoCapture = useCallback(() => {
+    if (autoCaptureIntervalRef.current) {
+      clearInterval(autoCaptureIntervalRef.current);
+      autoCaptureIntervalRef.current = null;
+    }
+    if (autoCaptureTimeoutRef.current) {
+      clearTimeout(autoCaptureTimeoutRef.current);
+      autoCaptureTimeoutRef.current = null;
+    }
+    if (mountedRef.current) {
+      setAutoCountdown(null);
+    }
+  }, []);
+
+  const stopGpsWatchers = useCallback(() => {
+    if (gpsWatchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      try {
+        navigator.geolocation.clearWatch(gpsWatchIdRef.current);
+      } catch {
+        // ignore clearWatch errors
+      }
+      gpsWatchIdRef.current = null;
+    }
+    if (gpsWarmupTimerRef.current) {
+      clearTimeout(gpsWarmupTimerRef.current);
+      gpsWarmupTimerRef.current = null;
+    }
+    if (gpsFallbackTimerRef.current) {
+      clearTimeout(gpsFallbackTimerRef.current);
+      gpsFallbackTimerRef.current = null;
+    }
+  }, []);
 
   const stopCamera = useCallback(() => {
     cameraReqSeqRef.current += 1;
+    cancelAutoCapture();
     if (cameraStartTimerRef.current) {
       clearTimeout(cameraStartTimerRef.current);
       cameraStartTimerRef.current = null;
@@ -96,6 +148,10 @@ export default function AttendancePage() {
     if (videoAttachTimerRef.current) {
       clearTimeout(videoAttachTimerRef.current);
       videoAttachTimerRef.current = null;
+    }
+    if (videoReadyCheckTimerRef.current) {
+      clearTimeout(videoReadyCheckTimerRef.current);
+      videoReadyCheckTimerRef.current = null;
     }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -105,37 +161,49 @@ export default function AttendancePage() {
       videoRef.current.srcObject = null;
     }
     if (mountedRef.current) {
+      setNeedsCameraGesture(false);
       setCameraState((prev) => ({ ...prev, active: false }));
     }
-  }, []);
+  }, [cancelAutoCapture]);
 
   const stopQrScanner = useCallback(async () => {
     qrReqSeqRef.current += 1;
-    try {
-      if (qrScannerRef.current) {
-        const scanner = qrScannerRef.current;
-        qrScannerRef.current = null;
-        try {
-          if (scanner.isScanning) {
-            await scanner.stop();
+    const stopTask = (async () => {
+      try {
+        if (qrScannerRef.current) {
+          const scanner = qrScannerRef.current;
+          qrScannerRef.current = null;
+          try {
+            if (scanner.isScanning) {
+              await scanner.stop();
+            }
+            await scanner.clear();
+          } catch {
+            // ignore cleanup race
           }
-          await scanner.clear();
-        } catch {
-          // ignore cleanup race
         }
+        if (qrReaderRef.current) {
+          qrReaderRef.current.style.display = 'none';
+        }
+        if (mountedRef.current) {
+          setQrScanning(false);
+        }
+      } finally {
+        qrHandlingRef.current = false;
       }
-      if (qrReaderRef.current) {
-        qrReaderRef.current.style.display = 'none';
-      }
-      if (mountedRef.current) {
-        setQrScanning(false);
-      }
+    })();
+    qrStopPromiseRef.current = stopTask;
+    try {
+      await stopTask;
     } finally {
-      qrHandlingRef.current = false;
+      if (qrStopPromiseRef.current === stopTask) {
+        qrStopPromiseRef.current = null;
+      }
     }
   }, []);
 
   const clearCapturedFrames = useCallback(() => {
+    cancelAutoCapture();
     setFrame1((prev) => {
       if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
       return null;
@@ -144,7 +212,7 @@ export default function AttendancePage() {
       if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
       return null;
     });
-  }, []);
+  }, [cancelAutoCapture]);
 
   const loadAttendanceContext = useCallback(async () => {
     const reqId = ++contextReqSeqRef.current;
@@ -158,7 +226,20 @@ export default function AttendancePage() {
       if (!mountedRef.current || contextReqSeqRef.current !== reqId) return;
       const list = Array.isArray(evRes) ? evRes : [];
       setEvents(list);
-      if (cfgRes) setRuntimeCfg(cfgRes);
+      if (cfgRes) {
+        setRuntimeCfg(cfgRes);
+        const srvMs =
+          typeof cfgRes.server_time_ms === 'number' && Number.isFinite(cfgRes.server_time_ms)
+            ? cfgRes.server_time_ms
+            : cfgRes.server_time
+            ? new Date(cfgRes.server_time).getTime()
+            : Number.NaN;
+        if (Number.isFinite(srvMs) && srvMs > 0) {
+          const offset = srvMs - Date.now();
+          serverOffsetRef.current = offset;
+          setServerOffsetMs(offset);
+        }
+      }
 
       const initId = initialQueryEventIdRef.current;
       setCurrentAttEventId((prev) => {
@@ -204,12 +285,14 @@ export default function AttendancePage() {
     return () => {
       mountedRef.current = false;
       clearInterval(id);
+      stopGpsWatchers();
+      cancelAutoCapture();
       if (frame1Ref.current?.previewUrl) URL.revokeObjectURL(frame1Ref.current.previewUrl);
       if (frame2Ref.current?.previewUrl) URL.revokeObjectURL(frame2Ref.current.previewUrl);
       stopCamera();
       stopQrScanner();
     };
-  }, [loadAttendanceContext, refreshProfile, stopCamera, stopQrScanner]);
+  }, [loadAttendanceContext, refreshProfile, stopGpsWatchers, cancelAutoCapture, stopCamera, stopQrScanner]);
 
   // Periodically refresh event list so students see newly opened BTC manual_phase without reload
   useEffect(() => {
@@ -249,7 +332,7 @@ export default function AttendancePage() {
         stopCamera();
         setSession(null);
         clearCapturedFrames();
-        setDoneState((prev) => (prev?.action === 'RETRY' || prev?.kind === 'RETRY' ? prev : null));
+        setDoneState(null);
         toast.warning(
           `Phiên xác thực ${ttlLabel} giây đã hết hạn. Vui lòng quét lại mã QR hoặc bắt đầu phiên mới.`
         );
@@ -272,9 +355,23 @@ export default function AttendancePage() {
       ? Math.max(eventRadius, campusFloor)
       : eventRadius
     : 50;
+  const effectiveMaxGpsAcc = isKioskMode
+    ? Number(runtimeCfg?.kiosk_max_gps_acc || runtimeCfg?.max_gps_acc || 200)
+    : Number(runtimeCfg?.max_gps_acc || 150);
+  const syncedNowMs = nowMs + serverOffsetMs;
   const currentActivePhase = ev
-    ? KmaTimeRules.evaluateAttendanceWindow(ev, nowMs, runtimeCfg).activePhase
+    ? KmaTimeRules.evaluateAttendanceWindow(ev, syncedNowMs, runtimeCfg).activePhase
     : 'CLOSED';
+
+  // Preload html5-qrcode library proactively when entering kiosk_qr mode
+  useEffect(() => {
+    if (isKioskMode && !inAppBrowser && !html5QrcodePromiseRef.current) {
+      html5QrcodePromiseRef.current = import('html5-qrcode').catch(() => {
+        html5QrcodePromiseRef.current = null;
+        return null;
+      });
+    }
+  }, [isKioskMode, inAppBrowser]);
 
   // Release rear QR camera stream automatically if attendance window closes mid-scan
   useEffect(() => {
@@ -298,106 +395,223 @@ export default function AttendancePage() {
     }
   }, [session, currentActivePhase, stopCamera, clearCapturedFrames, toast]);
 
-  const requestGps = useCallback(() => {
-    if (!evId || !Number.isFinite(evLat) || !Number.isFinite(evLng)) return;
-    const reqSeq = ++gpsReqSeqRef.current;
-    if (!navigator.geolocation) {
-      setGpsState({
-        status: 'error',
-        lat: null,
-        lng: null,
-        accuracy: null,
-        distance: null,
-        message: 'Trình duyệt không hỗ trợ định vị GPS.',
-      });
-      return;
-    }
-    setGpsState({
-      status: 'loading',
-      lat: null,
-      lng: null,
-      accuracy: null,
-      distance: null,
-      message: 'Đang xác định vị trí GPS của bạn...',
-    });
-    let settled = false;
-    const fallbackTimer = setTimeout(() => {
-      if (settled || !mountedRef.current || gpsReqSeqRef.current !== reqSeq) return;
-      settled = true;
-      setGpsState({
-        status: 'error',
-        lat: null,
-        lng: null,
-        accuracy: null,
-        distance: null,
-        message: 'Hết thời gian chờ định vị GPS (12 giây). Hãy bật GPS thiết bị rồi bấm "Làm mới GPS".',
-      });
-    }, 12000);
+  const buildGpsMessage = useCallback(
+    (distance, accuracy) => {
+      if (!accuracy) {
+        return 'Không xác định được độ chính xác GPS hợp lệ. Hãy bật vị trí chính xác rồi bấm "Làm mới GPS".';
+      }
+      if (distance > effectiveRadius) {
+        return `Bạn đang cách địa điểm ~${Math.round(distance)}m (vượt bán kính ${effectiveRadius}m). Vui lòng di chuyển vào khu vực sự kiện rồi bấm "Làm mới GPS".`;
+      }
+      if (accuracy > effectiveMaxGpsAcc) {
+        return `Tín hiệu GPS chưa đủ chính xác (sai số ±${accuracy}m, yêu cầu ≤ ±${effectiveMaxGpsAcc}m). Hãy di chuyển gần cửa sổ/ra ngoài trời rồi bấm "Làm mới GPS".`;
+      }
+      return 'Đã xác nhận trong vùng điểm danh hợp lệ.';
+    },
+    [effectiveRadius, effectiveMaxGpsAcc]
+  );
 
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(fallbackTimer);
-        if (!mountedRef.current || gpsReqSeqRef.current !== reqSeq) return;
-        const lat = pos.coords.latitude;
-        const lng = pos.coords.longitude;
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-          setGpsState({
-            status: 'error',
-            lat: null,
-            lng: null,
-            accuracy: null,
-            distance: null,
-            message: 'Tọa độ GPS trả về không hợp lệ. Hãy bấm "Làm mới GPS".',
-          });
-          return;
-        }
-        const rawAcc = Number(pos.coords.accuracy);
-        const accuracy = Number.isFinite(rawAcc) && rawAcc > 0 ? Math.max(1, Math.round(rawAcc)) : null;
-        const distance = haversineMeters(lat, lng, evLat, evLng);
-        setGpsState({
-          status: accuracy ? 'ready' : 'error',
-          lat,
-          lng,
-          accuracy,
-          distance,
-          message: !accuracy
-            ? 'Không xác định được độ chính xác GPS hợp lệ. Hãy bật vị trí chính xác rồi bấm "Làm mới GPS".'
-            : distance <= effectiveRadius
-            ? 'Đã xác nhận trong vùng điểm danh hợp lệ.'
-            : 'Bạn đang ở ngoài vùng điểm danh. Vui lòng di chuyển vào khu vực tổ chức sự kiện rồi bấm "Làm mới GPS".',
-        });
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(fallbackTimer);
-        if (!mountedRef.current || gpsReqSeqRef.current !== reqSeq) return;
-        let msg = 'Không lấy được tọa độ GPS. Hãy bật quyền Vị trí trên trình duyệt rồi bấm "Làm mới GPS".';
-        if (err?.code === 1) {
-          msg = 'Quyền truy cập vị trí (GPS) bị từ chối. Hãy cấp quyền Vị trí trong cài đặt trình duyệt rồi bấm "Làm mới GPS".';
-        } else if (err?.code === 2) {
-          msg = 'Không thể xác định vị trí GPS hiện tại (tín hiệu yếu hoặc dịch vụ vị trí đang tắt). Hãy bật GPS thiết bị rồi bấm "Làm mới GPS".';
-        } else if (err?.code === 3) {
-          msg = 'Hết thời gian chờ định vị GPS. Hãy di chuyển ra nơi thoáng sóng và bấm "Làm mới GPS" để thử lại.';
-        }
+  const applyGpsPosition = useCallback(
+    (pos) => {
+      const lat = pos?.coords?.latitude;
+      const lng = pos?.coords?.longitude;
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return null;
+      }
+      const rawAcc = Number(pos.coords.accuracy);
+      const accuracy = Number.isFinite(rawAcc) && rawAcc > 0 ? Math.max(1, Math.round(rawAcc)) : null;
+      const distance = haversineMeters(lat, lng, evLat, evLng);
+      const capturedAt = Date.now();
+      return {
+        status: accuracy ? 'ready' : 'error',
+        refreshing: false,
+        denied: false,
+        lat,
+        lng,
+        accuracy,
+        distance,
+        capturedAt,
+        message: buildGpsMessage(distance, accuracy),
+      };
+    },
+    [evLat, evLng, buildGpsMessage]
+  );
+
+  const requestGps = useCallback(
+    ({ manual = false } = {}) => {
+      if (!evId || !Number.isFinite(evLat) || !Number.isFinite(evLng)) return;
+      stopGpsWatchers();
+      const reqSeq = ++gpsReqSeqRef.current;
+
+      if (!navigator.geolocation) {
         setGpsState({
           status: 'error',
+          refreshing: false,
+          denied: false,
           lat: null,
           lng: null,
           accuracy: null,
           distance: null,
-          message: msg,
+          capturedAt: null,
+          message: 'Trình duyệt không hỗ trợ định vị GPS.',
         });
-      },
-      { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 }
-    );
-  }, [evId, evLat, evLng, effectiveRadius]);
+        return;
+      }
+
+      // Preserve last valid coordinates while refreshing so user never loses good fix
+      setGpsState((prev) => ({
+        ...prev,
+        status: prev.status === 'ready' && prev.lat !== null ? 'ready' : 'loading',
+        refreshing: true,
+        denied: false,
+        message:
+          prev.status === 'ready' && prev.lat !== null
+            ? 'Đang cập nhật tọa độ GPS mới nhất...'
+            : 'Đang xác định vị trí GPS của bạn...',
+      }));
+
+      if (manual) {
+        let settled = false;
+        gpsFallbackTimerRef.current = setTimeout(() => {
+          if (settled || !mountedRef.current || gpsReqSeqRef.current !== reqSeq) return;
+          settled = true;
+          setGpsState((prev) => ({
+            ...prev,
+            status: prev.lat !== null && prev.accuracy ? 'ready' : 'error',
+            refreshing: false,
+            message:
+              prev.lat !== null && prev.accuracy
+                ? 'Hết thời gian làm mới GPS (12s), đang giữ tọa độ trước đó. Vui lòng thử lại ở nơi thoáng sóng.'
+                : 'Hết thời gian chờ định vị GPS (12 giây). Hãy bật GPS thiết bị rồi bấm "Làm mới GPS".',
+          }));
+        }, 12000);
+
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            if (settled) return;
+            settled = true;
+            if (gpsFallbackTimerRef.current) {
+              clearTimeout(gpsFallbackTimerRef.current);
+              gpsFallbackTimerRef.current = null;
+            }
+            if (!mountedRef.current || gpsReqSeqRef.current !== reqSeq) return;
+            const parsed = applyGpsPosition(pos);
+            if (!parsed) {
+              setGpsState((prev) => ({
+                ...prev,
+                status: prev.lat !== null && prev.accuracy ? 'ready' : 'error',
+                refreshing: false,
+                message: 'Tọa độ GPS trả về không hợp lệ. Hãy bấm "Làm mới GPS".',
+              }));
+              return;
+            }
+            setGpsState(parsed);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            if (gpsFallbackTimerRef.current) {
+              clearTimeout(gpsFallbackTimerRef.current);
+              gpsFallbackTimerRef.current = null;
+            }
+            if (!mountedRef.current || gpsReqSeqRef.current !== reqSeq) return;
+            const isDenied = err?.code === 1;
+            let msg = 'Không lấy được tọa độ GPS. Hãy bật quyền Vị trí trên trình duyệt rồi bấm "Làm mới GPS".';
+            if (isDenied) {
+              msg = `Quyền truy cập vị trí (GPS) bị từ chối. ${getPermissionTroubleshootingText('gps')}`;
+            } else if (err?.code === 2) {
+              msg = 'Không thể xác định vị trí GPS hiện tại (tín hiệu yếu hoặc dịch vụ vị trí đang tắt). Hãy bật GPS thiết bị rồi bấm "Làm mới GPS".';
+            } else if (err?.code === 3) {
+              msg = 'Hết thời gian chờ định vị GPS. Hãy di chuyển ra nơi thoáng sóng và bấm "Làm mới GPS" để thử lại.';
+            }
+            setGpsState((prev) => ({
+              ...prev,
+              status: prev.lat !== null && prev.accuracy && !isDenied ? 'ready' : 'error',
+              refreshing: false,
+              denied: isDenied,
+              message: msg,
+            }));
+          },
+          { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+        );
+        return;
+      }
+
+      // Mount/event-change warm-up via watchPosition (up to 8s, keeps lowest-accuracy fix)
+      let bestFix = null;
+      const finishWarmup = () => {
+        stopGpsWatchers();
+        if (!mountedRef.current || gpsReqSeqRef.current !== reqSeq) return;
+        if (bestFix) {
+          setGpsState({ ...bestFix, refreshing: false });
+        } else {
+          setGpsState((prev) => ({
+            ...prev,
+            status: prev.lat !== null && prev.accuracy ? 'ready' : 'error',
+            refreshing: false,
+            message:
+              prev.lat !== null && prev.accuracy
+                ? prev.message
+                : 'Hết thời gian chờ định vị GPS. Hãy bật GPS thiết bị rồi bấm "Làm mới GPS".',
+          }));
+        }
+      };
+
+      gpsWarmupTimerRef.current = setTimeout(finishWarmup, 8000);
+
+      try {
+        gpsWatchIdRef.current = navigator.geolocation.watchPosition(
+          (pos) => {
+            if (!mountedRef.current || gpsReqSeqRef.current !== reqSeq) return;
+            const parsed = applyGpsPosition(pos);
+            if (!parsed) return;
+            const isBetter =
+              !bestFix ||
+              (parsed.accuracy != null &&
+                (bestFix.accuracy == null || parsed.accuracy <= bestFix.accuracy));
+            if (isBetter) {
+              bestFix = parsed;
+              setGpsState({ ...parsed, refreshing: true });
+            }
+            // Stop warm-up early once we achieve a sharp fix inside radius
+            if (
+              parsed.status === 'ready' &&
+              parsed.accuracy <= Math.min(35, effectiveMaxGpsAcc) &&
+              parsed.distance <= effectiveRadius
+            ) {
+              finishWarmup();
+            }
+          },
+          (err) => {
+            if (!mountedRef.current || gpsReqSeqRef.current !== reqSeq) return;
+            if (err?.code === 1) {
+              stopGpsWatchers();
+              setGpsState({
+                status: 'error',
+                refreshing: false,
+                denied: true,
+                lat: null,
+                lng: null,
+                accuracy: null,
+                distance: null,
+                capturedAt: null,
+                message: `Quyền truy cập vị trí (GPS) bị từ chối. ${getPermissionTroubleshootingText('gps')}`,
+              });
+            }
+          },
+          { enableHighAccuracy: true, timeout: 10000, maximumAge: 10000 }
+        );
+      } catch {
+        finishWarmup();
+      }
+    },
+    [evId, evLat, evLng, effectiveRadius, effectiveMaxGpsAcc, applyGpsPosition, stopGpsWatchers]
+  );
 
   useEffect(() => {
-    if (evId) requestGps();
-  }, [evId, requestGps]);
+    if (evId) requestGps({ manual: false });
+    return () => stopGpsWatchers();
+  }, [evId, requestGps, stopGpsWatchers]);
 
   // Monitor browser Camera permission state when supported (Chrome/Edge/Android)
   useEffect(() => {
@@ -485,8 +699,14 @@ export default function AttendancePage() {
         v.playsInline = true;
         try {
           await v.play();
+          if (mountedRef.current && cameraReqSeqRef.current === camSeq && v.videoWidth > 0) {
+            setNeedsCameraGesture(false);
+          }
         } catch {
-          // Some mobile browsers defer autoplay until metadata is loaded
+          // iOS Safari may block play() outside a direct user gesture -> show clickable activation overlay
+          if (mountedRef.current && cameraReqSeqRef.current === camSeq) {
+            setNeedsCameraGesture(true);
+          }
         }
       };
 
@@ -494,6 +714,13 @@ export default function AttendancePage() {
       videoAttachTimerRef.current = setTimeout(() => {
         attachAndPlay();
       }, 80);
+      videoReadyCheckTimerRef.current = setTimeout(() => {
+        const v = videoRef.current;
+        if (!mountedRef.current || streamRef.current !== stream || cameraReqSeqRef.current !== camSeq) return;
+        if (!v || v.videoWidth === 0 || v.paused) {
+          setNeedsCameraGesture(true);
+        }
+      }, 1500);
     } catch (err) {
       if (!mountedRef.current || cameraReqSeqRef.current !== camSeq) return;
       if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
@@ -518,7 +745,11 @@ export default function AttendancePage() {
         toast.warning(msg);
         return;
       }
-      const curWin = KmaTimeRules.evaluateAttendanceWindow(ev, Date.now(), runtimeCfg);
+      const curWin = KmaTimeRules.evaluateAttendanceWindow(
+        ev,
+        Date.now() + serverOffsetRef.current,
+        runtimeCfg
+      );
       if (curWin.activePhase === 'CLOSED') {
         toast.warning('Hiện đang ngoài khung thời gian mở điểm danh của sự kiện.');
         return;
@@ -534,17 +765,25 @@ export default function AttendancePage() {
           qr_payload: qrPayload,
         });
         if (!mountedRef.current || eventSeqRef.current !== startEventSeq) return;
-        await stopQrScanner();
+        if (qrStopPromiseRef.current) {
+          await qrStopPromiseRef.current.catch(() => {});
+        } else if (qrScannerRef.current) {
+          await stopQrScanner();
+        }
         if (!mountedRef.current || eventSeqRef.current !== startEventSeq) return;
         clearCapturedFrames();
         setShowManualQr(false);
         setRemainingAttempts(typeof res.remaining_attempts === 'number' ? res.remaining_attempts : 3);
         setDoneState(null);
         const ttlSec = Number(res.ttl_seconds || runtimeCfg?.session_nonce_ttl_seconds || 25);
+        const computedExpiresAtMs =
+          typeof res.nonce_expires_at_ms === 'number' && Number.isFinite(res.nonce_expires_at_ms)
+            ? res.nonce_expires_at_ms - serverOffsetRef.current
+            : Date.now() + ttlSec * 1000;
         setSession({
           ...res,
           ttl_seconds: ttlSec,
-          expiresAtMs: Date.now() + ttlSec * 1000,
+          expiresAtMs: computedExpiresAtMs,
         });
         toast.success(
           res.qr_verified
@@ -627,20 +866,20 @@ export default function AttendancePage() {
       }
     };
 
-    const onDecode = async (decodedText) => {
+    const onDecode = (decodedText) => {
       if (qrHandlingRef.current) return;
       const cleanCode = extractQrPayload(decodedText);
       if (!cleanCode) return;
       qrHandlingRef.current = true;
       setManualQrInput(cleanCode);
-      await stopQrScanner();
-      if (!mountedRef.current) return;
       toast.info('Đã đọc mã QR, đang tự động xác thực phiên điểm danh...');
-      await beginSessionRef.current?.(cleanCode);
+      // Fire POST /attendance/session immediately in parallel with rear camera teardown
+      Promise.allSettled([stopQrScanner(), beginSessionRef.current?.(cleanCode)]);
     };
 
     try {
-      const { Html5Qrcode } = await import('html5-qrcode');
+      const qrModule = (await html5QrcodePromiseRef.current) || (await import('html5-qrcode'));
+      const { Html5Qrcode } = qrModule;
       if (!mountedRef.current || qrReqSeqRef.current !== qrSeq) {
         if (qrReaderRef.current) qrReaderRef.current.style.display = 'none';
         return;
@@ -716,30 +955,68 @@ export default function AttendancePage() {
     }
   };
 
+  const handleActivateCameraGesture = async () => {
+    const v = videoRef.current;
+    if (!v) {
+      await startCamera();
+      return;
+    }
+    try {
+      v.muted = true;
+      v.playsInline = true;
+      await v.play();
+      if (mountedRef.current) {
+        setNeedsCameraGesture(false);
+      }
+    } catch {
+      await startCamera();
+    }
+  };
+
   const handleCaptureFrame1 = async () => {
     if (!cameraState.active || !videoRef.current) {
       toast.warning('Vui lòng bật camera trước khi chụp.');
       return;
     }
-    const blob = await captureCompressedFrame(videoRef.current, 480, 0.82);
+    const blob = await captureCompressedFrame(videoRef.current, 720, 0.90);
     if (!blob) {
       toast.error('Camera chưa sẵn sàng, hãy đợi 1 giây rồi bấm lại.');
       return;
     }
+    cancelAutoCapture();
+    const nextFrame1 = { blob, previewUrl: URL.createObjectURL(blob) };
+    frame1Ref.current = nextFrame1;
     setFrame1((prev) => {
       if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
-      return { blob, previewUrl: URL.createObjectURL(blob) };
+      return nextFrame1;
     });
     setDoneState(null);
+
+    // Start crisp 2-second eKYC auto-capture countdown for Frame 2
+    setAutoCountdown(2);
+    autoCaptureIntervalRef.current = setInterval(() => {
+      setAutoCountdown((prev) => {
+        if (prev === null || prev <= 1) return 1;
+        return prev - 1;
+      });
+    }, 1000);
+    autoCaptureTimeoutRef.current = setTimeout(() => {
+      cancelAutoCapture();
+      if (mountedRef.current && !verifyingRef.current && frame1Ref.current?.blob) {
+        handleCaptureFrame2Ref.current?.();
+      }
+    }, 2000);
   };
 
   const handleCaptureFrame2AndVerify = async () => {
+    cancelAutoCapture();
     if (verifyingRef.current) return;
     if (!ev || !session) {
       toast.warning('Chưa có phiên xác thực hợp lệ. Vui lòng quét mã QR hoặc bắt đầu lại.');
       return;
     }
-    if (!frame1?.blob) {
+    const activeFrame1 = frame1Ref.current || frame1;
+    if (!activeFrame1?.blob) {
       toast.warning('Hãy hoàn tất Bước 1 (chụp chính diện) trước.');
       return;
     }
@@ -756,7 +1033,7 @@ export default function AttendancePage() {
     verifyingRef.current = true;
     setVerifying(true);
     try {
-      const blob2 = await captureCompressedFrame(videoRef.current, 480, 0.82);
+      const blob2 = await captureCompressedFrame(videoRef.current, 720, 0.90);
       if (!mountedRef.current || eventSeqRef.current !== verifyEventSeq) return;
       if (!blob2) {
         toast.error('Không chụp được ảnh Bước 2, hãy thử lại.');
@@ -774,7 +1051,7 @@ export default function AttendancePage() {
       formData.append('user_longitude', String(gpsState.lng));
       formData.append('gps_accuracy', String(gpsState.accuracy));
       formData.append('session_nonce', session.session_nonce);
-      formData.append('face_image', frame1.blob, 'frame1_frontal.jpg');
+      formData.append('face_image', activeFrame1.blob, 'frame1_frontal.jpg');
       formData.append('face_image_2', blob2, 'frame2_liveness.jpg');
 
       const res = await KmaApi.uploadForm('/attendance/verify', formData);
@@ -800,6 +1077,10 @@ export default function AttendancePage() {
           });
           toast.error(res.message || 'Đã hết lượt thử trong phiên này. Vui lòng bắt đầu phiên mới.');
           return;
+        }
+        if (typeof res.nonce_expires_at_ms === 'number' && Number.isFinite(res.nonce_expires_at_ms)) {
+          const syncedExpiresAtMs = res.nonce_expires_at_ms - serverOffsetRef.current;
+          setSession((prev) => (prev ? { ...prev, expiresAtMs: syncedExpiresAtMs } : prev));
         }
         const nextAttempt = Math.min(3, Math.max(1, 3 - nextRem + 1));
         setDoneState({
@@ -863,6 +1144,7 @@ export default function AttendancePage() {
       }
     }
   };
+  handleCaptureFrame2Ref.current = handleCaptureFrame2AndVerify;
 
   if (loading) {
     return (
@@ -907,11 +1189,61 @@ export default function AttendancePage() {
     );
   }
 
-  const win = KmaTimeRules.evaluateAttendanceWindow(ev, nowMs, runtimeCfg);
+  const win = KmaTimeRules.evaluateAttendanceWindow(ev, syncedNowMs, runtimeCfg);
+  const gpsAccuracyOk = gpsState.accuracy != null && gpsState.accuracy <= effectiveMaxGpsAcc;
+  const gpsAgeSec = gpsState.capturedAt ? Math.max(0, Math.floor((nowMs - gpsState.capturedAt) / 1000)) : null;
+  const gpsFreshOk = gpsAgeSec !== null && gpsAgeSec <= 60;
   const gpsValid =
     gpsState.status === 'ready' &&
     gpsState.distance !== null &&
-    gpsState.distance <= effectiveRadius;
+    gpsState.distance <= effectiveRadius &&
+    gpsAccuracyOk &&
+    gpsFreshOk;
+  const gpsWarningMessage =
+    gpsState.status === 'ready' && gpsState.distance !== null && gpsState.distance <= effectiveRadius
+      ? !gpsAccuracyOk
+        ? `Sai số GPS hiện tại (±${gpsState.accuracy}m) vượt ngưỡng cho phép (±${effectiveMaxGpsAcc}m). Hãy di chuyển gần cửa sổ hoặc bấm "Làm mới GPS".`
+        : !gpsFreshOk
+        ? `Tọa độ GPS đã cũ (${gpsAgeSec}s trước, quá 60 giây). Hãy bấm "Làm mới GPS" để cập nhật tọa độ mới.`
+        : gpsState.message
+      : gpsState.message;
+
+  const renderDoneBanner = () =>
+    doneState ? (
+      <div
+        className="notice"
+        style={{
+          marginBottom: 16,
+          borderColor:
+            doneState.kind === 'VALID'
+              ? 'var(--color-success-border)'
+              : doneState.kind === 'RETRY' || doneState.kind === 'INVALID'
+              ? '#FECACA'
+              : '#FDE68A',
+          background:
+            doneState.kind === 'VALID'
+              ? 'var(--color-success-bg)'
+              : doneState.kind === 'RETRY' || doneState.kind === 'INVALID'
+              ? '#fef2f2'
+              : 'var(--color-warning-bg)',
+        }}
+      >
+        <div
+          className="notice-title"
+          style={{
+            color:
+              doneState.kind === 'VALID'
+                ? 'var(--color-success)'
+                : doneState.kind === 'RETRY' || doneState.kind === 'INVALID'
+                ? 'var(--color-error)'
+                : 'var(--color-warning)',
+          }}
+        >
+          {doneState.title}
+        </div>
+        <p style={{ marginBottom: 0 }}>{doneState.desc}</p>
+      </div>
+    ) : null;
 
   return (
     <div style={{ maxWidth: 960, margin: '0 auto' }}>
@@ -965,35 +1297,12 @@ export default function AttendancePage() {
             type="button"
             className="btn btn-primary btn-sm"
             onClick={async () => {
-              const href = window.location.href;
-              try {
-                if (navigator.clipboard?.writeText) {
-                  await navigator.clipboard.writeText(href);
-                  toast.info('Đã sao chép đường dẫn, hãy dán vào Safari hoặc Chrome.');
-                  return;
-                }
-              } catch {
-                // Fall back to execCommand below
+              const ok = await copyTextToClipboard(window.location.href);
+              if (ok) {
+                toast.info('Đã sao chép đường dẫn, hãy dán vào Safari hoặc Chrome.');
+              } else {
+                toast.error('Không thể sao chép tự động, hãy chạm vào ô đường dẫn phía trên để sao chép thủ công.');
               }
-              try {
-                const ta = document.createElement('textarea');
-                ta.value = href;
-                ta.setAttribute('readonly', '');
-                ta.style.position = 'fixed';
-                ta.style.opacity = '0';
-                document.body.appendChild(ta);
-                ta.select();
-                ta.setSelectionRange(0, href.length);
-                const ok = document.execCommand('copy');
-                document.body.removeChild(ta);
-                if (ok) {
-                  toast.info('Đã sao chép đường dẫn, hãy dán vào Safari hoặc Chrome.');
-                  return;
-                }
-              } catch {
-                // ignore fallback error
-              }
-              toast.error('Không thể sao chép tự động, hãy chạm vào ô đường dẫn phía trên để sao chép thủ công.');
             }}
           >
             Sao chép link để mở bằng Chrome / Safari
@@ -1099,16 +1408,21 @@ export default function AttendancePage() {
             <span style={{ color: gpsValid ? 'var(--color-success)' : 'var(--color-warning)' }}>
               {gpsValid
                 ? 'Trong phạm vi hợp lệ'
-                : gpsState.status === 'loading'
+                : gpsState.status === 'loading' || (gpsState.refreshing && gpsState.lat === null)
                 ? 'Đang định vị...'
+                : gpsState.status === 'ready' && gpsState.distance <= effectiveRadius && !gpsAccuracyOk
+                ? 'Sai số GPS cao'
+                : gpsState.status === 'ready' && gpsState.distance <= effectiveRadius && !gpsFreshOk
+                ? 'GPS cần làm mới'
                 : 'Cần kiểm tra vị trí'}
             </span>
           </div>
-          <div style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>{gpsState.message}</div>
+          <div style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>{gpsWarningMessage}</div>
           {gpsState.lat !== null && gpsState.lng !== null && (
             <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)', marginTop: 4 }}>
               Tọa độ: {gpsState.lat.toFixed(5)}, {gpsState.lng.toFixed(5)}
-              {gpsState.accuracy != null ? ` | Sai số ±${gpsState.accuracy}m` : ''}
+              {gpsState.accuracy != null ? ` | Sai số ±${gpsState.accuracy}m (ngưỡng ≤ ±${effectiveMaxGpsAcc}m)` : ''}
+              {gpsAgeSec !== null ? ` | Cập nhật ${gpsAgeSec}s trước` : ''}
             </div>
           )}
         </div>
@@ -1116,10 +1430,10 @@ export default function AttendancePage() {
           <button
             type="button"
             className="btn btn-outline btn-sm"
-            onClick={requestGps}
-            disabled={gpsState.status === 'loading'}
+            onClick={() => requestGps({ manual: true })}
+            disabled={gpsState.refreshing}
           >
-            {gpsState.status === 'loading' ? 'Đang định vị...' : 'Làm mới GPS'}
+            {gpsState.refreshing ? 'Đang định vị...' : 'Làm mới GPS'}
           </button>
           {cameraPerm === 'granted' ? (
             <span className="badge badge-success" style={{ padding: '6px 12px', fontSize: 13 }}>
@@ -1141,6 +1455,31 @@ export default function AttendancePage() {
           )}
         </div>
       </div>
+
+      {/* OS-specific Permission Troubleshooting Banner when Camera or GPS denied */}
+      {(cameraPerm === 'denied' || gpsState.denied) && (
+        <div
+          className="notice"
+          style={{
+            marginBottom: 16,
+            borderColor: '#FECACA',
+            background: '#fef2f2',
+          }}
+        >
+          <div className="notice-title" style={{ color: 'var(--color-error)' }}>
+            Hướng dẫn cấp lại quyền {cameraPerm === 'denied' && gpsState.denied ? 'Camera & Vị trí' : cameraPerm === 'denied' ? 'Camera' : 'Vị trí (GPS)'}
+          </div>
+          {cameraPerm === 'denied' && (
+            <p style={{ marginBottom: gpsState.denied ? 6 : 0 }}>{getPermissionTroubleshootingText('camera')}</p>
+          )}
+          {gpsState.denied && (
+            <p style={{ marginBottom: 0 }}>{getPermissionTroubleshootingText('gps')}</p>
+          )}
+        </div>
+      )}
+
+      {/* Result Banner when outside active Step 2 session */}
+      {!session && renderDoneBanner()}
 
       {/* STEP 1: Kiosk QR Scan (or Start Session for GPS-Only) */}
       {!session && win.activePhase === 'CLOSED' && (
@@ -1351,6 +1690,9 @@ export default function AttendancePage() {
           </div>
 
           <div className="card-body">
+            {/* RETRY / Result Banner placed ABOVE camera viewport for instant mobile visibility */}
+            {renderDoneBanner()}
+
             {cameraState.error && <div className="kma-inline-error" style={{ marginBottom: 14 }}>{cameraState.error}</div>}
 
             {/* Prominent Step Prompt Banner */}
@@ -1368,8 +1710,10 @@ export default function AttendancePage() {
               }}
             >
               {!frame1
-                ? '1) Nhìn thẳng chính diện vào khung bầu dục rồi bấm "Chụp chính diện (Bước 1)"'
-                : `2) ${session.direction_label} rồi bấm "Chụp Liveness & Gửi điểm danh"`}
+                ? '1) Nhìn thẳng chính diện vào khung bầu dục rồi bấm "Chụp bước 1 (Chính diện)"'
+                : autoCountdown !== null
+                ? `2) Giữ máy & ${session.direction_label}... ${autoCountdown} — Tự động chụp!`
+                : `2) ${session.direction_label} rồi bấm "Chụp ngay"`}
             </div>
 
             <div className="camera-viewport" style={{ marginBottom: 18 }}>
@@ -1378,6 +1722,16 @@ export default function AttendancePage() {
                 autoPlay
                 playsInline
                 muted
+                onLoadedMetadata={(e) => {
+                  if (e.currentTarget.videoWidth > 0 && !e.currentTarget.paused) {
+                    setNeedsCameraGesture(false);
+                  }
+                }}
+                onPlaying={(e) => {
+                  if (e.currentTarget.videoWidth > 0) {
+                    setNeedsCameraGesture(false);
+                  }
+                }}
                 style={{
                   position: 'absolute',
                   inset: 0,
@@ -1396,6 +1750,59 @@ export default function AttendancePage() {
                 <div className="face-corner corner-bl" />
                 <div className="face-corner corner-br" />
               </div>
+
+              {cameraState.active && autoCountdown !== null && (
+                <div
+                  aria-live="assertive"
+                  style={{
+                    position: 'absolute',
+                    top: 14,
+                    left: '50%',
+                    transform: 'translateX(-50%)',
+                    zIndex: 4,
+                    padding: '6px 16px',
+                    borderRadius: 999,
+                    background: 'rgba(155, 27, 30, 0.92)',
+                    color: '#ffffff',
+                    fontWeight: 800,
+                    fontSize: 15,
+                    boxShadow: '0 4px 16px rgba(0,0,0,0.35)',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  Tự động chụp sau {autoCountdown}s...
+                </div>
+              )}
+
+              {cameraState.active && needsCameraGesture && (
+                <div
+                  style={{
+                    position: 'absolute',
+                    inset: 0,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 10,
+                    padding: 18,
+                    background: 'rgba(15, 23, 42, 0.72)',
+                    color: '#ffffff',
+                    textAlign: 'center',
+                    zIndex: 5,
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={handleActivateCameraGesture}
+                  >
+                    Chạm để kích hoạt Camera
+                  </button>
+                  <span style={{ fontSize: 12.5, opacity: 0.9 }}>
+                    Trình duyệt yêu cầu chạm trực tiếp để hiển thị hình ảnh Camera
+                  </span>
+                </div>
+              )}
 
               {!cameraState.active && (
                 <div
@@ -1422,7 +1829,7 @@ export default function AttendancePage() {
               )}
             </div>
 
-            {/* Thumbnail previews of captured Frame 1 & Frame 2 */}
+            {/* Mirrored thumbnail previews of captured Frame 1 & Frame 2 */}
             {(frame1 || frame2) && (
               <div style={{ display: 'flex', gap: 12, marginBottom: 16, justifyContent: 'center', flexWrap: 'wrap' }}>
                 {frame1 && (
@@ -1430,7 +1837,14 @@ export default function AttendancePage() {
                     <img
                       src={frame1.previewUrl}
                       alt="Frame 1 chính diện"
-                      style={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 10, border: '2px solid var(--color-success)' }}
+                      style={{
+                        width: 96,
+                        height: 96,
+                        objectFit: 'cover',
+                        borderRadius: 10,
+                        border: '2px solid var(--color-success)',
+                        transform: 'scaleX(-1)',
+                      }}
                     />
                     <div style={{ fontSize: 12, color: 'var(--color-success)', fontWeight: 700, marginTop: 4 }}>
                       ✓ Bước 1: Chính diện
@@ -1442,7 +1856,14 @@ export default function AttendancePage() {
                     <img
                       src={frame2.previewUrl}
                       alt="Frame 2 quay đầu"
-                      style={{ width: 96, height: 96, objectFit: 'cover', borderRadius: 10, border: '2px solid var(--color-primary)' }}
+                      style={{
+                        width: 96,
+                        height: 96,
+                        objectFit: 'cover',
+                        borderRadius: 10,
+                        border: '2px solid var(--color-primary)',
+                        transform: 'scaleX(-1)',
+                      }}
                     />
                     <div style={{ fontSize: 12, color: 'var(--color-primary)', fontWeight: 700, marginTop: 4 }}>
                       ✓ Bước 2: Quay đầu
@@ -1460,7 +1881,7 @@ export default function AttendancePage() {
                   disabled={!cameraState.active || verifying}
                   onClick={handleCaptureFrame1}
                 >
-                  Chụp chính diện (Bước 1)
+                  Chụp bước 1 (Chính diện)
                 </button>
               ) : (
                 <>
@@ -1470,7 +1891,7 @@ export default function AttendancePage() {
                     disabled={verifying}
                     onClick={clearCapturedFrames}
                   >
-                    Chụp lại Bước 1
+                    Chụp lại bước 1
                   </button>
                   <button
                     type="button"
@@ -1478,49 +1899,16 @@ export default function AttendancePage() {
                     disabled={!cameraState.active || verifying}
                     onClick={handleCaptureFrame2AndVerify}
                   >
-                    {verifying ? 'Đang xác thực khuôn mặt...' : 'Chụp bước 2 & Gửi điểm danh'}
+                    {verifying
+                      ? 'Đang xác thực khuôn mặt...'
+                      : autoCountdown !== null
+                      ? `Chụp ngay (${autoCountdown}s)`
+                      : 'Chụp ngay'}
                   </button>
                 </>
               )}
             </div>
           </div>
-        </div>
-      )}
-
-      {/* Result Banner (VALID / RETRY / REVIEW) */}
-      {doneState && (
-        <div
-          className="notice"
-          style={{
-            marginBottom: 20,
-            borderColor:
-              doneState.kind === 'VALID'
-                ? 'var(--color-success-border)'
-                : doneState.kind === 'RETRY' || doneState.kind === 'INVALID'
-                ? '#FECACA'
-                : '#FDE68A',
-            background:
-              doneState.kind === 'VALID'
-                ? 'var(--color-success-bg)'
-                : doneState.kind === 'RETRY' || doneState.kind === 'INVALID'
-                ? '#fef2f2'
-                : 'var(--color-warning-bg)',
-          }}
-        >
-          <div
-            className="notice-title"
-            style={{
-              color:
-                doneState.kind === 'VALID'
-                  ? 'var(--color-success)'
-                  : doneState.kind === 'RETRY' || doneState.kind === 'INVALID'
-                  ? 'var(--color-error)'
-                  : 'var(--color-warning)',
-            }}
-          >
-            {doneState.title}
-          </div>
-          <p>{doneState.desc}</p>
         </div>
       )}
 

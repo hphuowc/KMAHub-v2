@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef, useDeferredValue } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { KmaApi, isAbortError } from '../../core/api.js';
-import { extractCohort, compareVietnameseNames } from '../../core/listUtils.js';
+import { extractCohort, compareVietnameseNames, copyTextToClipboard } from '../../core/listUtils.js';
 import { useTableSelection } from '../../hooks/useTableSelection.js';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
@@ -12,6 +12,7 @@ import LoadErrorState from '../../components/LoadErrorState.jsx';
 import ProtectedImage from '../../components/ProtectedImage.jsx';
 import UserFormModal from './users/UserFormModal.jsx';
 import UserImportModal from './users/UserImportModal.jsx';
+import FaceUploadModal from './system/FaceUploadModal.jsx';
 
 const ROLE_LABELS = {
   student: { label: 'Sinh viên', badge: 'badge-neutral' },
@@ -45,6 +46,7 @@ function mapApiUser(u) {
 export default function UsersPage() {
   const { user: currentUser, refreshProfile } = useAuth();
   const { toast, confirm } = useFeedback();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [users, setUsers] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -52,6 +54,7 @@ export default function UsersPage() {
   const [bulkBusy, setBulkBusy] = useState(false);
   const [busyUserIds, setBusyUserIds] = useState(() => new Set());
   const reqSeqRef = useRef(0);
+  const mobileSelectAllRef = useRef(null);
 
   const addBusyUser = useCallback((id) => {
     setBusyUserIds((prev) => {
@@ -70,14 +73,23 @@ export default function UsersPage() {
     });
   }, []);
 
-  const [roleFilter, setRoleFilter] = useState('all');
-  const [cohortFilter, setCohortFilter] = useState('all');
-  const [classFilter, setClassFilter] = useState('all');
-  const [facultyFilter, setFacultyFilter] = useState('all');
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [faceFilter, setFaceFilter] = useState('all');
-  const [sortBy, setSortBy] = useState('default');
-  const [searchTerm, setSearchTerm] = useState('');
+  const [roleFilter, setRoleFilter] = useState(() => {
+    const raw = searchParams.get('role') || 'all';
+    return ['all', 'student', 'btc', 'admin'].includes(raw) ? raw : 'all';
+  });
+  const [cohortFilter, setCohortFilter] = useState(() => searchParams.get('cohort') || 'all');
+  const [classFilter, setClassFilter] = useState(() => searchParams.get('class') || 'all');
+  const [facultyFilter, setFacultyFilter] = useState(() => searchParams.get('faculty') || 'all');
+  const [statusFilter, setStatusFilter] = useState(() => {
+    const raw = searchParams.get('status') || 'all';
+    return ['all', 'active', 'locked'].includes(raw) ? raw : 'all';
+  });
+  const [faceFilter, setFaceFilter] = useState(() => {
+    const raw = searchParams.get('face') || 'all';
+    return ['all', 'enrolled', 'missing'].includes(raw) ? raw : 'all';
+  });
+  const [sortBy, setSortBy] = useState(() => searchParams.get('sort') || 'default');
+  const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
   const deferredSearchTerm = useDeferredValue(searchTerm);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
@@ -88,6 +100,10 @@ export default function UsersPage() {
   const [credentialModal, setCredentialModal] = useState(null);
   const [copiedCredential, setCopiedCredential] = useState(false);
   const [faceUser, setFaceUser] = useState(null);
+  const [faceUploadTarget, setFaceUploadTarget] = useState(null);
+
+  const initialUrlPageRef = useRef(Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1));
+  const urlPageAppliedRef = useRef(false);
 
   const loadUsersFromBackend = useCallback(async () => {
     const reqId = ++reqSeqRef.current;
@@ -237,6 +253,60 @@ export default function UsersPage() {
     isSelectable: (u) => !isSelfUser(u),
   });
 
+  useEffect(() => {
+    if (!loading && !urlPageAppliedRef.current) {
+      urlPageAppliedRef.current = true;
+      if (initialUrlPageRef.current > 1) {
+        setPage(initialUrlPageRef.current);
+      }
+    }
+  }, [loading, setPage]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (roleFilter !== 'all') next.set('role', roleFilter);
+    else next.delete('role');
+    if (searchTerm.trim()) next.set('q', searchTerm.trim());
+    else next.delete('q');
+    if (statusFilter !== 'all') next.set('status', statusFilter);
+    else next.delete('status');
+    if (faceFilter !== 'all') next.set('face', faceFilter);
+    else next.delete('face');
+    if (cohortFilter !== 'all') next.set('cohort', cohortFilter);
+    else next.delete('cohort');
+    if (classFilter !== 'all') next.set('class', classFilter);
+    else next.delete('class');
+    if (facultyFilter !== 'all') next.set('faculty', facultyFilter);
+    else next.delete('faculty');
+    if (sortBy !== 'default') next.set('sort', sortBy);
+    else next.delete('sort');
+    if (urlPageAppliedRef.current) {
+      if (page > 1) next.set('page', String(page));
+      else next.delete('page');
+    }
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [
+    roleFilter,
+    searchTerm,
+    statusFilter,
+    faceFilter,
+    cohortFilter,
+    classFilter,
+    facultyFilter,
+    sortBy,
+    page,
+    searchParams,
+    setSearchParams,
+  ]);
+
+  useEffect(() => {
+    if (mobileSelectAllRef.current) {
+      mobileSelectAllRef.current.indeterminate = !allPageSelected && somePageSelected;
+    }
+  }, [allPageSelected, somePageSelected]);
+
   const handleBulkAction = async (action) => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
@@ -331,23 +401,11 @@ export default function UsersPage() {
 
   const handleCopyCredentialPassword = async () => {
     if (!credentialModal?.tempPassword) return;
-    const text = credentialModal.tempPassword;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-      }
+    const ok = await copyTextToClipboard(credentialModal.tempPassword);
+    if (ok) {
       setCopiedCredential(true);
       toast.success('Đã sao chép mật khẩu tạm vào bộ nhớ tạm.');
-    } catch {
+    } else {
       toast.warning('Không thể tự động sao chép. Vui lòng chọn và sao chép thủ công mật khẩu trên màn hình.');
     }
   };
@@ -715,7 +773,8 @@ export default function UsersPage() {
         ) : pagedUsers.length === 0 ? (
           <div className="kma-table-empty">Không tìm thấy tài khoản nào khớp bộ lọc.</div>
         ) : (
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <>
+          <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
             <table className="admin-users-table">
               <thead>
                 <tr>
@@ -856,6 +915,119 @@ export default function UsersPage() {
               </tbody>
             </table>
           </div>
+
+          <div className="kma-mobile-select-all-bar">
+            <label>
+              <input
+                ref={mobileSelectAllRef}
+                type="checkbox"
+                aria-label="Chọn tất cả tài khoản trên trang này"
+                checked={allPageSelected}
+                disabled={selectablePageIds.length === 0}
+                onChange={toggleSelectPage}
+              />
+              <span>Chọn tất cả trên trang này ({selectablePageIds.length})</span>
+            </label>
+            {selectedIds.size > 0 && (
+              <span style={{ color: 'var(--color-primary)', fontSize: 12.5 }}>
+                Đã chọn {selectedIds.size}
+              </span>
+            )}
+          </div>
+
+          <div className="kma-mobile-card-list">
+            {pagedUsers.map((u) => {
+              const roleInfo = ROLE_LABELS[u.role] || ROLE_LABELS.student;
+              const isLocked = u.status === 'locked';
+              const selfAccount = isSelfUser(u);
+              const isBusy = busyUserIds.has(u.dbId);
+              const isSelected = selectedIds.has(u.dbId);
+              return (
+                <article
+                  key={u.dbId}
+                  className={`kma-mobile-card${isSelected ? ' kma-row-selected' : ''}`}
+                >
+                  <div className="kma-mobile-card-head">
+                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0 }}>
+                      <input
+                        type="checkbox"
+                        className="kma-checkbox"
+                        aria-label={`Chọn tài khoản ${u.id}`}
+                        checked={isSelected}
+                        disabled={selfAccount}
+                        onChange={() => toggleSelectRow(u.dbId)}
+                        style={{ marginTop: 3, flexShrink: 0 }}
+                      />
+                      <div style={{ minWidth: 0 }}>
+                        <div className="kma-mobile-card-title">{u.name}</div>
+                        <div style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>
+                          {[u.id, u.classCode, u.department].filter(Boolean).join(' | ')}
+                        </div>
+                      </div>
+                    </div>
+                    <span className={`badge ${isLocked ? 'badge-error' : 'badge-success'}`}>
+                      {isLocked ? 'Đã khóa' : 'Hoạt động'}
+                    </span>
+                  </div>
+                  <div className="kma-mobile-card-meta">
+                    <div style={{ wordBreak: 'break-all' }}>{u.email}</div>
+                  </div>
+                  <div className="kma-mobile-card-badges" style={{ alignItems: 'center' }}>
+                    <span className={`badge ${roleInfo.badge}`}>{roleInfo.label}</span>
+                    {u.role === 'student' && (
+                      <button
+                        type="button"
+                        className="action-link"
+                        style={{ background: 'none', border: 'none', fontSize: 12.5, padding: 0 }}
+                        onClick={() => setFaceUser(u)}
+                      >
+                        {u.faceEnrolled ? 'Ảnh mặt: Đã có (Xem)' : 'Ảnh mặt: Chưa có'}
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      style={compactBtn}
+                      disabled={isBusy}
+                      onClick={() => openEditModal(u)}
+                    >
+                      Sửa
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      style={compactBtn}
+                      disabled={selfAccount || isBusy}
+                      onClick={() => handleResetPassword(u)}
+                    >
+                      Đặt lại MK
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      style={compactBtn}
+                      disabled={selfAccount || isBusy}
+                      onClick={() => handleToggleLock(u)}
+                    >
+                      {isLocked ? 'Mở khóa' : 'Khóa'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      style={compactBtn}
+                      disabled={selfAccount || isBusy}
+                      onClick={() => handleDeleteUser(u)}
+                    >
+                      Xóa
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+          </>
         )}
         <Pagination
           page={page}
@@ -970,14 +1142,32 @@ export default function UsersPage() {
         maxWidth={520}
         footer={
           <>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => {
+                if (!faceUser) return;
+                const target = {
+                  user_id: faceUser.dbId,
+                  student_code: faceUser.student_code || faceUser.id,
+                  full_name: faceUser.name,
+                  has_face_profile: faceUser.faceEnrolled,
+                  image_url: faceUser.faceImageUrl || '',
+                };
+                setFaceUser(null);
+                setFaceUploadTarget(target);
+              }}
+            >
+              Tải / Sửa ảnh mặt
+            </button>
             <Link
-              to="/admin/system#student-faces"
+              to="/admin/system?tab=faces"
               className="btn btn-outline btn-sm"
               onClick={() => setFaceUser(null)}
             >
-              Quản lý ảnh khuôn mặt
+              Danh sách ảnh SV
             </Link>
-            <button type="button" className="btn btn-primary btn-sm" onClick={() => setFaceUser(null)}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setFaceUser(null)}>
               Đóng
             </button>
           </>
@@ -1067,6 +1257,26 @@ export default function UsersPage() {
           );
         })()}
       </Modal>
+
+      {/* Modal Tải / Cập nhật trực tiếp ảnh khuôn mặt SV */}
+      <FaceUploadModal
+        target={faceUploadTarget}
+        onClose={() => setFaceUploadTarget(null)}
+        onUploaded={(updated) => {
+          if (!updated?.user_id) return;
+          setUsers((prev) =>
+            prev.map((u) =>
+              String(u.dbId) === String(updated.user_id)
+                ? {
+                    ...u,
+                    faceEnrolled: true,
+                    faceImageUrl: updated.image_url || u.faceImageUrl,
+                  }
+                : u
+            )
+          );
+        }}
+      />
     </>
   );
 }

@@ -26,6 +26,8 @@ export default function StudentFacesPanel() {
   const [faceSortBy, setFaceSortBy] = useState('default');
   const [mobileFaceFiltersOpen, setMobileFaceFiltersOpen] = useState(false);
   const [bulkDeletingFaces, setBulkDeletingFaces] = useState(false);
+  const [deletingFaceIds, setDeletingFaceIds] = useState(() => new Set());
+  const deletingFaceIdsRef = useRef(new Set());
   const reqSeqRef = useRef(0);
 
   const [uploadTarget, setUploadTarget] = useState(null);
@@ -152,6 +154,7 @@ export default function StudentFacesPanel() {
   });
 
   const handleDeleteStudentFace = async (stu) => {
+    if (deletingFaceIdsRef.current.has(stu.user_id)) return;
     const ok = await confirm({
       title: 'Xóa ảnh xác minh khuôn mặt',
       message: `Xóa ảnh xác minh khuôn mặt của ${stu.student_code} (${stu.full_name})? Lưu ý: thao tác này chỉ xóa ảnh xác minh, tài khoản sinh viên vẫn được giữ nguyên.`,
@@ -159,7 +162,14 @@ export default function StudentFacesPanel() {
       danger: true,
     });
     if (!ok) return;
+    if (deletingFaceIdsRef.current.has(stu.user_id)) return;
 
+    deletingFaceIdsRef.current.add(stu.user_id);
+    setDeletingFaceIds((prev) => {
+      const next = new Set(prev);
+      next.add(stu.user_id);
+      return next;
+    });
     try {
       const res = await KmaApi.del(`/admin/faces/${encodeURIComponent(stu.user_id)}`);
       setFaces((prev) =>
@@ -178,6 +188,14 @@ export default function StudentFacesPanel() {
       toast.info(res?.message || `Đã xóa ảnh xác minh của ${stu.student_code}.`);
     } catch (err) {
       toast.error(err.message || 'Không thể xóa ảnh khuôn mặt sinh viên.');
+    } finally {
+      deletingFaceIdsRef.current.delete(stu.user_id);
+      setDeletingFaceIds((prev) => {
+        if (!prev.has(stu.user_id)) return prev;
+        const next = new Set(prev);
+        next.delete(stu.user_id);
+        return next;
+      });
     }
   };
 
@@ -400,7 +418,8 @@ export default function StudentFacesPanel() {
         ) : pagedFaces.length === 0 ? (
           <div className="kma-table-empty">Không tìm thấy sinh viên nào phù hợp.</div>
         ) : (
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <>
+          <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
             <table className="admin-compact-table">
               <thead>
                 <tr>
@@ -534,9 +553,10 @@ export default function StudentFacesPanel() {
                               type="button"
                               className="btn btn-danger btn-sm"
                               style={{ padding: '4px 8px', fontSize: 12 }}
+                              disabled={deletingFaceIds.has(stu.user_id)}
                               onClick={() => handleDeleteStudentFace(stu)}
                             >
-                              Xóa ảnh
+                              {deletingFaceIds.has(stu.user_id) ? 'Đang xóa...' : 'Xóa ảnh'}
                             </button>
                           )}
                         </div>
@@ -547,6 +567,155 @@ export default function StudentFacesPanel() {
               </tbody>
             </table>
           </div>
+
+          {selectablePageFaceIds.length > 0 && (
+            <div className="kma-mobile-select-all-bar">
+              <label>
+                <input
+                  type="checkbox"
+                  aria-label="Chọn tất cả sinh viên đã có ảnh trên trang này"
+                  checked={allFacePageSelected}
+                  ref={(el) => {
+                    if (el) el.indeterminate = !allFacePageSelected && someFacePageSelected;
+                  }}
+                  onChange={toggleSelectFacePage}
+                />
+                <span>Chọn tất cả có ảnh trên trang này ({selectablePageFaceIds.length})</span>
+              </label>
+              {selectedFaceUserIds.size > 0 && (
+                <span style={{ color: 'var(--color-primary)', fontSize: 12.5 }}>
+                  Đã chọn {selectedFaceUserIds.size}
+                </span>
+              )}
+            </div>
+          )}
+
+          <div className="kma-mobile-card-list">
+            {pagedFaces.map((stu) => {
+              const isSelected = selectedFaceUserIds.has(stu.user_id);
+              return (
+                <article
+                  key={stu.user_id}
+                  className={`kma-mobile-card${isSelected ? ' kma-row-selected' : ''}`}
+                >
+                  <div className="kma-mobile-card-head">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                      <input
+                        type="checkbox"
+                        className="kma-checkbox"
+                        aria-label={`Chọn ảnh khuôn mặt ${stu.student_code}`}
+                        checked={isSelected}
+                        disabled={!stu.has_face_profile}
+                        onChange={() => toggleSelectFaceRow(stu.user_id)}
+                        style={{ flexShrink: 0 }}
+                      />
+                      {stu.has_face_profile && stu.image_url ? (
+                        <ProtectedImage
+                          src={stu.image_url}
+                          alt={`Khuôn mặt ${stu.student_code}`}
+                          thumbSize={128}
+                          onClick={() => setUploadTarget(stu)}
+                          style={{
+                            width: 44,
+                            height: 44,
+                            borderRadius: 'var(--radius-md)',
+                            objectFit: 'cover',
+                            objectPosition: 'center 22%',
+                            border: '1px solid var(--color-border-rose)',
+                            cursor: 'pointer',
+                            flexShrink: 0,
+                          }}
+                          fallback={
+                            <div
+                              style={{
+                                width: 44,
+                                height: 44,
+                                borderRadius: 'var(--radius-md)',
+                                background: 'var(--color-bg-muted)',
+                                border: '1px solid var(--color-border-rose)',
+                                color: 'var(--color-text-muted)',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                fontSize: 11,
+                                fontWeight: 700,
+                                flexShrink: 0,
+                              }}
+                            >
+                              Ảnh
+                            </div>
+                          }
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            width: 44,
+                            height: 44,
+                            borderRadius: 'var(--radius-md)',
+                            background: 'var(--color-bg-muted)',
+                            border: '1px dashed var(--color-border)',
+                            color: 'var(--color-text-muted)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            fontSize: 11,
+                            fontWeight: 700,
+                            flexShrink: 0,
+                          }}
+                        >
+                          Trống
+                        </div>
+                      )}
+                      <div style={{ minWidth: 0 }}>
+                        <div className="kma-mobile-card-title">{stu.full_name}</div>
+                        <div className="kma-mobile-card-sub" style={{ color: 'var(--color-primary)', fontWeight: 600 }}>
+                          {stu.student_code}
+                        </div>
+                      </div>
+                    </div>
+                    <span className={`badge ${stu.has_face_profile ? 'badge-success' : 'badge-warning'}`}>
+                      {stu.has_face_profile ? 'Đã xác minh' : 'Chưa xác minh'}
+                    </span>
+                  </div>
+
+                  <div className="kma-mobile-card-kv-grid">
+                    <div>
+                      <span className="kma-mobile-kv-label">Lớp / Khoa</span>
+                      <strong>{stu.class_name || '—'}</strong>
+                      {stu.faculty && (
+                        <div style={{ fontSize: 11.5, color: 'var(--color-text-muted)' }}>{stu.faculty}</div>
+                      )}
+                    </div>
+                    <div>
+                      <span className="kma-mobile-kv-label">Cập nhật lúc</span>
+                      <strong>{stu.updated_at ? formatDateTimeVN(stu.updated_at) : '—'}</strong>
+                    </div>
+                  </div>
+
+                  <div className="kma-mobile-card-actions">
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${stu.has_face_profile ? 'btn-outline' : 'btn-primary'}`}
+                      onClick={() => setUploadTarget(stu)}
+                    >
+                      {stu.has_face_profile ? 'Sửa ảnh' : 'Thêm ảnh'}
+                    </button>
+                    {stu.has_face_profile && (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={deletingFaceIds.has(stu.user_id)}
+                        onClick={() => handleDeleteStudentFace(stu)}
+                      >
+                        {deletingFaceIds.has(stu.user_id) ? 'Đang xóa...' : 'Xóa ảnh'}
+                      </button>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+          </>
         )}
 
         <Pagination

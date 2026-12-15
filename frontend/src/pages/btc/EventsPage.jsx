@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { KmaApi, isAbortError } from '../../core/api.js';
 import { formatEventTimeRange } from '../../core/dataStore.js';
 import {
@@ -20,16 +20,23 @@ function isEventSelectable(ev) {
 
 export default function EventsPage() {
   const { toast, confirm } = useFeedback();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const [events, setEvents] = useState([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
-  const [filterStatus, setFilterStatus] = useState('all');
-  const [searchTerm, setSearchTerm] = useState('');
+  const [filterStatus, setFilterStatus] = useState(() => {
+    const raw = searchParams.get('status') || 'all';
+    return ['all', 'upcoming', 'ongoing', 'ended'].includes(raw) ? raw : 'all';
+  });
+  const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
   const [bulkBusy, setBulkBusy] = useState(false);
   const [busyEventIds, setBusyEventIds] = useState(() => new Set());
+  const initialUrlPageRef = useRef(Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1));
+  const urlPageAppliedRef = useRef(false);
 
   const selectAllRef = useRef(null);
+  const mobileSelectAllRef = useRef(null);
   const reqSeqRef = useRef(0);
 
   const loadEvents = useCallback(async (silent = false) => {
@@ -109,8 +116,33 @@ export default function EventsPage() {
   });
 
   useEffect(() => {
+    if (!loading && !urlPageAppliedRef.current) {
+      urlPageAppliedRef.current = true;
+      if (initialUrlPageRef.current > 1) setPage(initialUrlPageRef.current);
+    }
+  }, [loading, setPage]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(searchParams);
+    if (filterStatus !== 'all') next.set('status', filterStatus);
+    else next.delete('status');
+    if (searchTerm.trim()) next.set('q', searchTerm.trim());
+    else next.delete('q');
+    if (urlPageAppliedRef.current) {
+      if (page > 1) next.set('page', String(page));
+      else next.delete('page');
+    }
+    if (next.toString() !== searchParams.toString()) {
+      setSearchParams(next, { replace: true });
+    }
+  }, [filterStatus, searchTerm, page, searchParams, setSearchParams]);
+
+  useEffect(() => {
     if (selectAllRef.current) {
       selectAllRef.current.indeterminate = somePageSelected;
+    }
+    if (mobileSelectAllRef.current) {
+      mobileSelectAllRef.current.indeterminate = somePageSelected;
     }
   }, [somePageSelected]);
 
@@ -397,7 +429,8 @@ export default function EventsPage() {
             )}
           </div>
         ) : (
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <>
+          <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
             <table className="admin-compact-table">
               <thead>
                 <tr>
@@ -567,6 +600,139 @@ export default function EventsPage() {
               </tbody>
             </table>
           </div>
+
+          {selectablePage.length > 0 && (
+            <div className="kma-mobile-select-all-bar">
+              <label>
+                <input
+                  ref={mobileSelectAllRef}
+                  type="checkbox"
+                  aria-label="Chọn tất cả sự kiện trên trang này"
+                  checked={allPageSelected}
+                  onChange={toggleSelectPage}
+                />
+                <span>Chọn tất cả trên trang này ({selectablePage.length})</span>
+              </label>
+              {selectedIds.size > 0 && (
+                <span style={{ color: 'var(--color-primary)', fontSize: 12.5 }}>
+                  Đã chọn {selectedIds.size}
+                </span>
+              )}
+            </div>
+          )}
+
+          <div className="kma-mobile-card-list">
+            {pagedEvents.map((ev) => {
+              const selectable = isEventSelectable(ev);
+              const checked = selectedIds.has(ev.id);
+              const isBusy = busyEventIds.has(ev.id);
+              return (
+                <article
+                  key={ev.id}
+                  className={`kma-mobile-card${checked ? ' kma-row-selected' : ''}`}
+                >
+                  <div className="kma-mobile-card-head">
+                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0 }}>
+                      <input
+                        type="checkbox"
+                        aria-label={`Chọn sự kiện ${ev.title}`}
+                        checked={checked}
+                        disabled={!selectable}
+                        onChange={() => toggleSelectOne(ev.id)}
+                        style={{
+                          width: 16,
+                          height: 16,
+                          marginTop: 3,
+                          flexShrink: 0,
+                          accentColor: 'var(--color-primary)',
+                        }}
+                      />
+                      <div className="kma-mobile-card-title">{ev.title}</div>
+                    </div>
+                    <EventStatusBadge
+                      status={ev.status}
+                      moderationStatus={ev.moderation_status}
+                      showLocked
+                    />
+                  </div>
+                  <div className="kma-mobile-card-meta">
+                    <div>
+                      {ev.location_name || 'Học viện KMA'} | +{ev.drl_points ?? 0} ĐRL |{' '}
+                      <strong style={{ color: 'var(--color-primary)' }}>
+                        {ev.attendance_mode === 'gps_only' ? 'GPS ngoài trời' : 'Kiosk QR'}
+                      </strong>
+                    </div>
+                    <div>{formatEventTimeRange(ev.start_time, ev.end_time)}</div>
+                    <div>
+                      Đăng ký: <strong>{ev.current_seats ?? 0}</strong>/{ev.max_seats ?? 0}
+                      {ev.registration_open === false && ev.status !== 'ended' && (
+                        <span style={{ color: 'var(--color-warning)', marginLeft: 6 }}>(Đã đóng ĐK)</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="kma-mobile-card-actions">
+                    {ev.moderation_status !== 'locked' && (
+                      <Link
+                        to={`/btc/events/${encodeURIComponent(ev.id)}/edit`}
+                        className="btn btn-outline btn-sm"
+                      >
+                        Sửa
+                      </Link>
+                    )}
+                    <Link
+                      to={`/btc/registrants?eventId=${encodeURIComponent(ev.id)}`}
+                      className="btn btn-outline btn-sm"
+                    >
+                      SV ({ev.current_seats ?? 0})
+                    </Link>
+                    <Link
+                      to={`/btc/attendance?eventId=${encodeURIComponent(ev.id)}`}
+                      className="btn btn-outline btn-sm"
+                    >
+                      Điểm danh
+                    </Link>
+                    {ev.attendance_mode !== 'gps_only' && ev.moderation_status !== 'locked' && ev.status !== 'ended' && (
+                      <Link
+                        to={`/btc/events/${encodeURIComponent(ev.id)}/kiosk`}
+                        className="btn btn-primary btn-sm"
+                      >
+                        Màn hình QR
+                      </Link>
+                    )}
+                    {ev.moderation_status !== 'locked' && (
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-sm"
+                        disabled={isBusy}
+                        onClick={() => handleDuplicateEvent(ev)}
+                      >
+                        Nhân bản
+                      </button>
+                    )}
+                    {ev.status !== 'ended' && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={isBusy || ev.moderation_status === 'locked'}
+                        onClick={() => handleToggleRegistration(ev)}
+                      >
+                        {isBusy ? 'Đang xử lý...' : ev.registration_open === false ? 'Mở ĐK' : 'Đóng ĐK'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${ev.moderation_status === 'locked' || ev.can_delete === false ? 'btn-ghost' : 'btn-danger'}`}
+                      disabled={isBusy || ev.moderation_status === 'locked' || ev.can_delete === false}
+                      onClick={() => handleDeleteEvent(ev)}
+                    >
+                      Xóa
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+          </>
         )}
         <Pagination
           page={page}

@@ -12,8 +12,15 @@ from sqlalchemy.orm import Session
 from ..core.database import get_db
 from ..core.dependencies import get_current_user
 from ..core.time_utils import vn_now
-from ..models.models import Attendance, Event, EventRegistration, Category, Location, Notification, User
-from ..schemas.schemas import EventResponse, MessageResponse, CategoryResponse, LocationResponse
+from ..models.models import Attendance, Event, EventAgenda, EventRegistration, Category, Location, Notification, User
+from ..schemas.schemas import (
+    AgendaItemSchema,
+    EventResponse,
+    PublicEventResponse,
+    MessageResponse,
+    CategoryResponse,
+    LocationResponse,
+)
 from ..services.event_helpers import (
     serialize_event,
     serialize_events_batch,
@@ -112,6 +119,66 @@ def get_events(
             continue
         results.append(item)
     return results
+
+
+@router.get("/public/{event_id}", response_model=PublicEventResponse)
+def get_public_event_preview(
+    event_id: str,
+    db: Session = Depends(get_db),
+):
+    """
+    Unauthenticated public event preview for shared links/posters.
+    Returns 404 for missing or Admin-locked events and strictly omits lat/lng, kiosk_secret,
+    organizer_id, and registrant PII.
+    """
+    ev = db.query(Event).filter(Event.id == event_id).first()
+    if not ev or ev.moderation_status == "locked":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Không tìm thấy sự kiện yêu cầu.",
+        )
+
+    cat = db.query(Category.slug, Category.name).filter(Category.id == ev.category_id).first()
+    cat_slug = (cat.slug if cat and cat.slug else "hoithao")
+    cat_name = (cat.name if cat and cat.name else "Sự kiện KMA")
+    live_seats = count_active_registrations(db, ev.id)
+    eff_status = compute_effective_status(ev, vn_now())
+    agendas = [
+        AgendaItemSchema(
+            time_slot=ag.time_slot,
+            title=ag.title,
+            description=ag.description,
+            order_index=ag.order_index,
+        )
+        for ag in db.query(EventAgenda)
+        .filter(EventAgenda.event_id == ev.id)
+        .order_by(EventAgenda.order_index.asc(), EventAgenda.id.asc())
+        .all()
+    ]
+
+    return PublicEventResponse(
+        id=ev.id,
+        title=ev.title,
+        category_id=ev.category_id,
+        category_name=cat_name,
+        category_slug=cat_slug,
+        organizer_name=ev.organizer_name,
+        description=ev.description,
+        banner_url=ev.banner_url,
+        location_name=ev.location_name,
+        start_time=ev.start_time,
+        end_time=ev.end_time,
+        registration_deadline=ev.registration_deadline,
+        max_seats=ev.max_seats,
+        current_seats=live_seats,
+        drl_points=ev.drl_points,
+        target_audience=ev.target_audience,
+        status=ev.status,
+        effective_status=eff_status,
+        attendance_mode=getattr(ev, "attendance_mode", None) or "kiosk_qr",
+        midcheck_enabled=bool(getattr(ev, "midcheck_enabled", False)),
+        agendas=agendas,
+    )
 
 
 @router.get("/{event_id}", response_model=EventResponse)
@@ -239,6 +306,7 @@ def register_event(
             .first()
         )
         if reg_notif:
+            reg_notif.event_id = ev.id
             reg_notif.content = f"Bạn đã đăng ký tham gia \"{ev.title}\" tại {ev.location_name}."
             reg_notif.is_read = False
             reg_notif.created_at = now
@@ -246,6 +314,7 @@ def register_event(
             db.add(
                 Notification(
                     user_id=current_user.id,
+                    event_id=ev.id,
                     target_role="student",
                     title="Đăng ký sự kiện thành công",
                     content=f"Bạn đã đăng ký tham gia \"{ev.title}\" tại {ev.location_name}.",

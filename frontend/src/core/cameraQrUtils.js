@@ -12,6 +12,38 @@ export function detectInAppBrowser() {
   return m ? m[0] : '';
 }
 
+export function detectMobileOs() {
+  if (typeof navigator === 'undefined') return 'other';
+  const ua = navigator.userAgent || '';
+  if (/iPad|iPhone|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
+    return 'ios';
+  }
+  if (/Android/i.test(ua)) {
+    return 'android';
+  }
+  return 'other';
+}
+
+export function getPermissionTroubleshootingText(kind = 'camera') {
+  const os = detectMobileOs();
+  if (kind === 'gps') {
+    if (os === 'ios') {
+      return 'Trên iPhone (Safari): Mở Cài đặt (Settings) → Quyền riêng tư & Bảo mật → Dịch vụ định vị → Trang web Safari → chọn "Khi dùng ứng dụng" và bật "Vị trí chính xác", sau đó tải lại trang.';
+    }
+    if (os === 'android') {
+      return 'Trên Android (Chrome): Chạm biểu tượng khóa/cài đặt trên thanh địa chỉ → Quyền (Permissions) → Vị trí (Location) → Cho phép, đồng thời bật Vị trí (GPS) trên thanh trạng thái điện thoại.';
+    }
+    return 'Hãy bấm biểu tượng khóa/cài đặt trên thanh địa chỉ trình duyệt → Quyền Vị trí (Location) → Cho phép rồi bấm "Làm mới GPS".';
+  }
+  if (os === 'ios') {
+    return 'Trên iPhone (Safari): Chạm biểu tượng "aA" hoặc cài đặt bên trái thanh địa chỉ → Cài đặt trang web → Camera → Cho phép (hoặc Cài đặt máy → Safari → Camera → Cho phép), sau đó tải lại trang.';
+  }
+  if (os === 'android') {
+    return 'Trên Android (Chrome): Chạm biểu tượng khóa/cài đặt trên thanh địa chỉ → Quyền (Permissions) → Camera → Cho phép, rồi thử lại.';
+  }
+  return 'Hãy bấm biểu tượng khóa/cài đặt trên thanh địa chỉ trình duyệt → Camera → Cho phép rồi thử lại.';
+}
+
 export function isCameraSecureContext() {
   if (typeof window === 'undefined') return true;
   if (window.isSecureContext) return true;
@@ -26,7 +58,7 @@ export function describeCameraError(err, secure) {
   const name = err?.name || '';
   const msg = String(err?.message || err || '');
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || /denied|permission/i.test(msg)) {
-    return 'Quyền Camera đang bị từ chối. Hãy bấm vào biểu tượng khóa/cài đặt trên thanh địa chỉ trình duyệt → Camera → Cho phép rồi thử lại.';
+    return `Quyền Camera đang bị từ chối. ${getPermissionTroubleshootingText('camera')}`;
   }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
     return 'Không tìm thấy thiết bị Camera khả dụng trên máy.';
@@ -42,6 +74,7 @@ export function describeCameraError(err, secure) {
 
 export async function openFrontCameraStream() {
   const attempts = [
+    { video: { facingMode: { ideal: 'user' }, width: { ideal: 960 }, height: { ideal: 720 } }, audio: false },
     { video: { facingMode: { ideal: 'user' }, width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
     { video: { facingMode: 'user' }, audio: false },
     { video: true, audio: false },
@@ -80,7 +113,7 @@ export function extractQrPayload(raw) {
   return text;
 }
 
-export async function captureCompressedFrame(videoEl, maxDim = 480, quality = 0.82) {
+export async function captureCompressedFrame(videoEl, maxDim = 720, quality = 0.90) {
   if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) return null;
   const vw = videoEl.videoWidth;
   const vh = videoEl.videoHeight;

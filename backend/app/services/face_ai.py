@@ -123,6 +123,28 @@ class FaceVerificationOutcome:
     borderline_face: bool = False
     borderline_liveness: bool = False
     fas_score: Optional[float] = None
+    retry_code: Optional[str] = None
+    frame1_dhash: Optional[str] = None
+    frame2_dhash: Optional[str] = None
+
+
+def compute_bgr_dhash(bgr_img: Optional[np.ndarray]) -> Optional[str]:
+    """Computes 64-bit horizontal gradient dHash (16-char hex) from a BGR numpy image (e.g. 112x112 aligned face)."""
+    if cv2 is None or np is None or bgr_img is None or bgr_img.size == 0:
+        return None
+    try:
+        if len(bgr_img.shape) == 3 and bgr_img.shape[2] >= 3:
+            gray = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = bgr_img
+        gray_9x8 = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
+        bits = 0
+        for row in range(8):
+            for col in range(8):
+                bits = (bits << 1) | (1 if int(gray_9x8[row, col + 1]) > int(gray_9x8[row, col]) else 0)
+        return f"{bits:016x}"
+    except Exception:
+        return None
 
 
 def compute_image_hashes(img_bytes: bytes) -> Tuple[str, Optional[str]]:
@@ -250,6 +272,19 @@ def _load_bgr_image(image_path_or_url: Optional[str]) -> Optional[np.ndarray]:
             return None
         img = cv2.imdecode(raw, cv2.IMREAD_COLOR)
         return img
+    except Exception:
+        return None
+
+
+def _decode_bgr_bytes(img_bytes: Optional[bytes]) -> Optional[np.ndarray]:
+    """Decodes raw JPEG/PNG/WEBP image bytes directly in memory to BGR numpy array without disk round-trip."""
+    if cv2 is None or np is None or not img_bytes:
+        return None
+    try:
+        arr = np.frombuffer(img_bytes, dtype=np.uint8)
+        if arr.size == 0:
+            return None
+        return cv2.imdecode(arr, cv2.IMREAD_COLOR)
     except Exception:
         return None
 
@@ -384,19 +419,63 @@ def detect_faces(
     return faces
 
 
-def align_and_extract_embedding(bgr_img: np.ndarray, kps: np.ndarray) -> Optional[List[float]]:
-    """Aligns face using 5-point Umeyama similarity transform and extracts L2-normalized 512-D ArcFace vector."""
-    _, rec_sess, _ = _ensure_sessions()
-    if rec_sess is None:
-        return None
+def _estimate_similarity_transform(src: np.ndarray, dst: np.ndarray) -> Optional[np.ndarray]:
+    """
+    Closed-form Umeyama 2D similarity transform using all 5 landmarks (least-squares fit,
+    no shear/reflection, avoids LMEDS discarding 2 of 5 landmarks on tilted faces).
+    Falls back to cv2.estimateAffinePartial2D with RANSAC (reprojThreshold=10.0) if degenerate.
+    """
+    src_f = np.asarray(src, dtype=np.float64).reshape(5, 2)
+    dst_f = np.asarray(dst, dtype=np.float64).reshape(5, 2)
+    src_mean = src_f.mean(axis=0)
+    dst_mean = dst_f.mean(axis=0)
+    src_demean = src_f - src_mean
+    dst_demean = dst_f - dst_mean
+    var = float((src_demean ** 2).sum() / float(src_f.shape[0]))
+    if var > 1e-8:
+        cov = (dst_demean.T @ src_demean) / float(src_f.shape[0])
+        u, s, vt = np.linalg.svd(cov)
+        d = np.ones(2, dtype=np.float64)
+        if np.linalg.det(u @ vt) < 0:
+            d[1] = -1.0
+        rot = u @ np.diag(d) @ vt
+        scale = float(np.sum(s * d) / var)
+        if math.isfinite(scale) and scale > 1e-6:
+            trans = dst_mean - scale * (rot @ src_mean)
+            mat = np.zeros((2, 3), dtype=np.float32)
+            mat[:, :2] = (scale * rot).astype(np.float32)
+            mat[:, 2] = trans.astype(np.float32)
+            return mat
 
+    if cv2 is None:
+        return None
+    mat, _ = cv2.estimateAffinePartial2D(
+        src_f.astype(np.float32),
+        dst_f.astype(np.float32),
+        method=cv2.RANSAC,
+        ransacReprojThreshold=10.0,
+    )
+    return mat
+
+
+def align_face_112(bgr_img: np.ndarray, kps: np.ndarray) -> Optional[np.ndarray]:
+    """Aligns face crop to 112x112 BGR using 5-point Umeyama similarity transform."""
+    if cv2 is None or np is None or _ARCFACE_DST is None or bgr_img is None:
+        return None
     src = np.asarray(kps, dtype=np.float32).reshape(5, 2)
-    m, _ = cv2.estimateAffinePartial2D(src, _ARCFACE_DST, method=cv2.LMEDS)
+    m = _estimate_similarity_transform(src, _ARCFACE_DST)
     if m is None:
         return None
+    return cv2.warpAffine(bgr_img, m, (112, 112), borderValue=0.0)
 
-    aligned = cv2.warpAffine(bgr_img, m, (112, 112), borderValue=0.0)
-    rgb = cv2.cvtColor(aligned, cv2.COLOR_BGR2RGB).astype(np.float32)
+
+def _extract_embedding_from_aligned(aligned_bgr: Optional[np.ndarray]) -> Optional[List[float]]:
+    """Extracts L2-normalized 512-D ArcFace embedding from an already-aligned 112x112 BGR crop."""
+    _, rec_sess, _ = _ensure_sessions()
+    if rec_sess is None or aligned_bgr is None or aligned_bgr.size == 0:
+        return None
+
+    rgb = cv2.cvtColor(aligned_bgr, cv2.COLOR_BGR2RGB).astype(np.float32)
     blob = (rgb - 127.5) / 127.5
     blob = np.transpose(blob, (2, 0, 1))[np.newaxis, :, :, :]
 
@@ -407,6 +486,55 @@ def align_and_extract_embedding(bgr_img: np.ndarray, kps: np.ndarray) -> Optiona
         return None
     emb = emb / norm
     return [round(float(x), 6) for x in emb.tolist()]
+
+
+def align_and_extract_embedding(bgr_img: np.ndarray, kps: np.ndarray) -> Optional[List[float]]:
+    """Aligns face using 5-point Umeyama similarity transform and extracts L2-normalized 512-D ArcFace vector."""
+    aligned = align_face_112(bgr_img, kps)
+    if aligned is None:
+        return None
+    return _extract_embedding_from_aligned(aligned)
+
+
+def _check_face_quality(
+    bgr_img: np.ndarray,
+    bbox: np.ndarray,
+    *,
+    min_brightness: float = 32.0,
+    min_blur_var: float = 25.0,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Lightweight quality gate on detected face ROI:
+    - Low-brightness check (mean luminance < min_brightness -> TOO_DARK)
+    - Resolution-normalized Laplacian blur check (112x112 variance < min_blur_var -> BLURRY)
+    """
+    if cv2 is None or np is None or bgr_img is None or bgr_img.size == 0:
+        return None, None
+    img_h, img_w = bgr_img.shape[:2]
+    x1 = max(0, int(math.floor(float(bbox[0]))))
+    y1 = max(0, int(math.floor(float(bbox[1]))))
+    x2 = min(img_w, int(math.ceil(float(bbox[2]))))
+    y2 = min(img_h, int(math.ceil(float(bbox[3]))))
+    if x2 <= x1 + 4 or y2 <= y1 + 4:
+        return None, None
+
+    crop = bgr_img[y1:y2, x1:x2]
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    mean_luma = float(np.mean(gray))
+    if mean_luma < min_brightness:
+        return (
+            "TOO_DARK",
+            "Khung hình quá tối, không đủ ánh sáng nhận diện khuôn mặt. Hãy di chuyển tới nơi đủ sáng hơn và chụp lại.",
+        )
+
+    gray_norm = cv2.resize(gray, (112, 112), interpolation=cv2.INTER_AREA)
+    blur_var = float(cv2.Laplacian(gray_norm, cv2.CV_64F).var())
+    if blur_var < min_blur_var:
+        return (
+            "BLURRY",
+            "Ảnh khuôn mặt bị mờ hoặc rung tay. Hãy giữ chắc điện thoại, lau ống kính và chụp lại.",
+        )
+    return None, None
 
 
 def score_antispoof_minifasnet(bgr_img: np.ndarray, bbox: np.ndarray) -> Optional[float]:
@@ -586,9 +714,11 @@ def verify_attendance_faces_onnx(
     has_registered_profile: bool,
     reference_image_url: Optional[str],
     user_saved_encoding: Optional[List[float]],
-    frame1_url: Optional[str],
-    frame2_url: Optional[str],
-    challenge_direction: Optional[str],
+    frame1_url: Optional[str] = None,
+    frame2_url: Optional[str] = None,
+    frame1_bytes: Optional[bytes] = None,
+    frame2_bytes: Optional[bytes] = None,
+    challenge_direction: Optional[str] = None,
     min_match_percent: float = 55.0,
     attempt_number: int = 1,
     max_attempts: int = 3,
@@ -597,14 +727,17 @@ def verify_attendance_faces_onnx(
     """
     Full server-side biometric & anti-spoofing verification pipeline (ATT-DEC-01..05):
       1. Validate student has an Admin-registered 1:1 face profile.
-      2. Detect face in Frame 1 (frontal) via SCRFD 500M — reject 0 faces or >1 prominent face.
-      3. Run MiniFASNetV2 passive anti-spoofing on Frame 1 (and Frame 2 if provided).
-      4. Verify Active 2-Frame Head-Turn Liveness (yaw shift >= 0.065 + same person cos >= 0.35).
-      5. Extract 512-D ArcFace embedding & compute calibrated cosine similarity against 1:1 profile.
-      6. Apply 3-Zone Automatic Triage:
+      2. Detect face in Frame 1 (frontal) via SCRFD 500M — reject 0 faces, >1 prominent face,
+         small face, low brightness, severe blur, or non-frontal baseline pose.
+      3. Align Frame 1 to 112x112 (Umeyama) -> extract 512-D ArcFace embedding & aligned-face dHash.
+      4. Run MiniFASNetV2 passive anti-spoofing on Frame 1 (and Frame 2 if provided).
+      5. Verify Active 2-Frame Head-Turn Liveness (yaw shift >= 0.065 + same person cos >= 0.35).
+      6. Compare 512-D embeddings against 1:1 profile (with softened borderline zone on Frame 2).
+      7. Apply 3-Zone Automatic Triage:
          - VALID          : match >= threshold AND liveness_passed
-         - RETRY (1..2)   : clear capture/pose/mismatch failure -> student retries without BTC queue spam
-         - PENDING_REVIEW : borderline score/spoof, missing reference embedding, or 3rd failed attempt
+         - RETRY (1..2)   : clear capture/quality/pose/mismatch failure (never strong spoof)
+         - PENDING_REVIEW : strong passive spoof (evidence preserved), borderline score/spoof,
+                            missing reference embedding, or final attempt
     """
     is_final_attempt = int(attempt_number) >= int(max_attempts)
     retry_or_review = "PENDING_REVIEW" if is_final_attempt else "RETRY"
@@ -620,7 +753,7 @@ def verify_attendance_faces_onnx(
             reason="Tài khoản chưa có ảnh xác minh khuôn mặt 1:1 (liên hệ Admin cập nhật).",
         )
 
-    if not frame1_url:
+    if frame1_bytes is None and not frame1_url:
         return FaceVerificationOutcome(
             action=retry_or_review,
             face_valid=False,
@@ -629,6 +762,7 @@ def verify_attendance_faces_onnx(
             liveness_passed=False,
             liveness_score=None,
             reason="Chưa nhận được ảnh chụp trực tiếp từ camera (Frame 1).",
+            retry_code="NO_FACE",
         )
 
     engine_state = get_ai_engine_status()
@@ -653,7 +787,7 @@ def verify_attendance_faces_onnx(
             reason="Ảnh đã lưu — máy chủ chưa sẵn sàng model ONNX nên chuyển BTC kiểm tra thủ công.",
         )
 
-    img1 = _load_bgr_image(frame1_url)
+    img1 = _decode_bgr_bytes(frame1_bytes) if frame1_bytes is not None else _load_bgr_image(frame1_url)
     if img1 is None:
         return FaceVerificationOutcome(
             action=retry_or_review,
@@ -663,6 +797,7 @@ def verify_attendance_faces_onnx(
             liveness_passed=False,
             liveness_score=None,
             reason="Không thể đọc ảnh Frame 1 từ camera. Vui lòng chụp lại.",
+            retry_code="NO_FACE",
         )
 
     faces1 = detect_faces(img1, score_thresh=0.45)
@@ -675,6 +810,7 @@ def verify_attendance_faces_onnx(
             liveness_passed=False,
             liveness_score=None,
             reason="Không phát hiện thấy khuôn mặt trong khung hình (Frame 1). Hãy đưa mặt vào giữa và đủ sáng.",
+            retry_code="NO_FACE",
         )
 
     # Reject if another prominent face (>= 45% area of main face) is in frame
@@ -691,6 +827,7 @@ def verify_attendance_faces_onnx(
                 liveness_passed=False,
                 liveness_score=None,
                 reason="Phát hiện nhiều hơn 1 khuôn mặt trong khung hình. Vui lòng chỉ để một mình bạn trước camera.",
+                retry_code="MULTIPLE_FACES",
             )
 
     if (main_face1.bbox[2] - main_face1.bbox[0]) < 48:
@@ -702,9 +839,40 @@ def verify_attendance_faces_onnx(
             liveness_passed=False,
             liveness_score=None,
             reason="Khuôn mặt quá nhỏ hoặc quá xa camera. Hãy đưa điện thoại lại gần hơn.",
+            retry_code="FACE_TOO_SMALL",
         )
 
-    emb1 = align_and_extract_embedding(img1, main_face1.kps)
+    # Frame 1 quality gate (brightness + blur) before burning final biometric verdict
+    q1_code, q1_reason = _check_face_quality(img1, main_face1.bbox)
+    if q1_code:
+        return FaceVerificationOutcome(
+            action=retry_or_review,
+            face_valid=False,
+            match_percent=0.0,
+            raw_cosine=None,
+            liveness_passed=False,
+            liveness_score=None,
+            reason=q1_reason or "Chất lượng ảnh bước 1 chưa đạt yêu cầu.",
+            retry_code=q1_code,
+        )
+
+    # Frame 1 frontal baseline pose check (0.34 <= yaw1 <= 0.66)
+    yaw1 = compute_yaw_ratio(main_face1.kps)
+    if not (0.34 <= yaw1 <= 0.66):
+        return FaceVerificationOutcome(
+            action=retry_or_review,
+            face_valid=False,
+            match_percent=0.0,
+            raw_cosine=None,
+            liveness_passed=False,
+            liveness_score=None,
+            reason="Ảnh bước 1 chưa chính diện. Hãy nhìn thẳng vào camera rồi mới thực hiện quay đầu ở bước 2.",
+            retry_code="NOT_FRONTAL",
+        )
+
+    aligned1 = align_face_112(img1, main_face1.kps)
+    frame1_dhash = compute_bgr_dhash(aligned1)
+    emb1 = _extract_embedding_from_aligned(aligned1)
     if not emb1:
         return FaceVerificationOutcome(
             action=retry_or_review,
@@ -714,6 +882,8 @@ def verify_attendance_faces_onnx(
             liveness_passed=False,
             liveness_score=None,
             reason="Không thể căn chỉnh đặc trưng khuôn mặt (Frame 1). Hãy nhìn thẳng vào camera.",
+            retry_code="NOT_FRONTAL",
+            frame1_dhash=frame1_dhash,
         )
 
     # Passive Anti-Spoofing (MiniFASNetV2) on Frame 1
@@ -724,13 +894,18 @@ def verify_attendance_faces_onnx(
     active_ok = False
     borderline_liveness = False
     liveness_fail_reason = ""
+    liveness_retry_code: Optional[str] = None
     fas_combined = fas1
     emb2: Optional[List[float]] = None
+    frame2_dhash: Optional[str] = None
+    same_person_cos = 0.0
 
-    if frame2_url:
-        img2 = _load_bgr_image(frame2_url)
+    has_frame2 = (frame2_bytes is not None) or bool(frame2_url)
+    if has_frame2:
+        img2 = _decode_bgr_bytes(frame2_bytes) if frame2_bytes is not None else _load_bgr_image(frame2_url)
         faces2 = detect_faces(img2, score_thresh=0.45) if img2 is not None else []
         if not faces2:
+            liveness_retry_code = "NO_FACE"
             liveness_fail_reason = "Không phát hiện thấy khuôn mặt ở Bước 2 (quay đầu). Hãy quay nhẹ 15°–20° thôi để mắt mũi vẫn rõ."
         else:
             main_face2 = faces2[0]
@@ -738,19 +913,28 @@ def verify_attendance_faces_onnx(
             if len(faces2) > 1:
                 sec_area2 = (faces2[1].bbox[2] - faces2[1].bbox[0]) * (faces2[1].bbox[3] - faces2[1].bbox[1])
                 if main_area2 > 0 and (sec_area2 / main_area2) >= 0.45:
+                    liveness_retry_code = "MULTIPLE_FACES"
                     liveness_fail_reason = (
                         "Phát hiện nhiều hơn 1 khuôn mặt ở Bước 2 (quay đầu). "
                         "Vui lòng chỉ để một mình bạn trước camera."
                     )
             if not liveness_fail_reason and (main_face2.bbox[2] - main_face2.bbox[0]) < 48:
+                liveness_retry_code = "FACE_TOO_SMALL"
                 liveness_fail_reason = (
                     "Khuôn mặt ở Bước 2 quá nhỏ hoặc quá xa camera. Hãy đưa điện thoại lại gần hơn."
                 )
 
             if not liveness_fail_reason:
-                emb2 = align_and_extract_embedding(img2, main_face2.kps)
+                q2_code, q2_reason = _check_face_quality(img2, main_face2.bbox)
+                if q2_code:
+                    liveness_retry_code = q2_code
+                    liveness_fail_reason = q2_reason or "Chất lượng ảnh bước 2 chưa đạt yêu cầu."
+
+            if not liveness_fail_reason:
+                aligned2 = align_face_112(img2, main_face2.kps)
+                frame2_dhash = compute_bgr_dhash(aligned2)
+                emb2 = _extract_embedding_from_aligned(aligned2)
                 same_person_cos = calculate_cosine_similarity(emb1, emb2) if emb2 else 0.0
-                yaw1 = compute_yaw_ratio(main_face1.kps)
                 yaw2 = compute_yaw_ratio(main_face2.kps)
                 yaw_delta = abs(yaw2 - yaw1)
 
@@ -760,6 +944,7 @@ def verify_attendance_faces_onnx(
                     liveness_score_pct = round(fas_combined * 100.0, 2)
 
                 if same_person_cos < 0.35:
+                    liveness_retry_code = "GENERIC"
                     liveness_fail_reason = "Khuôn mặt giữa Frame 1 và Frame 2 không đồng nhất (nghi ngờ đổi người hoặc ảnh giả)."
                 else:
                     # SEC-AUD-05: Enforce signed yaw direction matching server-assigned challenge.
@@ -774,37 +959,43 @@ def verify_attendance_faces_onnx(
                         if signed_yaw_delta >= min_yaw_shift:
                             active_ok = True
                         elif signed_yaw_delta <= -min_yaw_shift:
+                            liveness_retry_code = "WRONG_DIRECTION"
                             liveness_fail_reason = (
                                 "Bạn vừa quay đầu sang PHẢI trong khi yêu cầu là sang TRÁI. "
                                 "Hãy quay nhẹ đầu về phía vai TRÁI của bạn rồi chụp lại."
                             )
                         else:
+                            liveness_retry_code = "TURN_MORE"
                             liveness_fail_reason = (
-                                f"Chưa ghi nhận chuyển động quay đầu sang TRÁI rõ rệt (độ lệch góc {abs(signed_yaw_delta):.2f}). "
+                                "Chưa ghi nhận chuyển động quay đầu sang TRÁI rõ rệt. "
                                 "Hãy quay nhẹ đầu 15°–20° về phía vai TRÁI rồi bấm chụp."
                             )
                     elif expected_dir == "RIGHT":
                         if signed_yaw_delta <= -min_yaw_shift:
                             active_ok = True
                         elif signed_yaw_delta >= min_yaw_shift:
+                            liveness_retry_code = "WRONG_DIRECTION"
                             liveness_fail_reason = (
                                 "Bạn vừa quay đầu sang TRÁI trong khi yêu cầu là sang PHẢI. "
                                 "Hãy quay nhẹ đầu về phía vai PHẢI của bạn rồi chụp lại."
                             )
                         else:
+                            liveness_retry_code = "TURN_MORE"
                             liveness_fail_reason = (
-                                f"Chưa ghi nhận chuyển động quay đầu sang PHẢI rõ rệt (độ lệch góc {abs(signed_yaw_delta):.2f}). "
+                                "Chưa ghi nhận chuyển động quay đầu sang PHẢI rõ rệt. "
                                 "Hãy quay nhẹ đầu 15°–20° về phía vai PHẢI rồi bấm chụp."
                             )
                     else:
                         if yaw_delta < min_yaw_shift:
+                            liveness_retry_code = "TURN_MORE"
                             liveness_fail_reason = (
-                                f"Chưa ghi nhận chuyển động quay đầu rõ rệt (độ lệch góc {yaw_delta:.2f}). "
+                                "Chưa ghi nhận chuyển động quay đầu rõ rệt. "
                                 "Hãy quay nhẹ đầu 15°–20° rồi bấm chụp."
                             )
                         else:
                             active_ok = True
     else:
+        liveness_retry_code = "NO_FACE"
         liveness_fail_reason = "Thiếu ảnh Bước 2 xác nhận người thật (Liveness)."
 
     # Evaluate Passive MiniFASNet threshold (SEC-H02: fail-closed when FAS score unavailable)
@@ -817,6 +1008,7 @@ def verify_attendance_faces_onnx(
     if fas_combined is None and not allow_demo_auto_pass:
         liveness_passed = False
         if not liveness_fail_reason:
+            liveness_retry_code = liveness_retry_code or "GENERIC"
             liveness_fail_reason = (
                 "Không thể đánh giá chống giả mạo MiniFASNet (thiếu điểm FAS). "
                 "Vui lòng chụp lại rõ mặt đủ sáng hoặc chờ BTC đối chiếu."
@@ -825,7 +1017,7 @@ def verify_attendance_faces_onnx(
         liveness_passed = False
         liveness_fail_reason = (
             f"Cảnh báo chống giả mạo MiniFASNet ({liveness_score_pct}%): "
-            "phát hiện dấu hiệu chụp lại từ màn hình hoặc ảnh in. Vui lòng chụp trực tiếp khuôn mặt thật đủ sáng."
+            "phát hiện dấu hiệu chụp lại từ màn hình/ảnh in hoặc ánh sáng bất thường; cần BTC kiểm tra."
         )
     elif not active_ok:
         liveness_passed = False
@@ -853,22 +1045,47 @@ def verify_attendance_faces_onnx(
                 "đã chuyển BTC đối chiếu thủ công."
             ),
             fas_score=fas_combined,
+            frame1_dhash=frame1_dhash,
+            frame2_dhash=frame2_dhash,
         )
 
     raw_cos = calculate_cosine_similarity(emb1, ref_emb)
     match_pct = cosine_to_calibrated_percent(raw_cos)
     min_cos = calibrated_percent_to_cosine(float(min_match_percent))
 
-    # AC-08: Verify Frame 2 embedding against 1:1 reference profile too (prevents Frame 2 identity swap)
+    # AC-08 (softened): Verify Frame 2 embedding against 1:1 reference profile too.
+    # Add a PENDING_REVIEW borderline zone (0.26 <= ref_cos2 < min_ref_cos2) when Frame 1 matched strongly,
+    # same_person_cos >= 0.35, and active head-turn passed!
     if emb2 is not None:
         ref_cos2 = calculate_cosine_similarity(emb2, ref_emb)
         min_ref_cos2 = max(0.32, min_cos - 0.08)
-        if ref_cos2 < min_ref_cos2:
+        if ref_cos2 < 0.26:
             liveness_passed = False
             borderline_liveness = False
+            liveness_retry_code = liveness_retry_code or "GENERIC"
             liveness_fail_reason = (
                 "Khuôn mặt ở Bước 2 (quay đầu) không khớp với hồ sơ đăng ký."
             )
+        elif ref_cos2 < min_ref_cos2:
+            if (
+                match_pct >= float(min_match_percent)
+                and same_person_cos >= 0.35
+                and active_ok
+                and not passive_strong_spoof
+            ):
+                liveness_passed = False
+                borderline_liveness = True
+                if not liveness_fail_reason:
+                    liveness_fail_reason = (
+                        "Ảnh quay đầu (Bước 2) ở vùng biên đối chiếu khuôn mặt; chuyển BTC xác nhận nhanh."
+                    )
+            else:
+                liveness_passed = False
+                borderline_liveness = False
+                liveness_retry_code = liveness_retry_code or "GENERIC"
+                liveness_fail_reason = (
+                    "Khuôn mặt ở Bước 2 (quay đầu) không khớp với hồ sơ đăng ký."
+                )
 
     border_low = max(38.0, float(min_match_percent) - 13.0)
 
@@ -887,9 +1104,34 @@ def verify_attendance_faces_onnx(
             reason=f"Face AI khớp {match_pct}% (≥ {min_match_percent}%, cos={raw_cos:.3f}) | Liveness đạt"
             + (f" ({liveness_score_pct}%)" if liveness_score_pct is not None else ""),
             fas_score=fas_combined,
+            frame1_dhash=frame1_dhash,
+            frame2_dhash=frame2_dhash,
         )
 
-    # Clear mismatch or failed active liveness / strong spoof -> RETRY on attempts 1..2
+    # Strong passive spoof NEVER enters RETRY (must preserve evidence frames for BTC review!)
+    if passive_strong_spoof:
+        reasons = []
+        if not face_valid:
+            reasons.append(f"Độ khớp khuôn mặt {match_pct}% thấp hơn ngưỡng {min_match_percent}%")
+        if liveness_fail_reason:
+            reasons.append(liveness_fail_reason)
+        return FaceVerificationOutcome(
+            action="PENDING_REVIEW",
+            face_valid=face_valid,
+            match_percent=match_pct,
+            raw_cosine=round(raw_cos, 4),
+            liveness_passed=False,
+            liveness_score=liveness_score_pct,
+            reason="; ".join(reasons) or liveness_fail_reason,
+            borderline_face=borderline_face,
+            borderline_liveness=False,
+            fas_score=fas_combined,
+            retry_code=None,
+            frame1_dhash=frame1_dhash,
+            frame2_dhash=frame2_dhash,
+        )
+
+    # Clear mismatch or failed active liveness -> RETRY on attempts 1..2
     if (not face_valid and not borderline_face) or (not liveness_passed and not borderline_liveness):
         reasons = []
         if not face_valid:
@@ -907,6 +1149,9 @@ def verify_attendance_faces_onnx(
             borderline_face=borderline_face,
             borderline_liveness=borderline_liveness,
             fas_score=fas_combined,
+            retry_code=liveness_retry_code or "GENERIC",
+            frame1_dhash=frame1_dhash,
+            frame2_dhash=frame2_dhash,
         )
 
     # Borderline zone -> PENDING_REVIEW for 1-click BTC side-by-side comparison
@@ -926,4 +1171,6 @@ def verify_attendance_faces_onnx(
         borderline_face=borderline_face,
         borderline_liveness=borderline_liveness,
         fas_score=fas_combined,
+        frame1_dhash=frame1_dhash,
+        frame2_dhash=frame2_dhash,
     )

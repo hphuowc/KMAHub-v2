@@ -4,7 +4,7 @@ File: backend/app/services/gps_geofence.py
 """
 
 import math
-from typing import Tuple
+from typing import Optional, Tuple
 
 
 def calculate_haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -36,11 +36,25 @@ def is_within_geofence(
     event_lat: float,
     event_lon: float,
     allowed_radius_meters: float,
+    gps_accuracy: Optional[float] = None,
+    max_accuracy_allowance: float = 80.0,
 ) -> Tuple[bool, float]:
     """
     Evaluates whether the user's location is within the allowed geofence perimeter.
+    When `gps_accuracy` is provided (positive finite meters) and `max_accuracy_allowance > 0`,
+    applies uncertainty-adjusted geofencing:
+        distance - min(gps_accuracy, max_accuracy_allowance) <= allowed_radius_meters
     Returns (is_inside: bool, distance_in_meters: float).
     """
     distance = calculate_haversine_distance(user_lat, user_lon, event_lat, event_lon)
-    is_inside = distance <= allowed_radius_meters
+    allowance = 0.0
+    if (
+        gps_accuracy is not None
+        and math.isfinite(gps_accuracy)
+        and float(gps_accuracy) > 0.0
+        and float(max_accuracy_allowance) > 0.0
+    ):
+        allowance = min(float(gps_accuracy), float(max_accuracy_allowance))
+    effective_distance = max(0.0, distance - allowance)
+    is_inside = effective_distance <= float(allowed_radius_meters)
     return is_inside, distance

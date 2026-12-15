@@ -31,6 +31,7 @@ function getAttendanceBucket(s) {
 export default function RegistrantsPage() {
   const reqSeqRef = useRef(0);
   const selectAllRef = useRef(null);
+  const mobileSelectAllRef = useRef(null);
   const onUrlEventSyncRef = useRef(null);
   const { toast } = useFeedback();
 
@@ -190,6 +191,9 @@ export default function RegistrantsPage() {
     if (selectAllRef.current) {
       selectAllRef.current.indeterminate = somePageSelected;
     }
+    if (mobileSelectAllRef.current) {
+      mobileSelectAllRef.current.indeterminate = somePageSelected;
+    }
   }, [somePageSelected]);
 
   const handleExportExcel = async () => {
@@ -262,26 +266,18 @@ export default function RegistrantsPage() {
               fontSize: 26,
               fontWeight: 800,
               color: 'var(--color-text-primary)',
-              marginBottom: currentEv ? 4 : 0,
+              marginBottom: currentEv?.location_name ? 4 : 0,
             }}
           >
             Danh sách đăng ký theo sự kiện
           </h1>
-          {currentEv && (
-            <p style={{ color: 'var(--color-text-muted)', fontSize: 14 }}>
-              {currentEv.title} | {currentEv.location_name}
+          {currentEv?.location_name && (
+            <p style={{ color: 'var(--color-text-muted)', fontSize: 14, margin: 0 }}>
+              Địa điểm: {currentEv.location_name}
             </p>
           )}
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          {selectedId && (
-            <Link
-              to={`/btc/attendance?eventId=${encodeURIComponent(selectedId)}`}
-              className="btn btn-outline btn-sm"
-            >
-              Mở điểm danh
-            </Link>
-          )}
           <button
             type="button"
             className="btn btn-outline btn-sm"
@@ -532,7 +528,8 @@ export default function RegistrantsPage() {
               : 'Không có sinh viên đăng ký nào phù hợp bộ lọc.'}
           </div>
         ) : (
-          <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
+          <>
+          <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
             <table>
               <thead>
                 <tr>
@@ -603,6 +600,97 @@ export default function RegistrantsPage() {
               </tbody>
             </table>
           </div>
+
+          <div className="kma-mobile-select-all-bar">
+            <label>
+              <input
+                ref={mobileSelectAllRef}
+                type="checkbox"
+                aria-label="Chọn tất cả sinh viên trên trang này"
+                checked={allPageSelected}
+                disabled={paged.length === 0}
+                onChange={toggleSelectPage}
+              />
+              <span>Chọn tất cả trên trang này ({paged.length})</span>
+            </label>
+            {selectedRowIds.size > 0 && (
+              <span style={{ color: 'var(--color-primary)', fontSize: 12.5 }}>
+                Đã chọn {selectedRowIds.size}
+              </span>
+            )}
+          </div>
+
+          <div className="kma-mobile-card-list">
+            {paged.map((s, idx) => {
+              const checked = selectedRowIds.has(s.registration_id);
+              return (
+                <article
+                  key={s.registration_id}
+                  className={`kma-mobile-card${checked ? ' kma-row-selected' : ''}`}
+                >
+                  <div className="kma-mobile-card-head">
+                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 10, minWidth: 0 }}>
+                      <input
+                        type="checkbox"
+                        aria-label={`Chọn sinh viên ${s.full_name}`}
+                        checked={checked}
+                        onChange={() => toggleSelectOne(s.registration_id)}
+                        style={{
+                          width: 18,
+                          height: 18,
+                          marginTop: 2,
+                          flexShrink: 0,
+                          accentColor: 'var(--color-primary)',
+                        }}
+                      />
+                      <div style={{ minWidth: 0 }}>
+                        <div className="kma-mobile-card-title">
+                          #{(page - 1) * pageSize + idx + 1} · {s.full_name}
+                        </div>
+                        <div className="kma-mobile-card-sub">
+                          <strong style={{ color: 'var(--color-primary)' }}>{s.student_id}</strong>
+                          {' · '}
+                          {s.class_name || '—'}
+                          {s.faculty ? ` · ${s.faculty}` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className={`badge ${
+                        s.status === 'ATTENDED'
+                          ? 'badge-success'
+                          : s.status === 'PENDING'
+                          ? 'badge-warning'
+                          : s.status === 'REGISTERED'
+                          ? 'badge-primary'
+                          : 'badge-neutral'
+                      }`}
+                    >
+                      {s.status === 'ATTENDED'
+                        ? 'Đã điểm danh'
+                        : s.status === 'PENDING'
+                        ? 'Chờ duyệt bù'
+                        : s.status === 'REGISTERED'
+                        ? 'Đã đăng ký'
+                        : 'Vắng'}
+                    </span>
+                  </div>
+
+                  <div className="kma-mobile-card-kv-grid">
+                    <div>
+                      <span className="kma-mobile-kv-label">Đăng ký lúc</span>
+                      <strong>{formatDateTimeVN(s.registered_at)}</strong>
+                    </div>
+                    <div>
+                      <span className="kma-mobile-kv-label">Điểm rèn luyện</span>
+                      <strong>{s.drl_label || '—'}</strong>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+          </>
         )}
         <Pagination
           page={page}
