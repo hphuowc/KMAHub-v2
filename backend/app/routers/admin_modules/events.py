@@ -28,6 +28,7 @@ from ...services.event_helpers import (
     serialize_events_batch,
 )
 from ...services.system_config_service import record_audit_log
+from ...services.uploads import delete_uploaded_file
 
 router = APIRouter()
 
@@ -223,22 +224,46 @@ def update_event_moderation(
 def delete_event_admin(
     event_id: str,
     reason: Optional[str] = Query(None, max_length=255),
+    force: bool = Query(False),
+    confirm_title: Optional[str] = Query(None, max_length=255),
     current_user: User = Depends(require_role(["admin"])),
     db: Session = Depends(get_db),
 ):
     """
-    Admin Event Supervision deletion (100% synchronized with BTC via `perform_event_deletion`):
-    - Strictly blocks ongoing events and any event with attendance logs or makeup requests (preserves DRL history).
-    - Cleans up old event notifications, notifies BTC organizer & registered students, logs audit entry, and cleans up banner.
+    Admin Event Supervision deletion:
+    - Normal deletion (`force=False`): blocks ongoing events and events with attendance/makeup data.
+    - Force deletion (`force=True`, Admin-only): requires exact `confirm_title == ev.title` and non-empty `reason`;
+      permanently deletes the event + related attendance/makeup rows, cleans up all uploaded media files, and writes an AuditLog.
     """
     ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
     if not ev:
         raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
 
-    result = perform_event_deletion(db, ev, current_user, reason=reason)
+    if force:
+        if (confirm_title or "").strip() != (ev.title or "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Tên sự kiện xác nhận không khớp. Vui lòng nhập chính xác tên sự kiện để xóa cưỡng bức.",
+            )
+        if not (reason or "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Vui lòng nhập lý do xóa cưỡng bức sự kiện.",
+            )
+
+    result = perform_event_deletion(db, ev, current_user, reason=reason, force=force)
     db.commit()
 
     if result.get("banner_url"):
         safe_delete_event_banner(db, result["banner_url"])
+    for media_url in result.get("media_files_to_delete") or []:
+        delete_uploaded_file(media_url)
 
+    if result.get("forced"):
+        return MessageResponse(
+            message=(
+                f"Đã xóa cưỡng bức sự kiện '{result['title']}' "
+                f"(gồm {result['attendance_deleted']} bản ghi điểm danh, {result['makeup_deleted']} đơn bù)."
+            )
+        )
     return MessageResponse(message=f"Đã xóa sự kiện '{result['title']}' thành công.")

@@ -58,6 +58,7 @@ export default function EventsPage() {
 
   const [reasonModal, setReasonModal] = useState(null);
   const [reasonText, setReasonText] = useState('');
+  const [confirmTitleText, setConfirmTitleText] = useState('');
   const [reasonError, setReasonError] = useState('');
   const [reasonSubmitting, setReasonSubmitting] = useState(false);
 
@@ -159,6 +160,7 @@ export default function EventsPage() {
 
   const openReasonModal = (config) => {
     setReasonText('');
+    setConfirmTitleText('');
     setReasonError('');
     setReasonModal(config);
   };
@@ -167,6 +169,7 @@ export default function EventsPage() {
     if (reasonSubmitting) return;
     setReasonModal(null);
     setReasonText('');
+    setConfirmTitleText('');
     setReasonError('');
   };
 
@@ -244,8 +247,26 @@ export default function EventsPage() {
 
   const handleDeleteEvent = (ev) => {
     if (busyEventIds.has(ev.id)) return;
-    if (!ev.can_delete) {
-      toast.warning(ev.delete_block_reason || 'Sự kiện này không đủ điều kiện để xóa.');
+    const isForceDelete = !ev.can_delete;
+
+    if (isForceDelete) {
+      const regCount = ev.current_seats ?? 0;
+      const attCount = ev.attended_count ?? 0;
+      openReasonModal({
+        mode: 'delete',
+        force: true,
+        expectedTitle: ev.title,
+        event: ev,
+        title: `Xóa cưỡng bức sự kiện — ${ev.title}`,
+        warningTitle: 'Cảnh báo xóa vĩnh viễn dữ liệu điểm danh & ĐRL',
+        warningBody:
+          (ev.delete_block_reason || 'Sự kiện đã phát sinh dữ liệu điểm danh hoặc đang diễn ra.') +
+          ` Hiện có ${regCount} sinh viên đăng ký (${attCount} SV đã điểm danh hợp lệ). Xóa cưỡng bức sẽ xóa sạch toàn bộ bản ghi điểm danh, đơn bù, ảnh minh chứng và điểm rèn luyện liên quan — không thể hoàn tác!`,
+        message: 'Nhập lý do xóa cưỡng bức (ví dụ: Dọn sự kiện test hệ thống) để ghi nhật ký kiểm toán:',
+        placeholder: 'Nhập lý do xóa cưỡng bức...',
+        confirmText: 'Xóa cưỡng bức vĩnh viễn',
+        danger: true,
+      });
       return;
     }
 
@@ -255,6 +276,7 @@ export default function EventsPage() {
         : '';
     openReasonModal({
       mode: 'delete',
+      force: false,
       event: ev,
       title: `Xóa sự kiện — ${ev.title}`,
       message: `Hành động này sẽ xóa vĩnh viễn sự kiện khỏi hệ thống.${regNote} Nhập lý do xóa để lưu nhật ký và thông báo cho BTC:`,
@@ -267,6 +289,13 @@ export default function EventsPage() {
   const handleReasonSubmit = async (e) => {
     e.preventDefault();
     if (!reasonModal || reasonSubmitting) return;
+    if (reasonModal.force) {
+      const expected = String(reasonModal.expectedTitle || '').trim();
+      if (confirmTitleText.trim() !== expected) {
+        setReasonError(`Vui lòng nhập chính xác tên sự kiện "${expected}" để xác nhận.`);
+        return;
+      }
+    }
     const trimmed = reasonText.trim();
     if (!trimmed) {
       setReasonError('Vui lòng nhập lý do trước khi xác nhận.');
@@ -289,6 +318,7 @@ export default function EventsPage() {
           toast.warning(`Đã tạm khóa sự kiện "${ev.title}".`);
           setReasonModal(null);
           setReasonText('');
+          setConfirmTitleText('');
         } finally {
           removeBusyEvent(ev.id);
         }
@@ -296,8 +326,13 @@ export default function EventsPage() {
         const ev = reasonModal.event;
         addBusyEvent(ev.id);
         try {
+          const qs = new URLSearchParams({ reason: trimmed });
+          if (reasonModal.force) {
+            qs.set('force', 'true');
+            qs.set('confirm_title', confirmTitleText.trim());
+          }
           const res = await KmaApi.del(
-            `/admin/events/${encodeURIComponent(ev.id)}?reason=${encodeURIComponent(trimmed)}`
+            `/admin/events/${encodeURIComponent(ev.id)}?${qs.toString()}`
           );
           setEvents((prev) => prev.filter((item) => item.id !== ev.id));
           setSelectedIds((prev) => {
@@ -313,6 +348,7 @@ export default function EventsPage() {
           toast.success(res?.message || `Đã xóa sự kiện "${ev.title}".`);
           setReasonModal(null);
           setReasonText('');
+          setConfirmTitleText('');
         } finally {
           removeBusyEvent(ev.id);
         }
@@ -321,12 +357,14 @@ export default function EventsPage() {
         if (ok) {
           setReasonModal(null);
           setReasonText('');
+          setConfirmTitleText('');
         }
       } else if (reasonModal.mode === 'bulk_delete' && reasonModal.ids) {
         const ok = await executeBulkAction('delete', reasonModal.ids, trimmed);
         if (ok) {
           setReasonModal(null);
           setReasonText('');
+          setConfirmTitleText('');
         }
       }
     } catch (err) {
@@ -666,13 +704,13 @@ export default function EventsPage() {
                           </button>
                           <button
                             type="button"
-                            className={`btn btn-sm ${canDelete ? 'btn-danger' : 'btn-ghost'}`}
+                            className="btn btn-sm btn-danger"
                             style={compactBtn}
-                            disabled={!canDelete || isBusy}
+                            disabled={isBusy}
                             title={
                               canDelete
-                                ? 'Xóa sự kiện chưa phát sinh dữ liệu điểm danh'
-                                : ev.delete_block_reason || 'Không thể xóa sự kiện này'
+                                ? 'Xóa sự kiện'
+                                : 'Xóa cưỡng bức sự kiện (yêu cầu nhập lại tên sự kiện & lý do)'
                             }
                             onClick={() => handleDeleteEvent(ev)}
                           >
@@ -790,12 +828,12 @@ export default function EventsPage() {
                     </button>
                     <button
                       type="button"
-                      className={`btn btn-sm ${canDelete ? 'btn-danger' : 'btn-ghost'}`}
-                      disabled={!canDelete || isBusy}
+                      className="btn btn-sm btn-danger"
+                      disabled={isBusy}
                       title={
                         canDelete
-                          ? 'Xóa sự kiện chưa phát sinh dữ liệu điểm danh'
-                          : ev.delete_block_reason || 'Không thể xóa sự kiện này'
+                          ? 'Xóa sự kiện'
+                          : 'Xóa cưỡng bức sự kiện (yêu cầu nhập lại tên sự kiện & lý do)'
                       }
                       onClick={() => handleDeleteEvent(ev)}
                     >
@@ -834,7 +872,7 @@ export default function EventsPage() {
                 Màn hình QR
               </Link>
             )}
-            {detailEvent?.can_delete && (
+            {detailEvent && (
               <button
                 type="button"
                 className="btn btn-danger btn-sm"
@@ -893,7 +931,11 @@ export default function EventsPage() {
               type="submit"
               form="adminEventReasonForm"
               className={`btn btn-sm ${reasonModal?.danger ? 'btn-danger' : 'btn-primary'}`}
-              disabled={reasonSubmitting}
+              disabled={
+                reasonSubmitting ||
+                (Boolean(reasonModal?.force) &&
+                  confirmTitleText.trim() !== String(reasonModal?.expectedTitle || '').trim())
+              }
             >
               {reasonSubmitting ? 'Đang xử lý...' : reasonModal?.confirmText || 'Xác nhận'}
             </button>
@@ -902,11 +944,48 @@ export default function EventsPage() {
       >
         {reasonModal && (
           <form id="adminEventReasonForm" noValidate onSubmit={handleReasonSubmit}>
+            {reasonModal.force && (
+              <div
+                className="notice"
+                style={{
+                  borderColor: 'var(--color-error)',
+                  background: 'var(--color-error-bg)',
+                  marginBottom: 14,
+                }}
+              >
+                <div className="notice-title" style={{ color: 'var(--color-error)' }}>
+                  {reasonModal.warningTitle}
+                </div>
+                <p style={{ margin: 0, fontSize: 13, lineHeight: 1.5 }}>{reasonModal.warningBody}</p>
+              </div>
+            )}
+            {reasonModal.force && (
+              <div className="form-group" style={{ marginBottom: 12 }}>
+                <label className="form-label" htmlFor="adminForceDeleteTitleInput" style={{ fontSize: 13 }}>
+                  Nhập chính xác tên sự kiện{' '}
+                  <strong style={{ color: 'var(--color-error)' }}>{reasonModal.expectedTitle}</strong> để mở
+                  khóa nút xóa:
+                </label>
+                <input
+                  id="adminForceDeleteTitleInput"
+                  type="text"
+                  className="form-input"
+                  placeholder={reasonModal.expectedTitle}
+                  value={confirmTitleText}
+                  disabled={reasonSubmitting}
+                  onChange={(e) => {
+                    setConfirmTitleText(e.target.value);
+                    if (reasonError) setReasonError('');
+                  }}
+                  autoFocus
+                />
+              </div>
+            )}
             <p
               style={{
                 fontSize: 14,
                 color: 'var(--color-text-secondary)',
-                marginBottom: 12,
+                marginBottom: 8,
                 lineHeight: 1.55,
               }}
             >
@@ -923,7 +1002,7 @@ export default function EventsPage() {
                 setReasonText(e.target.value);
                 if (reasonError) setReasonError('');
               }}
-              autoFocus
+              autoFocus={!reasonModal.force}
             />
             {reasonError && (
               <div

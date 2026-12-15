@@ -18,6 +18,7 @@ from ..models.models import (
     EventRegistration,
     Attendance,
     AttendanceChallenge,
+    MakeupEvidence,
     MakeupRequest,
     Notification,
     NotificationRead,
@@ -194,18 +195,23 @@ def perform_event_deletion(
     ev: Event,
     actor: User,
     reason: Optional[str] = None,
+    force: bool = False,
 ) -> Dict[str, Any]:
     """
     Unified event deletion helper synchronized between BTC and Admin:
     - Validates deletion eligibility via `evaluate_admin_event_deletable` (with locking reads).
+    - Only Admin (`actor.role == "admin"`) may pass `force=True` to force-delete events that
+      are ongoing or already have attendance logs / makeup requests (e.g., cleaning up test events).
     - Cleans up old event-linked notifications (`NotificationRead` + `Notification`).
+    - Collects all attendance frames & makeup evidence files so caller can delete them after commit.
     - Notifies all registered students, plus BTC organizer (when deleted by Admin) or active Admins (when deleted by BTC).
     - Deletes `AttendanceChallenge` rows, deletes `Event`, and writes an `AuditLog` entry.
-    - Caller MUST commit and invoke `safe_delete_event_banner(db, result["banner_url"])` after commit.
+    - Caller MUST commit and invoke `safe_delete_event_banner` + `delete_uploaded_file` after commit.
     """
     now = vn_now()
+    allow_force = bool(force and actor.role == "admin")
     can_delete, block_reason = evaluate_admin_event_deletable(db, ev, now, for_update=True)
-    if not can_delete:
+    if not can_delete and not allow_force:
         raise HTTPException(
             status_code=400,
             detail=block_reason or "Sự kiện này không đủ điều kiện để xóa.",
@@ -216,7 +222,47 @@ def perform_event_deletion(
     organizer_id = ev.organizer_id
     banner_url = ev.banner_url
     clean_reason = (reason or "").strip()[:255]
+    if allow_force and not can_delete and not clean_reason:
+        raise HTTPException(
+            status_code=400,
+            detail="Vui lòng nhập lý do khi xóa cưỡng bức sự kiện đã phát sinh dữ liệu.",
+        )
     reason_suffix = f" | Lý do: {clean_reason}" if clean_reason else ""
+
+    media_files_to_delete: List[str] = []
+    attendance_deleted = 0
+    makeup_deleted = 0
+    if allow_force:
+        att_rows = (
+            db.query(Attendance.captured_image_url, Attendance.frame2_image_url)
+            .filter(Attendance.event_id == ev_id)
+            .with_for_update()
+            .all()
+        )
+        attendance_deleted = len(att_rows)
+        for img1, img2 in att_rows:
+            if img1:
+                media_files_to_delete.append(img1)
+            if img2:
+                media_files_to_delete.append(img2)
+
+        mk_ids = [
+            r[0]
+            for r in db.query(MakeupRequest.id)
+            .filter(MakeupRequest.event_id == ev_id)
+            .with_for_update()
+            .all()
+        ]
+        makeup_deleted = len(mk_ids)
+        if mk_ids:
+            ev_img_rows = (
+                db.query(MakeupEvidence.image_url)
+                .filter(MakeupEvidence.makeup_request_id.in_(mk_ids))
+                .all()
+            )
+            for (img_url,) in ev_img_rows:
+                if img_url:
+                    media_files_to_delete.append(img_url)
 
     registered_user_ids = [
         r[0]
@@ -311,13 +357,23 @@ def perform_event_deletion(
     ).delete(synchronize_session=False)
     db.delete(ev)
 
-    action_name = "Xóa sự kiện (Giám sát Admin)" if actor.role == "admin" else "Xóa sự kiện"
+    is_forced_delete = bool(allow_force and not can_delete)
+    if is_forced_delete:
+        action_name = "Xóa cưỡng bức sự kiện (Admin)"
+        detail_msg = (
+            f"Mã SK: {ev_id} | Đã xóa {attendance_deleted} bản ghi điểm danh, "
+            f"{makeup_deleted} đơn bù | Đã thông báo {len(registered_user_ids)} SV đăng ký{reason_suffix}"
+        )
+    else:
+        action_name = "Xóa sự kiện (Giám sát Admin)" if actor.role == "admin" else "Xóa sự kiện"
+        detail_msg = f"Mã SK: {ev_id} | Đã thông báo {len(registered_user_ids)} SV đăng ký{reason_suffix}"
+
     record_audit_log(
         db,
         actor,
         action=action_name,
         target=title,
-        detail=f"Mã SK: {ev_id} | Đã thông báo {len(registered_user_ids)} SV đăng ký{reason_suffix}",
+        detail=detail_msg,
         event_id=None,
     )
 
@@ -325,6 +381,10 @@ def perform_event_deletion(
         "event_id": ev_id,
         "title": title,
         "banner_url": banner_url,
+        "media_files_to_delete": media_files_to_delete,
+        "attendance_deleted": attendance_deleted,
+        "makeup_deleted": makeup_deleted,
+        "forced": is_forced_delete,
         "notified_students": len(registered_user_ids),
     }
 
