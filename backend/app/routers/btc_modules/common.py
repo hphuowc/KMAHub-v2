@@ -10,6 +10,8 @@ from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
 from ...models.models import Category, Event, Location, SystemConfig, User
+from ...services.system_config_service import get_runtime_config
+from ...services.time_engine import vn_now
 from ...services.rate_limiter import SlidingWindowLimiter
 
 # SEC-L03, F-04, F-09 & OPS-01b: Shared per-user sliding-window rate limiters
@@ -170,15 +172,53 @@ def _validate_event_invariants(
     require_active_category: bool = True,
     require_active_location: bool = True,
     validate_drl_range: bool = True,
+    is_create: bool = False,
+    midcheck_enabled: bool = False,
+    checkin_window_after_min: Optional[int] = None,
 ) -> None:
-    """LOGIC-04 & F-09: Enforces backend domain invariants cleanly with HTTP 400 instead of DB 500."""
+    """LOGIC-04, F-09, BIZ-02 & BIZ-05: Enforces backend domain invariants cleanly with HTTP 400."""
     if end_dt <= start_dt:
         raise HTTPException(status_code=400, detail="Thời gian kết thúc phải sau thời gian bắt đầu.")
-    if deadline_dt and deadline_dt > start_dt:
+
+    duration = end_dt - start_dt
+    min_minutes = 30 if midcheck_enabled else 15
+    if duration < timedelta(minutes=min_minutes):
         raise HTTPException(
             status_code=400,
-            detail="Hạn cuối đăng ký không được muộn hơn thời gian bắt đầu sự kiện.",
+            detail=(
+                f"Thời lượng sự kiện phải tối thiểu {min_minutes} phút"
+                + (" khi bật điểm danh giữa giờ." if midcheck_enabled else ".")
+            ),
         )
+    if duration > timedelta(hours=72):
+        raise HTTPException(
+            status_code=400,
+            detail="Thời lượng sự kiện tối đa là 72 giờ (3 ngày) để tránh chặn lịch đăng ký dài ngày.",
+        )
+
+    if is_create:
+        now = vn_now()
+        if end_dt <= now:
+            raise HTTPException(
+                status_code=400,
+                detail="Không thể tạo mới sự kiện đã kết thúc trong quá khứ.",
+            )
+        if start_dt > now + timedelta(days=730):
+            raise HTTPException(
+                status_code=400,
+                detail="Thời gian bắt đầu sự kiện không được vượt quá 2 năm kể từ hiện tại.",
+            )
+
+    if deadline_dt:
+        if checkin_window_after_min is None:
+            cfg = get_runtime_config(db)
+            checkin_window_after_min = int(cfg.get("checkin_window_after", 30))
+        max_deadline = start_dt + timedelta(minutes=max(0, int(checkin_window_after_min)))
+        if deadline_dt > max_deadline:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Hạn cuối đăng ký không được muộn hơn thời điểm đóng Check-in (+{checkin_window_after_min} phút sau giờ bắt đầu).",
+            )
 
     cat = db.query(Category).filter(Category.id == category_id).first()
     if not cat:

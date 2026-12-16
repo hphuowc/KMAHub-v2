@@ -115,6 +115,8 @@ export default function EventsPage() {
     isSelectable: isEventSelectable,
   });
 
+  const lastSyncedSearchRef = useRef(searchParams.toString());
+
   useEffect(() => {
     if (!loading && !urlPageAppliedRef.current) {
       urlPageAppliedRef.current = true;
@@ -123,7 +125,17 @@ export default function EventsPage() {
   }, [loading, setPage]);
 
   useEffect(() => {
-    const next = new URLSearchParams(searchParams);
+    const current = searchParams.toString();
+    if (current === lastSyncedSearchRef.current) return;
+    lastSyncedSearchRef.current = current;
+    const raw = searchParams.get('status') || 'all';
+    setFilterStatus(['all', 'upcoming', 'ongoing', 'ended'].includes(raw) ? raw : 'all');
+    setSearchTerm(searchParams.get('q') || '');
+    setPage(Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1));
+  }, [searchParams, setPage]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(lastSyncedSearchRef.current);
     if (filterStatus !== 'all') next.set('status', filterStatus);
     else next.delete('status');
     if (searchTerm.trim()) next.set('q', searchTerm.trim());
@@ -132,10 +144,12 @@ export default function EventsPage() {
       if (page > 1) next.set('page', String(page));
       else next.delete('page');
     }
-    if (next.toString() !== searchParams.toString()) {
+    const nextStr = next.toString();
+    if (nextStr !== lastSyncedSearchRef.current) {
+      lastSyncedSearchRef.current = nextStr;
       setSearchParams(next, { replace: true });
     }
-  }, [filterStatus, searchTerm, page, searchParams, setSearchParams]);
+  }, [filterStatus, searchTerm, page, setSearchParams]);
 
   useEffect(() => {
     if (selectAllRef.current) {
@@ -258,10 +272,10 @@ export default function EventsPage() {
     if (!ok) return;
 
     setBulkBusy(true);
+    let totalSucceeded = 0;
+    let totalSkipped = 0;
+    let totalFailed = 0;
     try {
-      let totalSucceeded = 0;
-      let totalSkipped = 0;
-      let totalFailed = 0;
       let lastRes = null;
       const CHUNK = 500;
       const totalChunks = Math.ceil(ids.length / CHUNK);
@@ -297,6 +311,10 @@ export default function EventsPage() {
       await loadEvents(true);
       broadcastEventsChanged();
     } catch (err) {
+      if (totalSucceeded > 0) {
+        await loadEvents(true);
+        broadcastEventsChanged();
+      }
       toast.error(err.message || `Không thể thực hiện ${meta.actionLabel} hàng loạt.`);
     } finally {
       setBulkBusy(false);
@@ -723,6 +741,13 @@ export default function EventsPage() {
                       type="button"
                       className={`btn btn-sm ${ev.moderation_status === 'locked' || ev.can_delete === false ? 'btn-ghost' : 'btn-danger'}`}
                       disabled={isBusy || ev.moderation_status === 'locked' || ev.can_delete === false}
+                      title={
+                        ev.moderation_status === 'locked'
+                          ? 'Sự kiện đang bị Quản trị viên tạm khóa'
+                          : ev.can_delete === false
+                          ? ev.delete_block_reason || 'Không thể xóa sự kiện đã có dữ liệu điểm danh hoặc đang diễn ra'
+                          : 'Xóa sự kiện'
+                      }
                       onClick={() => handleDeleteEvent(ev)}
                     >
                       Xóa

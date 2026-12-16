@@ -26,9 +26,11 @@ from app.models.models import (  # noqa: E402
     Attendance,
     AttendanceChallenge,
     Event,
+    LoginHistory,
     MakeupEvidence,
     Notification,
     NotificationRead,
+    RefreshToken,
     RevokedToken,
     StudentFaceProfile,
     SystemConfig,
@@ -39,6 +41,9 @@ from app.services.uploads import THUMBS_ROOT, UPLOAD_ROOT, delete_uploaded_file 
 
 CHALLENGE_RETENTION_DAYS = 7
 NOTIFICATION_RETENTION_DAYS = 90
+REFRESH_TOKEN_RETENTION_DAYS = 7
+FAILED_ANON_LOGIN_RETENTION_DAYS = 30
+LOGIN_HISTORY_RETENTION_DAYS = 180
 ORPHAN_FILE_MIN_AGE_HOURS = 24
 ORPHAN_BANNER_MIN_AGE_HOURS = ORPHAN_FILE_MIN_AGE_HOURS
 DELETE_BATCH_SIZE = 1000
@@ -236,6 +241,37 @@ def run_cleanup(execute: bool = False) -> None:
                 .count()
             )
 
+        # 3b. Expired or old revoked refresh tokens (AUTH-03)
+        refresh_revoked_cutoff = now_utc - timedelta(days=REFRESH_TOKEN_RETENTION_DAYS)
+        stale_refresh_ids = [
+            row[0]
+            for row in db.query(RefreshToken.id)
+            .filter(
+                (RefreshToken.expires_at < now_utc)
+                | (
+                    RefreshToken.revoked_at.isnot(None)
+                    & (RefreshToken.revoked_at < refresh_revoked_cutoff)
+                )
+            )
+            .all()
+        ]
+
+        # 3c. Aged login history (unauthenticated failed attempts > 30d; general > 180d)
+        anon_login_cutoff = now_vn - timedelta(days=FAILED_ANON_LOGIN_RETENTION_DAYS)
+        general_login_cutoff = now_vn - timedelta(days=LOGIN_HISTORY_RETENTION_DAYS)
+        stale_login_ids = [
+            row[0]
+            for row in db.query(LoginHistory.id)
+            .filter(
+                (LoginHistory.created_at < general_login_cutoff)
+                | (
+                    LoginHistory.user_id.is_(None)
+                    & (LoginHistory.created_at < anon_login_cutoff)
+                )
+            )
+            .all()
+        ]
+
         # 4. Orphaned upload files older than 24 hours
         orphan_banner_urls = find_orphaned_banners(db, min_age_hours=ORPHAN_FILE_MIN_AGE_HOURS)
         orphan_protected = find_orphaned_protected_uploads(db, min_age_hours=ORPHAN_FILE_MIN_AGE_HOURS)
@@ -249,6 +285,8 @@ def run_cleanup(execute: bool = False) -> None:
 
         print(f"- Stale attendance_challenges (expired > {CHALLENGE_RETENTION_DAYS}d): {stale_challenges_count}")
         print(f"- Expired revoked_tokens (expires_at < now_utc): {expired_revoked_count}")
+        print(f"- Stale refresh_tokens (expired or revoked > {REFRESH_TOKEN_RETENTION_DAYS}d): {len(stale_refresh_ids)}")
+        print(f"- Aged login_history (anon>{FAILED_ANON_LOGIN_RETENTION_DAYS}d / all>{LOGIN_HISTORY_RETENTION_DAYS}d): {len(stale_login_ids)}")
         print(f"- Old notifications (> {NOTIFICATION_RETENTION_DAYS}d): {len(old_notif_ids)} (reads: {old_notif_reads_count})")
         print(f"- Orphaned banners (> {ORPHAN_FILE_MIN_AGE_HOURS}h, unreferenced): {len(orphan_banner_urls)}")
         print(f"- Orphaned faces (> {ORPHAN_FILE_MIN_AGE_HOURS}h, unreferenced): {len(orphan_protected['faces'])}")
@@ -263,10 +301,28 @@ def run_cleanup(execute: bool = False) -> None:
             return
 
         if stale_challenges_count > 0:
-            challenge_query.delete(synchronize_session=False)
+            challenge_ids = [r[0] for r in challenge_query.with_entities(AttendanceChallenge.id).all()]
+            for batch_ids in _iter_chunks(challenge_ids, DELETE_BATCH_SIZE):
+                db.query(AttendanceChallenge).filter(
+                    AttendanceChallenge.id.in_(batch_ids)
+                ).delete(synchronize_session=False)
 
         if expired_revoked_count > 0:
-            revoked_query.delete(synchronize_session=False)
+            revoked_jtis = [r[0] for r in revoked_query.with_entities(RevokedToken.jti).all()]
+            for batch_jtis in _iter_chunks(revoked_jtis, DELETE_BATCH_SIZE):
+                db.query(RevokedToken).filter(
+                    RevokedToken.jti.in_(batch_jtis)
+                ).delete(synchronize_session=False)
+
+        for batch_ids in _iter_chunks(stale_refresh_ids, DELETE_BATCH_SIZE):
+            db.query(RefreshToken).filter(
+                RefreshToken.id.in_(batch_ids)
+            ).delete(synchronize_session=False)
+
+        for batch_ids in _iter_chunks(stale_login_ids, DELETE_BATCH_SIZE):
+            db.query(LoginHistory).filter(
+                LoginHistory.id.in_(batch_ids)
+            ).delete(synchronize_session=False)
 
         for batch_ids in _iter_chunks(old_notif_ids, DELETE_BATCH_SIZE):
             db.query(NotificationRead).filter(
@@ -296,6 +352,7 @@ def run_cleanup(execute: bool = False) -> None:
         print(
             f"\nCleanup executed successfully: "
             f"challenges={stale_challenges_count}, revoked_tokens={expired_revoked_count}, "
+            f"refresh_tokens={len(stale_refresh_ids)}, login_history={len(stale_login_ids)}, "
             f"notifications={len(old_notif_ids)}, notification_reads={old_notif_reads_count}, "
             f"orphan_files={deleted_files}, stale_thumbs={deleted_thumbs}."
         )

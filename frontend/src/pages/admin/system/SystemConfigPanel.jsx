@@ -18,7 +18,7 @@ const CONFIG_RULES = [
 ];
 
 export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad, onConfigSaved }) {
-  const { toast } = useFeedback();
+  const { toast, confirm } = useFeedback();
 
   const [faceThreshold, setFaceThreshold] = useState(55);
   const [defaultRadius, setDefaultRadius] = useState('50');
@@ -102,6 +102,21 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
     if ((payload.hk1_end_month % 12) + 1 === payload.hk1_start_month) {
       toast.error('Học kỳ 1 không được bao phủ cả 12 tháng — vui lòng chừa ít nhất 1 tháng cho Học kỳ 2.');
       return;
+    }
+
+    if (payload.face_threshold_percent < 35 || payload.face_threshold_percent > 75) {
+      const thresholdWarnMsg =
+        payload.face_threshold_percent < 35
+          ? `Bạn đang đặt ngưỡng trùng khớp khuôn mặt ở mức rất thấp (${payload.face_threshold_percent}%). Mức dưới 35% có nguy cơ cao cho phép người khác điểm danh hộ. Bạn có chắc chắn muốn lưu cấu hình này không?`
+          : `Bạn đang đặt ngưỡng trùng khớp khuôn mặt ở mức rất cao (${payload.face_threshold_percent}%). Với chuẩn ArcFace, mức trên 75% có thể khiến nhiều sinh viên bị từ chối nhận diện khi đổi góc/ánh sáng. Bạn có chắc chắn muốn lưu cấu hình này không?`;
+      const proceed = await confirm({
+        title: 'Cảnh báo ngưỡng nhận diện khuôn mặt',
+        message: thresholdWarnMsg,
+        confirmText: `Vẫn lưu (${payload.face_threshold_percent}%)`,
+        cancelText: 'Quay lại chỉnh',
+        danger: payload.face_threshold_percent < 35,
+      });
+      if (!proceed) return;
     }
 
     setSaving(true);

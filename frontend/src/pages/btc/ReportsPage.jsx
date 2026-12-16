@@ -71,9 +71,31 @@ export default function ReportsPage() {
   const [drlMonth, setDrlMonth] = useState(() => searchParams.get('drl_month') || '');
   const [drlYear, setDrlYear] = useState(() => searchParams.get('drl_year') || '');
   const [mobileDrlFiltersOpen, setMobileDrlFiltersOpen] = useState(false);
+  const lastSyncedSearchRef = useRef(searchParams.toString());
 
   useEffect(() => {
-    const next = new URLSearchParams(searchParams);
+    const current = searchParams.toString();
+    if (current === lastSyncedSearchRef.current) return;
+    lastSyncedSearchRef.current = current;
+    setActiveTab(searchParams.get('tab') === 'drl' ? 'drl' : 'events');
+    setEventSearch(searchParams.get('q') || '');
+    setSemesterFilter(searchParams.get('semester') || 'all');
+    setCategoryFilter(searchParams.get('category') || 'all');
+    setOrganizerFilter(searchParams.get('organizer') || 'all');
+    setEventMonth(searchParams.get('month') || '');
+    setEventYear(searchParams.get('year') || '');
+    const nextDrlQ = searchParams.get('drl_q') || '';
+    setDrlSearch(nextDrlQ);
+    setDebouncedDrlSearch(nextDrlQ.trim());
+    setDrlSemester(searchParams.get('drl_sem') || '');
+    setDrlCohort(searchParams.get('drl_cohort') || '');
+    setDrlClass(searchParams.get('drl_class') || '');
+    setDrlMonth(searchParams.get('drl_month') || '');
+    setDrlYear(searchParams.get('drl_year') || '');
+  }, [searchParams]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(lastSyncedSearchRef.current);
     if (activeTab === 'drl') next.set('tab', 'drl');
     else next.delete('tab');
 
@@ -103,7 +125,9 @@ export default function ReportsPage() {
     if (drlYear) next.set('drl_year', drlYear);
     else next.delete('drl_year');
 
-    if (next.toString() !== searchParams.toString()) {
+    const nextStr = next.toString();
+    if (nextStr !== lastSyncedSearchRef.current) {
+      lastSyncedSearchRef.current = nextStr;
       setSearchParams(next, { replace: true });
     }
   }, [
@@ -121,7 +145,6 @@ export default function ReportsPage() {
     drlClass,
     drlMonth,
     drlYear,
-    searchParams,
     setSearchParams,
   ]);
 
@@ -313,8 +336,16 @@ export default function ReportsPage() {
     pagedItems: pagedEvents,
   } = useClientPagination(filteredEvents);
 
-  const totalRegs = filteredEvents.reduce((acc, e) => acc + (e.current_seats || 0), 0);
-  const totalAttended = filteredEvents.reduce((acc, e) => acc + (e.attended_count || 0), 0);
+  // SYS-04: Exclude locked/cancelled events from Tab 1 KPI totals to match /btc/dashboard
+  const kpiEvents = useMemo(
+    () =>
+      filteredEvents.filter(
+        (e) => e.moderation_status !== 'locked' && e.status !== 'cancelled'
+      ),
+    [filteredEvents]
+  );
+  const totalRegs = kpiEvents.reduce((acc, e) => acc + (e.current_seats || 0), 0);
+  const totalAttended = kpiEvents.reduce((acc, e) => acc + (e.attended_count || 0), 0);
   const rate = formatCompletionPct(totalAttended, totalRegs).label;
 
   // Tab 2 derived data

@@ -36,6 +36,22 @@ from .common import _assert_event_access, _assert_event_mutable, _owned_events_q
 router = APIRouter()
 
 
+def _reload_and_verify_actor(db: Session, actor_id: str) -> User:
+    """DB-02: Re-fetches and verifies the acting BTC/Admin after `db.rollback()` so ORM expiration cannot 500 or bypass revocations."""
+    actor = db.query(User).filter(User.id == actor_id).first()
+    if not actor or not bool(actor.is_active):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+        )
+    if actor.role not in ("btc", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bạn không còn quyền xử lý nghiệp vụ này.",
+        )
+    return actor
+
+
 @router.get("/attendance", response_model=List[AttendanceLogResponse])
 def get_attendance_monitor(
     event_id: Optional[str] = Query(None),
@@ -192,7 +208,8 @@ def _apply_attendance_review(
                 detail="Bản ghi điểm danh này đã được xử lý trước đó.",
             )
     else:
-        if att.validation_status not in ("PENDING_REVIEW", "INVALID"):
+        allowed_approve_statuses = ("PENDING_REVIEW", "INVALID", "REJECTED") if current_user.role == "admin" else ("PENDING_REVIEW", "INVALID")
+        if att.validation_status not in allowed_approve_statuses:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Bản ghi điểm danh này đã được xử lý trước đó.",
@@ -201,6 +218,11 @@ def _apply_attendance_review(
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Bản ghi đã bị hệ thống chống gian lận đánh dấu KHÔNG HỢP LỆ (INVALID). Chỉ Quản trị viên mới có quyền duyệt ngoại lệ.",
+            )
+        if att.validation_status == "REJECTED" and not (reason and reason.strip()):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Quản trị viên cần nhập lý do cụ thể khi ghi đè phê duyệt bản ghi đã bị từ chối.",
             )
 
         dup_valid = (
@@ -221,7 +243,9 @@ def _apply_attendance_review(
                 detail=f"Sinh viên đã có bản ghi hợp lệ cho lượt {att.check_type} trước đó.",
             )
 
-        conflict_ev = find_overlapping_participated_event(db, att.user_id, ev)
+        # BIZ-01: At approval time, block ONLY against confirmed attendance/makeup (`include_pending=False`)
+        # so two PENDING_REVIEW items on overlapping events never mutually deadlock each other!
+        conflict_ev = find_overlapping_participated_event(db, att.user_id, ev, include_pending=False)
         if conflict_ev is not None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -321,9 +345,12 @@ def bulk_review_attendance(
     authorized_targets.sort(key=lambda m: (str(m.event_id), str(m.user_id), int(m.id)))
     sorted_event_ids = sorted({m.event_id for m in authorized_targets if m.event_id})
     sorted_user_ids = sorted({m.user_id for m in authorized_targets if m.user_id})
-    # Global lock order: User (sorted id ASC, FOR UPDATE on approve) -> Event (shared) -> EventRegistration -> Attendance
-    if payload.action == "approve" and sorted_user_ids:
+    # DB-01 & DB-02: Enforce global lock order `User (sorted ASC) -> Event (shared) -> child` on BOTH approve & reject,
+    # and reload+verify actor after db.rollback()!
+    actor_id = current_user.id
+    if sorted_user_ids:
         db.rollback()
+        current_user = _reload_and_verify_actor(db, actor_id)
         (
             db.query(User.id)
             .filter(User.id.in_(sorted_user_ids))
@@ -422,10 +449,16 @@ def bulk_review_attendance(
 @router.post("/attendance/{attendance_id}/approve", response_model=MessageResponse)
 def approve_attendance(
     attendance_id: int,
+    payload: Optional[ActionReasonRequest] = Body(None),
+    reason: Optional[str] = Query(None, max_length=300),
     current_user: User = Depends(require_role(["btc", "admin"])),
     db: Session = Depends(get_db),
 ):
-    """Manually approves an exception attendance record (locked FOR UPDATE — SEC-M02, LOW-03)."""
+    """Manually approves an exception attendance record (Admin may also override REJECTED with a mandatory reason)."""
+    approve_reason = (
+        (payload.reason.strip() if (payload and payload.reason) else "")
+        or (reason.strip() if reason else "")
+    )[:300] or None
     meta = (
         db.query(
             Attendance.id,
@@ -450,6 +483,7 @@ def approve_attendance(
             detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
         )
 
+    actor_id = current_user.id
     ev_id = meta.event_id
     stu_id = meta.user_id
     stu_code = meta.student_code
@@ -458,6 +492,7 @@ def approve_attendance(
     try:
         # Global lock order: User (FOR UPDATE) -> Event (shared) -> EventRegistration -> Attendance
         db.rollback()
+        current_user = _reload_and_verify_actor(db, actor_id)
         db.query(User.id).filter(User.id == stu_id).with_for_update().first()
         locked_ev = (
             db.query(Event)
@@ -477,6 +512,7 @@ def approve_attendance(
             action="approve",
             current_user=current_user,
             now=vn_now(),
+            reason=approve_reason,
             ev=locked_ev,
             user_info_map={stu_id: (stu_code, stu_name or stu_id)},
         )
@@ -487,7 +523,7 @@ def approve_attendance(
             current_user,
             action="Phê duyệt điểm danh ngoại lệ",
             target=f"{stu_code or att.user_id} — {ev.title}",
-            detail=f"Duyệt lượt {att.check_type} cho {student_label}.",
+            detail=f"Duyệt lượt {att.check_type} cho {student_label}." + (f" Lý do: {approve_reason}" if approve_reason else ""),
             event_id=ev.id,
         )
         db.commit()
@@ -540,25 +576,46 @@ def reject_attendance(
             detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
         )
 
+    actor_id = current_user.id
+    ev_id = meta.event_id
+    stu_id = meta.user_id
+    stu_code = meta.student_code
+    stu_name = meta.full_name
+
     try:
+        # DB-01 & DB-02: Enforce global lock order User (FOR UPDATE) -> Event (shared) -> Attendance on reject too
+        db.rollback()
+        current_user = _reload_and_verify_actor(db, actor_id)
+        db.query(User.id).filter(User.id == stu_id).with_for_update().first()
+        locked_ev = (
+            db.query(Event)
+            .filter(Event.id == ev_id)
+            .populate_existing()
+            .with_for_update(read=True)
+            .first()
+        )
+        if not locked_ev:
+            raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+
         att, ev = _apply_attendance_review(
             db,
             att_id=attendance_id,
-            event_id=meta.event_id,
-            user_id=meta.user_id,
+            event_id=ev_id,
+            user_id=stu_id,
             action="reject",
             current_user=current_user,
             now=vn_now(),
             reason=clean_reason,
-            user_info_map={meta.user_id: (meta.student_code, meta.full_name or meta.user_id)},
+            ev=locked_ev,
+            user_info_map={stu_id: (stu_code, stu_name or stu_id)},
         )
 
-        student_label = meta.full_name or att.user_id
+        student_label = stu_name or att.user_id
         record_audit_log(
             db,
             current_user,
             action="Từ chối điểm danh ngoại lệ",
-            target=f"{meta.student_code or att.user_id} — {ev.title}",
+            target=f"{stu_code or att.user_id} — {ev.title}",
             detail=clean_reason,
             event_id=ev.id,
         )
@@ -711,10 +768,17 @@ def _apply_makeup_review(
 
     _assert_event_mutable(ev, current_user)
     if makeup.status != "PENDING_REVIEW":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Đơn xin điểm danh bù này đã được xử lý trước đó.",
-        )
+        if is_approve and makeup.status == "REJECTED" and current_user.role == "admin":
+            if not clean_review_note:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Quản trị viên cần nhập lý do cụ thể khi ghi đè phê duyệt đơn điểm danh bù đã bị từ chối.",
+                )
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Đơn xin điểm danh bù này đã được xử lý trước đó.",
+            )
 
     # BUG-02: Verify locked EventRegistration exists AND status == "registered" before approving
     if is_approve and (not locked_reg or locked_reg.status != "registered"):
@@ -724,7 +788,8 @@ def _apply_makeup_review(
         )
 
     if is_approve:
-        conflict_ev = find_overlapping_participated_event(db, makeup.user_id, ev)
+        # BIZ-01: Only block against confirmed overlapping attendance/makeup at approval time
+        conflict_ev = find_overlapping_participated_event(db, makeup.user_id, ev, include_pending=False)
         if conflict_ev is not None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -849,9 +914,11 @@ def bulk_review_makeup_requests(
     authorized_targets.sort(key=lambda m: (str(m.event_id), str(m.user_id), int(m.id)))
     sorted_event_ids = sorted({m.event_id for m in authorized_targets if m.event_id})
     sorted_user_ids = sorted({m.user_id for m in authorized_targets if m.user_id})
-    # Global lock order: User (sorted id ASC, FOR UPDATE on approve) -> Event (shared) -> EventRegistration -> Attendance -> MakeupRequest
-    if is_approve and sorted_user_ids:
+    # DB-01 & DB-02: Enforce global lock order User (sorted ASC) -> Event (shared) -> child on BOTH approve & reject
+    actor_id = current_user.id
+    if sorted_user_ids:
         db.rollback()
+        current_user = _reload_and_verify_actor(db, actor_id)
         (
             db.query(User.id)
             .filter(User.id.in_(sorted_user_ids))
@@ -974,23 +1041,23 @@ def review_makeup_request(
     if current_user.role != "admin" and organizer_id != current_user.id:
         raise HTTPException(status_code=404, detail="Không tìm thấy đơn điểm danh bù.")
 
+    actor_id = current_user.id
     clean_note = (payload.review_note or "").strip() or None
     verdict = "PHÊ DUYỆT" if payload.status == "APPROVED" else "TỪ CHỐI"
     try:
-        locked_ev = None
-        if payload.status == "APPROVED":
-            # Global lock order: User (FOR UPDATE) -> Event (shared) -> EventRegistration -> Attendance -> MakeupRequest
-            db.rollback()
-            db.query(User.id).filter(User.id == stu_id).with_for_update().first()
-            locked_ev = (
-                db.query(Event)
-                .filter(Event.id == ev_id)
-                .populate_existing()
-                .with_for_update(read=True)
-                .first()
-            )
-            if not locked_ev:
-                raise HTTPException(status_code=404, detail="Không tìm thấy đơn điểm danh bù.")
+        # DB-01 & DB-02: Always lock User (FOR UPDATE) -> Event (shared) and reload+verify actor on BOTH approve & reject
+        db.rollback()
+        current_user = _reload_and_verify_actor(db, actor_id)
+        db.query(User.id).filter(User.id == stu_id).with_for_update().first()
+        locked_ev = (
+            db.query(Event)
+            .filter(Event.id == ev_id)
+            .populate_existing()
+            .with_for_update(read=True)
+            .first()
+        )
+        if not locked_ev:
+            raise HTTPException(status_code=404, detail="Không tìm thấy đơn điểm danh bù.")
 
         makeup, ev = _apply_makeup_review(
             db,

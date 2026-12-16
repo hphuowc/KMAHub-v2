@@ -9,8 +9,9 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-from ...core.database import get_db
+from ...core.database import SessionLocal, get_db
 from ...core.dependencies import require_role
 from ...core.time_utils import vn_now
 from ...models.models import Category, Event, Location, User
@@ -450,14 +451,48 @@ def put_system_config(
     return MessageResponse(message="Đã lưu cấu hình hệ thống thành công.")
 
 
+def _persist_home_banner_sync(
+    actor_id: str,
+    new_url: str,
+    orig_name: str,
+    clean_mode: str,
+) -> str:
+    db = SessionLocal()
+    try:
+        actor = db.query(User).filter(User.id == actor_id, User.is_active == True, User.role == "admin").first()  # noqa: E712
+        if not actor:
+            raise HTTPException(status_code=403, detail="Tài khoản quản trị viên không còn hợp lệ.")
+        old_url = get_runtime_config(db).get("home_banner_url") or ""
+        now = vn_now()
+        upsert_system_config_key(db, "home_banner_url", new_url, actor.id, now)
+        upsert_system_config_key(db, "home_banner_mode", clean_mode, actor.id, now)
+        mode_label = "Chỉ ảnh bìa" if clean_mode == "image_only" else "Ảnh nền + Chữ nổi"
+        record_audit_log(
+            db,
+            actor,
+            action="Cập nhật banner trang chủ",
+            target="Banner trang chủ sinh viên",
+            detail=f"Tệp: {orig_name} | Chế độ: {mode_label}",
+        )
+        db.commit()
+        invalidate_runtime_config_cache()
+        if old_url and old_url != new_url:
+            safe_delete_event_banner(db, old_url)
+        return old_url
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 @router.post("/system-config/home-banner")
 async def upload_home_banner(
     banner: UploadFile = File(...),
     mode: str = Form("overlay"),
     current_user: User = Depends(require_role(["admin"])),
-    db: Session = Depends(get_db),
 ):
-    """Uploads a custom hero banner image for the Student Home page and configures display mode."""
+    """Uploads a custom hero banner image for the Student Home page off the asyncio event loop."""
     clean_mode = (mode or "overlay").strip().lower()
     if clean_mode not in ("overlay", "image_only"):
         raise HTTPException(
@@ -465,29 +500,12 @@ async def upload_home_banner(
             detail="Chế độ hiển thị banner không hợp lệ (chỉ chấp nhận 'overlay' hoặc 'image_only').",
         )
 
-    old_url = get_runtime_config(db).get("home_banner_url") or ""
     new_url, orig_name = await save_uploaded_image(banner, "banners")
-    now = vn_now()
     try:
-        upsert_system_config_key(db, "home_banner_url", new_url, current_user.id, now)
-        upsert_system_config_key(db, "home_banner_mode", clean_mode, current_user.id, now)
-        mode_label = "Chỉ ảnh bìa" if clean_mode == "image_only" else "Ảnh nền + Chữ nổi"
-        record_audit_log(
-            db,
-            current_user,
-            action="Cập nhật banner trang chủ",
-            target="Banner trang chủ sinh viên",
-            detail=f"Tệp: {orig_name} | Chế độ: {mode_label}",
-        )
-        db.commit()
-        invalidate_runtime_config_cache()
+        await run_in_threadpool(_persist_home_banner_sync, current_user.id, new_url, orig_name, clean_mode)
     except Exception:
-        db.rollback()
         delete_uploaded_file(new_url)
         raise
-
-    if old_url and old_url != new_url:
-        safe_delete_event_banner(db, old_url)
 
     return {
         "message": "Đã cập nhật ảnh bìa trang chủ sinh viên thành công.",

@@ -2,8 +2,8 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { KmaTimeRules } from '../../core/config.js';
 import { KmaApi, isAbortError } from '../../core/api.js';
-import { haversineMeters, formatDateTimeVN } from '../../core/dataStore.js';
-import { phaseLabelVN, copyTextToClipboard } from '../../core/listUtils.js';
+import { haversineMeters, formatDateTimeVN, formatEventTimeRange } from '../../core/dataStore.js';
+import { phaseLabelVN, copyTextToClipboard, findConflictingPeerEvent } from '../../core/listUtils.js';
 import {
   detectInAppBrowser,
   isCameraSecureContext,
@@ -44,6 +44,8 @@ export default function AttendancePage() {
   const handleCaptureFrame2Ref = useRef(null);
   const qrHandlingRef = useRef(false);
   const startingSessionRef = useRef(false);
+  const capturingFrame1Ref = useRef(false);
+  const sessionSeqRef = useRef(0);
   const verifyingRef = useRef(false);
   const frame1Ref = useRef(null);
   const frame2Ref = useRef(null);
@@ -98,7 +100,8 @@ export default function AttendancePage() {
   const [frame2, setFrame2] = useState(null); // { blob, previewUrl }
   const [remainingAttempts, setRemainingAttempts] = useState(3);
   const [verifying, setVerifying] = useState(false);
-  const [doneState, setDoneState] = useState(null); // { kind: 'VALID' | 'REVIEW' | 'RETRY' | 'INVALID', title, desc }
+  const [checkingVerifyResult, setCheckingVerifyResult] = useState(false);
+  const [doneState, setDoneState] = useState(null); // { kind: 'VALID' | 'REVIEW' | 'RETRY' | 'INVALID' | 'NETWORK_UNCERTAIN', title, desc, checkType? }
 
   verifyingRef.current = verifying;
   frame1Ref.current = frame1;
@@ -154,7 +157,10 @@ export default function AttendancePage() {
       videoReadyCheckTimerRef.current = null;
     }
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
       streamRef.current = null;
     }
     if (videoRef.current) {
@@ -309,13 +315,26 @@ export default function AttendancePage() {
         const evRes = await KmaApi.get('/events?registered_only=true');
         if (mountedRef.current && Array.isArray(evRes)) {
           setEvents(evRes);
+          if (currentAttEventId && !evRes.some((item) => item.id === currentAttEventId)) {
+            eventSeqRef.current += 1;
+            sessionSeqRef.current += 1;
+            const nextEv = evRes.find((item) => item.status === 'ongoing') || evRes[0] || null;
+            setCurrentAttEventId(nextEv?.id || '');
+            setSession(null);
+            clearCapturedFrames();
+            stopCamera();
+            stopQrScanner();
+            toast.warning(
+              'Sự kiện bạn đang chọn không còn trong danh sách điểm danh khả dụng (có thể đã bị khóa hoặc hủy).'
+            );
+          }
         }
       } catch {
         // Silent background poll
       }
     }, 15000);
     return () => clearInterval(refreshId);
-  }, [session, qrScanning]);
+  }, [session, qrScanning, currentAttEventId, clearCapturedFrames, stopCamera, stopQrScanner, toast]);
 
   // Countdown timer for active session nonce
   useEffect(() => {
@@ -329,6 +348,7 @@ export default function AttendancePage() {
       const rem = Math.max(0, Math.ceil((session.expiresAtMs - Date.now()) / 1000));
       setSessionRemainingSec(rem);
       if (rem === 0) {
+        sessionSeqRef.current += 1;
         stopCamera();
         setSession(null);
         clearCapturedFrames();
@@ -688,6 +708,18 @@ export default function AttendancePage() {
         return;
       }
       streamRef.current = stream;
+      // iOS Safari & Android background recovery: detect OS-ended camera tracks immediately
+      stream.getVideoTracks().forEach((track) => {
+        track.onended = () => {
+          if (!mountedRef.current || streamRef.current !== stream) return;
+          cancelAutoCapture();
+          setCameraState({
+            active: false,
+            error: 'Camera đã bị tạm dừng bởi hệ thống (chuyển ứng dụng hoặc khóa màn hình). Vui lòng bấm "Bật Camera trước ngay".',
+          });
+          setNeedsCameraGesture(false);
+        };
+      });
       setCameraPerm('granted');
       setCameraState({ active: true, error: '' });
 
@@ -720,7 +752,7 @@ export default function AttendancePage() {
         if (!v || v.videoWidth === 0 || v.paused) {
           setNeedsCameraGesture(true);
         }
-      }, 1500);
+      }, 700);
     } catch (err) {
       if (!mountedRef.current || cameraReqSeqRef.current !== camSeq) return;
       if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
@@ -731,7 +763,33 @@ export default function AttendancePage() {
         error: describeCameraError(err, secureContext),
       });
     }
-  }, [secureContext, stopCamera]);
+  }, [secureContext, stopCamera, cancelAutoCapture]);
+
+  // Recover front camera cleanly when returning from background/lock screen on iOS Safari
+  useEffect(() => {
+    if (!session) return undefined;
+    const handleVisibilityRecovery = () => {
+      if (document.visibilityState !== 'visible') return;
+      const stream = streamRef.current;
+      const v = videoRef.current;
+      if (!stream) return;
+      const liveTrack = stream.getVideoTracks().some((t) => t.readyState === 'live');
+      if (!liveTrack) {
+        cancelAutoCapture();
+        setCameraState({
+          active: false,
+          error: 'Camera bị ngắt khi chuyển ứng dụng. Vui lòng bấm "Bật Camera trước ngay".',
+        });
+        setNeedsCameraGesture(false);
+      } else if (v && (v.paused || v.videoWidth === 0)) {
+        v.play().catch(() => {
+          if (mountedRef.current) setNeedsCameraGesture(true);
+        });
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityRecovery);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityRecovery);
+  }, [session, cancelAutoCapture]);
 
   const beginAttendanceSession = useCallback(
     async (qrPayload = null) => {
@@ -785,6 +843,7 @@ export default function AttendancePage() {
           ttl_seconds: ttlSec,
           expiresAtMs: computedExpiresAtMs,
         });
+        sessionSeqRef.current += 1;
         toast.success(
           res.qr_verified
             ? `Đã xác nhận mã QR hội trường! Bạn có ${ttlSec} giây để hoàn tất chụp khuôn mặt.`
@@ -974,11 +1033,23 @@ export default function AttendancePage() {
   };
 
   const handleCaptureFrame1 = async () => {
+    if (capturingFrame1Ref.current || verifyingRef.current || needsCameraGesture) return;
     if (!cameraState.active || !videoRef.current) {
       toast.warning('Vui lòng bật camera trước khi chụp.');
       return;
     }
-    const blob = await captureCompressedFrame(videoRef.current, 720, 0.90);
+    const capEventSeq = eventSeqRef.current;
+    const capSessionSeq = sessionSeqRef.current;
+    capturingFrame1Ref.current = true;
+    let blob = null;
+    try {
+      blob = await captureCompressedFrame(videoRef.current, 720, 0.90);
+    } finally {
+      capturingFrame1Ref.current = false;
+    }
+    if (!mountedRef.current || eventSeqRef.current !== capEventSeq || sessionSeqRef.current !== capSessionSeq) {
+      return;
+    }
     if (!blob) {
       toast.error('Camera chưa sẵn sàng, hãy đợi 1 giây rồi bấm lại.');
       return;
@@ -1002,7 +1073,13 @@ export default function AttendancePage() {
     }, 1000);
     autoCaptureTimeoutRef.current = setTimeout(() => {
       cancelAutoCapture();
-      if (mountedRef.current && !verifyingRef.current && frame1Ref.current?.blob) {
+      if (
+        mountedRef.current &&
+        !verifyingRef.current &&
+        frame1Ref.current?.blob &&
+        eventSeqRef.current === capEventSeq &&
+        sessionSeqRef.current === capSessionSeq
+      ) {
         handleCaptureFrame2Ref.current?.();
       }
     }, 2000);
@@ -1126,11 +1203,32 @@ export default function AttendancePage() {
       refreshNotifications();
     } catch (err) {
       if (mountedRef.current && eventSeqRef.current === verifyEventSeq) {
+        const isUncertainNetwork = Boolean(
+          err?.isTimeout ||
+            err?.isNetworkError ||
+            err?.isOffline ||
+            !('status' in (err || {})) ||
+            (Number(err?.status) >= 500 && Number(err?.status) <= 526)
+        );
         setFrame2((prev) => {
           if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
           return null;
         });
-        if (session?.expiresAtMs && Date.now() >= session.expiresAtMs - 500) {
+        if (isUncertainNetwork) {
+          sessionSeqRef.current += 1;
+          stopCamera();
+          setSession(null);
+          clearCapturedFrames();
+          setDoneState({
+            kind: 'NETWORK_UNCERTAIN',
+            checkType: session?.check_type || null,
+            title: 'Mất kết nối trong lúc gửi ảnh điểm danh',
+            desc:
+              (err.message || 'Kết nối tới máy chủ bị gián đoạn.') +
+              ' Hệ thống có thể đã tiếp nhận lượt điểm danh của bạn — bấm nút bên dưới để kiểm tra kết quả trước khi thử lại.',
+          });
+        } else if (session?.expiresAtMs && Date.now() >= session.expiresAtMs - 500) {
+          sessionSeqRef.current += 1;
           stopCamera();
           setSession(null);
           clearCapturedFrames();
@@ -1145,6 +1243,43 @@ export default function AttendancePage() {
     }
   };
   handleCaptureFrame2Ref.current = handleCaptureFrame2AndVerify;
+
+  const handleCheckVerifyResult = async () => {
+    if (!ev || checkingVerifyResult) return;
+    setCheckingVerifyResult(true);
+    try {
+      const summary = await KmaApi.get('/attendance/my-summary');
+      const row = Array.isArray(summary) ? summary.find((item) => item.event_id === ev.id) : null;
+      const targetPhase = doneState?.checkType || currentActivePhase;
+      const phaseKey =
+        targetPhase === 'CHECKIN' ? 'checkin' : targetPhase === 'MIDCHECK' ? 'midcheck' : 'checkout';
+      const phaseLog = row?.[phaseKey];
+      if (phaseLog) {
+        if (phaseLog.is_valid || phaseLog.validation_status === 'VALID' || phaseLog.validation_status === 'MANUAL_APPROVED') {
+          setDoneState({
+            kind: 'VALID',
+            title: `✓ ${phaseLabelVN(targetPhase)} đã được ghi nhận hợp lệ`,
+            desc: `Máy chủ đã ghi nhận lượt ${phaseLabelVN(targetPhase)} của bạn lúc ${formatDateTimeVN(phaseLog.checked_at)}. Bạn không cần điểm danh lại.`,
+          });
+          toast.success('Đã xác nhận: lượt điểm danh của bạn đã được máy chủ lưu thành công!');
+        } else {
+          setDoneState({
+            kind: 'REVIEW',
+            title: `Đã có bản ghi ${phaseLabelVN(targetPhase)} (${phaseLog.validation_status || 'Chờ kiểm tra'})`,
+            desc: `Hệ thống đã lưu lượt ${phaseLabelVN(targetPhase)} lúc ${formatDateTimeVN(phaseLog.checked_at)}. Vui lòng xem chi tiết trong mục Lịch sử điểm danh.`,
+          });
+          toast.info('Máy chủ đã ghi nhận bản ghi điểm danh trước đó.');
+        }
+      } else {
+        setDoneState(null);
+        toast.warning('Máy chủ chưa ghi nhận lượt điểm danh này. Bạn có thể bắt đầu phiên mới để điểm danh lại.');
+      }
+    } catch (err) {
+      toast.error(err.message || 'Chưa thể kiểm tra kết quả từ máy chủ. Vui lòng thử lại sau giây lát.');
+    } finally {
+      setCheckingVerifyResult(false);
+    }
+  };
 
   if (loading) {
     return (
@@ -1208,6 +1343,8 @@ export default function AttendancePage() {
         : gpsState.message
       : gpsState.message;
 
+  const conflictPeerEv = findConflictingPeerEvent(ev, events);
+
   const renderDoneBanner = () =>
     doneState ? (
       <div
@@ -1241,7 +1378,17 @@ export default function AttendancePage() {
         >
           {doneState.title}
         </div>
-        <p style={{ marginBottom: 0 }}>{doneState.desc}</p>
+        <p style={{ marginBottom: doneState.kind === 'NETWORK_UNCERTAIN' ? 10 : 0 }}>{doneState.desc}</p>
+        {doneState.kind === 'NETWORK_UNCERTAIN' && (
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={checkingVerifyResult}
+            onClick={handleCheckVerifyResult}
+          >
+            {checkingVerifyResult ? 'Đang kiểm tra máy chủ...' : 'Kiểm tra kết quả điểm danh'}
+          </button>
+        )}
       </div>
     ) : null;
 
@@ -1388,6 +1535,17 @@ export default function AttendancePage() {
           <div className="notice-title">Chưa xác minh khuôn mặt</div>
           <p>
             Tài khoản của bạn chưa có ảnh xác minh khuôn mặt. Vui lòng liên hệ Phòng Đào tạo / Quản trị viên để bổ sung.
+          </p>
+        </div>
+      )}
+
+      {conflictPeerEv && (
+        <div className="notice notice-warning" role="alert" style={{ marginBottom: 20 }}>
+          <div className="notice-title">Lưu ý trùng khung giờ sự kiện</div>
+          <p style={{ margin: 0 }}>
+            Sự kiện này bị trùng khung giờ với &ldquo;<strong>{conflictPeerEv.title}</strong>&rdquo; (
+            {formatEventTimeRange(conflictPeerEv.start_time, conflictPeerEv.end_time)}) mà bạn cũng đã đăng ký. Hệ
+            thống chỉ cho phép điểm danh &amp; nhận ĐRL tối đa <strong>1 sự kiện</strong> trong cùng khung giờ.
           </p>
         </div>
       )}
@@ -1679,6 +1837,7 @@ export default function AttendancePage() {
                 type="button"
                 className="btn btn-ghost btn-sm"
                 onClick={() => {
+                  sessionSeqRef.current += 1;
                   stopCamera();
                   setSession(null);
                   clearCapturedFrames();
@@ -1723,6 +1882,11 @@ export default function AttendancePage() {
                 playsInline
                 muted
                 onLoadedMetadata={(e) => {
+                  if (e.currentTarget.videoWidth > 0 && !e.currentTarget.paused) {
+                    setNeedsCameraGesture(false);
+                  }
+                }}
+                onLoadedData={(e) => {
                   if (e.currentTarget.videoWidth > 0 && !e.currentTarget.paused) {
                     setNeedsCameraGesture(false);
                   }
@@ -1878,7 +2042,7 @@ export default function AttendancePage() {
                 <button
                   type="button"
                   className="btn btn-primary btn-lg"
-                  disabled={!cameraState.active || verifying}
+                  disabled={!cameraState.active || needsCameraGesture || verifying}
                   onClick={handleCaptureFrame1}
                 >
                   Chụp bước 1 (Chính diện)
@@ -1896,7 +2060,7 @@ export default function AttendancePage() {
                   <button
                     type="button"
                     className="btn btn-primary btn-lg"
-                    disabled={!cameraState.active || verifying}
+                    disabled={!cameraState.active || needsCameraGesture || verifying}
                     onClick={handleCaptureFrame2AndVerify}
                   >
                     {verifying

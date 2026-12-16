@@ -108,6 +108,21 @@ def _check_makeup_conflicts(
             ),
         )
 
+    # SYS-04: Limit total makeup submissions (including rejected attempts) to 3 per (event, student)
+    total_mk_attempts = (
+        db.query(MakeupRequest.id)
+        .filter(
+            MakeupRequest.event_id == event_id,
+            MakeupRequest.user_id == user_id,
+        )
+        .count()
+    )
+    if total_mk_attempts >= 3:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Bạn đã đạt giới hạn tối đa 3 lần gửi đơn điểm danh bù cho sự kiện này.",
+        )
+
     mk_query = db.query(MakeupRequest).filter(
         MakeupRequest.event_id == event_id,
         MakeupRequest.user_id == user_id,
@@ -352,6 +367,11 @@ def _makeup_save_and_commit_sync(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+            )
+        if locked_user.role != "student":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Chỉ tài khoản Sinh viên mới có thể gửi đơn điểm danh bù.",
             )
         current_user = locked_user
 

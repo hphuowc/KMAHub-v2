@@ -5,11 +5,17 @@
  */
 import { KMA_CONFIG } from './config.js';
 
+const AUTH_CHANNEL_NAME = 'kma-auth';
 let inMemoryAccessToken = null;
 let refreshInFlightPromise = null;
+let lastTokenSyncAt = 0;
+let lastTokenSyncUser = null;
 
 export function setAccessToken(token) {
   inMemoryAccessToken = token && typeof token === 'string' && token.trim() ? token.trim() : null;
+  if (inMemoryAccessToken) {
+    lastTokenSyncAt = Date.now();
+  }
 }
 
 export function getAccessToken() {
@@ -18,6 +24,45 @@ export function getAccessToken() {
 
 export function clearAccessToken() {
   inMemoryAccessToken = null;
+  lastTokenSyncUser = null;
+  lastTokenSyncAt = 0;
+}
+
+export function broadcastAuthTokenSync(accessToken, user = null) {
+  if (!accessToken || typeof window === 'undefined' || typeof window.BroadcastChannel === 'undefined') {
+    return;
+  }
+  try {
+    const channel = new window.BroadcastChannel(AUTH_CHANNEL_NAME);
+    channel.postMessage({
+      type: 'token-refreshed',
+      access_token: accessToken,
+      user: user || null,
+      ts: Date.now(),
+    });
+    channel.close();
+  } catch {
+    // ignore unsupported BroadcastChannel environments
+  }
+}
+
+if (typeof window !== 'undefined' && typeof window.BroadcastChannel !== 'undefined') {
+  try {
+    const syncChannel = new window.BroadcastChannel(AUTH_CHANNEL_NAME);
+    syncChannel.onmessage = (event) => {
+      const data = event?.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'token-refreshed' && typeof data.access_token === 'string' && data.access_token.trim()) {
+        inMemoryAccessToken = data.access_token.trim();
+        lastTokenSyncUser = data.user || null;
+        lastTokenSyncAt = Date.now();
+      } else if (data.type === 'logout' || data.type === 'logout-all') {
+        clearAccessToken();
+      }
+    };
+  } catch {
+    // ignore restricted BroadcastChannel environments
+  }
 }
 
 const LEGACY_AUTH_KEYS = Array.from(
@@ -266,55 +311,146 @@ function resolveMediaFetchUrl(normUrl) {
   return `${base.replace(/\/api\/?$/, '')}${normUrl}`;
 }
 
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runWithCrossTabRefreshLock(fn) {
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.locks &&
+    typeof navigator.locks.request === 'function'
+  ) {
+    return navigator.locks.request('kma-auth-refresh', fn);
+  }
+  return fn();
+}
+
 /**
- * Single-flight silent refresh using the HttpOnly refresh cookie (`POST /api/auth/refresh`).
- * Returns `{ access_token, user }` on success, or `null` when no valid refresh session exists.
+ * Multi-tab-safe single-flight silent refresh using the HttpOnly refresh cookie (`POST /api/auth/refresh`).
+ * - Serializes across tabs via Web Locks (`navigator.locks`) + `BroadcastChannel('kma-auth')`.
+ * - Handles backend 5s race grace (`HTTP 409 REFRESH_RACE`) without revoking the session.
+ * - Distinguishes `unauthenticated` (401/403) from `transient_error` (network/5xx/timeout) so a brief
+ *   network drop never logs out the user.
  */
 export async function refreshAccessToken() {
   if (refreshInFlightPromise) {
     return refreshInFlightPromise;
   }
 
+  const startedAt = Date.now();
+  const tokenBeforeWait = getAccessToken();
+
   refreshInFlightPromise = (async () => {
-    const abortCtx = createAbortContext(null, DEFAULT_JSON_TIMEOUT_MS);
     try {
-      const response = await fetch(`${getBaseUrl()}/auth/refresh`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        signal: abortCtx.signal,
-      });
-
-      const contentType = response.headers.get('content-type') || '';
-      const isJson = isJsonContentType(contentType);
-      const data = isJson ? await response.json().catch(() => null) : null;
-
-      if (!response.ok || !data?.access_token) {
-        if (response.status === 401 || response.status === 403) {
-          clearAccessToken();
+      return await runWithCrossTabRefreshLock(async () => {
+        // Another tab may have already rotated the cookie & synced a fresh access token while we waited
+        const currentToken = getAccessToken();
+        if (
+          currentToken &&
+          currentToken !== tokenBeforeWait &&
+          lastTokenSyncAt >= startedAt - 200
+        ) {
+          return {
+            ok: true,
+            access_token: currentToken,
+            user: lastTokenSyncUser,
+          };
         }
-        return null;
-      }
 
-      setAccessToken(data.access_token);
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent('kma:token-refreshed', {
-            detail: {
+        const attemptRefresh = async (allowRaceRetry) => {
+          const abortCtx = createAbortContext(null, DEFAULT_JSON_TIMEOUT_MS);
+          try {
+            const response = await fetch(`${getBaseUrl()}/auth/refresh`, {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              signal: abortCtx.signal,
+            });
+
+            const contentType = response.headers.get('content-type') || '';
+            const isJson = isJsonContentType(contentType);
+            const data = isJson ? await response.json().catch(() => null) : null;
+
+            if (
+              response.status === 409 &&
+              (data?.code === 'REFRESH_RACE' ||
+                (data?.detail && typeof data.detail === 'object' && data.detail.code === 'REFRESH_RACE'))
+            ) {
+              abortCtx.cleanup();
+              await sleepMs(260);
+              const syncedNow = getAccessToken();
+              if (syncedNow && syncedNow !== tokenBeforeWait && lastTokenSyncAt >= startedAt - 200) {
+                return {
+                  ok: true,
+                  access_token: syncedNow,
+                  user: lastTokenSyncUser,
+                };
+              }
+              if (allowRaceRetry) {
+                return attemptRefresh(false);
+              }
+              return {
+                ok: false,
+                reason: 'transient_error',
+                error: new Error('Phiên đang được đồng bộ giữa các tab. Vui lòng thử lại.'),
+              };
+            }
+
+            if (response.status === 401 || response.status === 403) {
+              clearAccessToken();
+              return {
+                ok: false,
+                reason: 'unauthenticated',
+                error: new Error(
+                  extractErrorMessage(data, 'Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.')
+                ),
+              };
+            }
+
+            if (!response.ok || !data?.access_token) {
+              const fallbackMsg = isGatewayOrTunnelStatus(response.status)
+                ? GATEWAY_TUNNEL_ERROR_MSG
+                : `Không thể làm mới phiên đăng nhập (${response.status}).`;
+              return {
+                ok: false,
+                reason: 'transient_error',
+                error: new Error(extractErrorMessage(data, fallbackMsg)),
+              };
+            }
+
+            setAccessToken(data.access_token);
+            lastTokenSyncUser = data.user || null;
+            broadcastAuthTokenSync(data.access_token, data.user || null);
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(
+                new CustomEvent('kma:token-refreshed', {
+                  detail: {
+                    access_token: data.access_token,
+                    user: data.user || null,
+                  },
+                })
+              );
+            }
+            return {
+              ok: true,
               access_token: data.access_token,
               user: data.user || null,
-            },
-          })
-        );
-      }
-      return {
-        access_token: data.access_token,
-        user: data.user || null,
-      };
-    } catch {
-      return null;
+            };
+          } catch (err) {
+            return {
+              ok: false,
+              reason: 'transient_error',
+              error: normalizeFetchError(err, abortCtx),
+            };
+          } finally {
+            abortCtx.cleanup();
+          }
+        };
+
+        return attemptRefresh(true);
+      });
     } finally {
-      abortCtx.cleanup();
       refreshInFlightPromise = null;
     }
   })();
@@ -363,6 +499,14 @@ async function request(endpoint, options = {}, _isRetry = false) {
         const refreshed = await refreshAccessToken();
         if (refreshed?.access_token) {
           return request(endpoint, options, true);
+        }
+        if (refreshed?.reason === 'transient_error') {
+          const transientErr =
+            refreshed.error instanceof Error
+              ? refreshed.error
+              : new Error(GATEWAY_TUNNEL_ERROR_MSG);
+          transientErr.isTransientRefreshError = true;
+          throw transientErr;
         }
       }
 
@@ -471,6 +615,14 @@ export const KmaApi = {
           if (refreshed?.access_token) {
             return KmaApi.downloadFile(endpoint, fallbackFilename, options, true);
           }
+          if (refreshed?.reason === 'transient_error') {
+            const transientErr =
+              refreshed.error instanceof Error
+                ? refreshed.error
+                : new Error(GATEWAY_TUNNEL_ERROR_MSG);
+            transientErr.isTransientRefreshError = true;
+            throw transientErr;
+          }
         }
         const data = isJsonContentType(contentType) ? await response.json().catch(() => null) : null;
         if (abortCtx.isExternalAborted()) {
@@ -565,6 +717,14 @@ export const KmaApi = {
           const refreshed = await refreshAccessToken();
           if (refreshed?.access_token) {
             return KmaApi.fetchProtectedBlob(rawUrl, signalOrOptions, thumbSizeArg, extraOptions, true);
+          }
+          if (refreshed?.reason === 'transient_error') {
+            const transientErr =
+              refreshed.error instanceof Error
+                ? refreshed.error
+                : new Error(GATEWAY_TUNNEL_ERROR_MSG);
+            transientErr.isTransientRefreshError = true;
+            throw transientErr;
           }
         }
         if (response.status === 401) {

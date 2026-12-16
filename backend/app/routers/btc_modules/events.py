@@ -6,7 +6,7 @@ File: backend/app/routers/btc_modules/events.py
 from datetime import datetime, timedelta
 import time
 import uuid
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy.exc import IntegrityError
@@ -36,9 +36,10 @@ from ...schemas.schemas import (
 from ...services.event_helpers import (
     LOCKED_AFTER_ACTIVITY_FIELDS,
     LOCKED_DURING_LIVE_WINDOW_FIELDS,
+    build_overlap_conflict_notifications,
     compute_effective_status,
     count_active_registrations,
-    format_overlap_time_range,
+    flush_post_commit_notifications,
     perform_event_deletion,
     safe_delete_event_banner,
     serialize_event,
@@ -175,6 +176,8 @@ def create_event(
         end_dt=end_dt,
         deadline_dt=deadline_dt,
         drl_points=payload.drl_points,
+        is_create=True,
+        midcheck_enabled=bool(payload.midcheck_enabled),
     )
     _assert_banner_ownership(db, payload.banner_url, current_user)
 
@@ -506,6 +509,7 @@ def update_event(
         require_active_category=(next_cat_id != ev.category_id),
         require_active_location=(next_loc_id != ev.location_id),
         validate_drl_range=(next_cat_id != ev.category_id or next_drl != ev.drl_points),
+        midcheck_enabled=bool(update_data.get("midcheck_enabled", ev.midcheck_enabled)),
     )
 
     # F-09: Block re-opening registration via PUT on ended, cancelled, or past-deadline events
@@ -548,7 +552,8 @@ def update_event(
         ev.manual_phase = None
         ev.manual_phase_expires_at = None
 
-    # Clean up live flags and notify registered students on transition to cancelled
+    # Clean up live flags and queue student notifications post-commit on transition to cancelled (DB-01)
+    pending_notifs: List[Dict[str, Any]] = []
     if old_status != "cancelled" and ev.status == "cancelled":
         ev.registration_open = False
         ev.manual_phase = None
@@ -564,17 +569,17 @@ def update_event(
             .all()
         ]
         for stu_uid in registered_user_ids:
-            db.add(
-                Notification(
-                    user_id=stu_uid,
-                    event_id=ev.id,
-                    target_role="student",
-                    title="Sự kiện đã bị hủy",
-                    content=f"Sự kiện \"{ev.title}\" đã bị hủy bởi Ban Tổ Chức.",
-                    type="danger",
-                    link=f"/student/events/{ev.id}",
-                    created_at=now,
-                )
+            pending_notifs.append(
+                {
+                    "user_id": stu_uid,
+                    "event_id": ev.id,
+                    "target_role": "student",
+                    "title": "Sự kiện đã bị hủy",
+                    "content": f"Sự kiện \"{ev.title}\" đã bị hủy bởi Ban Tổ Chức.",
+                    "type": "danger",
+                    "link": f"/student/events/{ev.id}",
+                    "created_at": now,
+                }
             )
 
     # Recompute event status cleanly when schedule changes on an editable non-cancelled event,
@@ -592,63 +597,8 @@ def update_event(
             ev.status = "ended"
 
     schedule_changed = (ev.start_time != old_start_time) or (ev.end_time != old_end_time)
-    if (
-        schedule_changed
-        and ev.status != "cancelled"
-        and ev.moderation_status != "locked"
-        and ev.start_time is not None
-        and ev.end_time is not None
-    ):
-        rescheduled_user_ids = [
-            row[0]
-            for row in db.query(EventRegistration.user_id)
-            .filter(
-                EventRegistration.event_id == ev.id,
-                EventRegistration.status == "registered",
-            )
-            .distinct()
-            .all()
-        ]
-        if rescheduled_user_ids:
-            conflict_rows = (
-                db.query(EventRegistration.user_id, Event.title, Event.start_time, Event.id)
-                .join(Event, Event.id == EventRegistration.event_id)
-                .filter(
-                    EventRegistration.user_id.in_(rescheduled_user_ids),
-                    EventRegistration.status == "registered",
-                    Event.id != ev.id,
-                    Event.status != "cancelled",
-                    Event.moderation_status != "locked",
-                    Event.start_time < ev.end_time,
-                    Event.end_time > ev.start_time,
-                )
-                .order_by(Event.start_time.asc(), Event.id.asc())
-                .all()
-            )
-            first_conflict_title_by_user: dict[str, str] = {}
-            for stu_uid, other_title, _, _ in conflict_rows:
-                if stu_uid not in first_conflict_title_by_user:
-                    first_conflict_title_by_user[stu_uid] = other_title
-
-            new_range_str = format_overlap_time_range(ev)
-            for stu_uid, other_title in first_conflict_title_by_user.items():
-                db.add(
-                    Notification(
-                        user_id=stu_uid,
-                        event_id=ev.id,
-                        target_role="student",
-                        title="Cảnh báo trùng lịch sự kiện sau khi đổi giờ",
-                        content=(
-                            f'Sự kiện "{ev.title}" vừa đổi lịch sang {new_range_str}, '
-                            f'bị trùng khung giờ với sự kiện "{other_title}" bạn đã đăng ký. '
-                            "Hệ thống chỉ ghi nhận điểm danh & ĐRL cho tối đa 1 sự kiện trong khung giờ trùng — "
-                            "vui lòng kiểm tra lại tại Sự kiện của tôi."
-                        ),
-                        type="warning",
-                        link="/student/my-events",
-                        created_at=now,
-                    )
-                )
+    if schedule_changed:
+        pending_notifs.extend(build_overlap_conflict_notifications(db, ev, now))
 
     if agendas_payload is not None:
         db.query(EventAgenda).filter(EventAgenda.event_id == ev.id).delete(synchronize_session=False)
@@ -683,6 +633,7 @@ def update_event(
             status_code=status.HTTP_409_CONFLICT,
             detail="Dữ liệu cập nhật sự kiện bị xung đột ràng buộc. Vui lòng thử lại.",
         )
+    flush_post_commit_notifications(db, pending_notifs)
     db.refresh(ev)
     if "banner_url" in update_data and old_banner_url and old_banner_url != ev.banner_url:
         safe_delete_event_banner(db, old_banner_url)
@@ -743,6 +694,7 @@ def bulk_action_btc_events(
     succeeded_ids: List[str] = []
     skipped: List[BulkActionSkippedItem] = []
     banners_to_cleanup: List[str] = []
+    bulk_pending_notifs: List[Dict[str, Any]] = []
     now = vn_now()
 
     for eid in unique_ids:
@@ -789,6 +741,7 @@ def bulk_action_btc_events(
                 continue
             if res.get("banner_url"):
                 banners_to_cleanup.append(res["banner_url"])
+            bulk_pending_notifs.extend(res.get("pending_notifications") or [])
             succeeded_ids.append(ev.id)
         elif payload.action == "open_reg":
             eff_status = compute_effective_status(ev, now)
@@ -869,6 +822,7 @@ def bulk_action_btc_events(
             event_id=(succeeded_ids[0] if payload.action != "delete" and len(succeeded_ids) == 1 else None),
         )
     db.commit()
+    flush_post_commit_notifications(db, bulk_pending_notifs)
 
     for b_url in banners_to_cleanup:
         safe_delete_event_banner(db, b_url)
@@ -894,11 +848,18 @@ def delete_event(
     Deletes an event from MySQL and cleans up all orphaned disk files (SEC-10, LOGIC-05).
     Synchronized 100% with Admin deletion policy via `perform_event_deletion`.
     """
-    ev = _lock_owned_event_for_update(db, event_id, current_user)
-    _assert_event_mutable(ev, current_user, allow_cancelled=True)
+    actor_id = current_user.id
+    db.rollback()
+    actor = db.query(User).filter(User.id == actor_id).first()
+    if not actor or not bool(actor.is_active) or actor.role not in ("btc", "admin"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tài khoản không còn quyền thực hiện thao tác này.")
 
-    result = perform_event_deletion(db, ev, current_user, reason=reason)
+    ev = _lock_owned_event_for_update(db, event_id, actor)
+    _assert_event_mutable(ev, actor, allow_cancelled=True)
+
+    result = perform_event_deletion(db, ev, actor, reason=reason)
     db.commit()
+    flush_post_commit_notifications(db, result.get("pending_notifications") or [])
 
     if result.get("banner_url"):
         safe_delete_event_banner(db, result["banner_url"])

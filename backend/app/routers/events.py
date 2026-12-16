@@ -244,6 +244,11 @@ def register_event(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
         )
+    if locked_user.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ tài khoản Sinh viên mới có thể đăng ký tham gia sự kiện.",
+        )
     current_user = locked_user
 
     ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
@@ -378,6 +383,28 @@ def cancel_event_registration(
             detail="Chỉ tài khoản Sinh viên mới có thể hủy đăng ký sự kiện.",
         )
 
+    # Global lock order: User (FOR UPDATE) -> Event (FOR UPDATE) -> EventRegistration (FOR UPDATE)
+    student_id = current_user.id
+    db.rollback()
+    locked_user = (
+        db.query(User)
+        .filter(User.id == student_id, User.is_active == True)  # noqa: E712
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not locked_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+        )
+    if locked_user.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ tài khoản Sinh viên mới có thể hủy đăng ký sự kiện.",
+        )
+    current_user = locked_user
+
     ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
     if not ev:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sự kiện không tồn tại.")
@@ -398,10 +425,14 @@ def cancel_event_registration(
         )
 
     if ev.registration_deadline and now > ev.registration_deadline:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Đã quá hạn đăng ký (registration_deadline), không thể hủy đăng ký sự kiện này.",
-        )
+        # BIZ-05: Allow cancelling past registration_deadline (still before start_time & 0 attendance)
+        # specifically when the event conflicts with another registered event (e.g., after BTC reschedule / unlock).
+        conflict_ev = find_overlapping_registered_event(db, current_user.id, ev)
+        if conflict_ev is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Đã quá hạn đăng ký (registration_deadline), không thể hủy đăng ký sự kiện này.",
+            )
 
     existing = (
         db.query(EventRegistration)

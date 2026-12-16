@@ -32,17 +32,29 @@ export default function MyEventsPage() {
   });
   const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
   const reqSeqRef = useRef(0);
+  const lastSyncedSearchRef = useRef(searchParams.toString());
 
   useEffect(() => {
-    const next = new URLSearchParams(searchParams);
+    const current = searchParams.toString();
+    if (current === lastSyncedSearchRef.current) return;
+    lastSyncedSearchRef.current = current;
+    const raw = searchParams.get('status') || 'all';
+    setStatusFilter(['all', 'ongoing', 'upcoming', 'ended'].includes(raw) ? raw : 'all');
+    setSearchTerm(searchParams.get('q') || '');
+  }, [searchParams]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(lastSyncedSearchRef.current);
     if (statusFilter && statusFilter !== 'all') next.set('status', statusFilter);
     else next.delete('status');
     if (searchTerm.trim()) next.set('q', searchTerm.trim());
     else next.delete('q');
-    if (next.toString() !== searchParams.toString()) {
+    const nextStr = next.toString();
+    if (nextStr !== lastSyncedSearchRef.current) {
+      lastSyncedSearchRef.current = nextStr;
       setSearchParams(next, { replace: true });
     }
-  }, [statusFilter, searchTerm, searchParams, setSearchParams]);
+  }, [statusFilter, searchTerm, setSearchParams]);
 
   const loadMyEvents = useCallback(
     async (silent = false) => {
@@ -93,8 +105,7 @@ export default function MyEventsPage() {
       myEvents.filter(
         (e) =>
           e.status !== 'cancelled' &&
-          e.moderation_status !== 'locked' &&
-          e.status !== 'ended'
+          e.moderation_status !== 'locked'
       ),
     [myEvents]
   );
@@ -244,7 +255,6 @@ export default function MyEventsPage() {
                 </thead>
                 <tbody>
                   {paged.map((ev) => {
-                    const canCancel = canCancelRegistration(ev);
                     const isActiveRegistered =
                       ev.status !== 'cancelled' &&
                       ev.moderation_status !== 'locked' &&
@@ -252,6 +262,7 @@ export default function MyEventsPage() {
                     const conflictEv = isActiveRegistered
                       ? findConflictingPeerEvent(ev, activeRegisteredEvents)
                       : null;
+                    const canCancel = canCancelRegistration(ev, { hasConflict: Boolean(conflictEv) });
                     const deadlineMs = ev.registration_deadline
                       ? new Date(normalizeVietnamIso(ev.registration_deadline)).getTime()
                       : Number.NaN;
@@ -366,7 +377,6 @@ export default function MyEventsPage() {
 
             <div className="kma-mobile-card-list">
               {paged.map((ev) => {
-                const canCancel = canCancelRegistration(ev);
                 const isActiveRegistered =
                   ev.status !== 'cancelled' &&
                   ev.moderation_status !== 'locked' &&
@@ -374,6 +384,7 @@ export default function MyEventsPage() {
                 const conflictEv = isActiveRegistered
                   ? findConflictingPeerEvent(ev, activeRegisteredEvents)
                   : null;
+                const canCancel = canCancelRegistration(ev, { hasConflict: Boolean(conflictEv) });
                 const deadlineMs = ev.registration_deadline
                   ? new Date(normalizeVietnamIso(ev.registration_deadline)).getTime()
                   : Number.NaN;

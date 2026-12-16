@@ -181,16 +181,18 @@ export function isManualPhaseActive(ev) {
 
 /**
  * Evaluates whether a student can cancel their event registration.
- * Mirrors backend rule: cannot cancel ongoing, ended, or cancelled events, or after registration closes.
+ * Mirrors backend rule: cannot cancel ongoing, ended, or cancelled events, or after registration closes
+ * (except when `hasConflict` is true and the event is still upcoming, per BIZ-05).
  */
-export function canCancelRegistration(ev) {
+export function canCancelRegistration(ev, { hasConflict = false } = {}) {
   if (!ev) return false;
   if (ev.is_registered === false) return false;
   if (ev.status === 'ongoing' || ev.status === 'ended' || ev.status === 'cancelled') return false;
+  if (ev.moderation_status === 'locked') return false;
   if (ev.registration_deadline) {
     const dl = new Date(normalizeVietnamIso(ev.registration_deadline)).getTime();
-    if (!Number.isNaN(dl) && Date.now() > dl) return false;
-  } else if (!ev.registration_open) {
+    if (!Number.isNaN(dl) && Date.now() > dl && !hasConflict) return false;
+  } else if (!ev.registration_open && !hasConflict) {
     return false;
   }
   return true;

@@ -26,6 +26,40 @@ function toDatetimeLocal(iso) {
   return `${p.yearStr}-${p.monthStr}-${p.dayStr}T${p.hourStr}:${p.minuteStr}`;
 }
 
+function formatDatetimeLocalVN(val) {
+  if (!val || typeof val !== 'string') return '';
+  const m = val.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+  if (!m) return '';
+  return `${m[3]}/${m[2]}/${m[1]} ${m[4]}:${m[5]}`;
+}
+
+function serializeEventFormSnapshot(state) {
+  return JSON.stringify({
+    title: state.title || '',
+    categoryId: String(state.categoryId || ''),
+    drlPoints: String(state.drlPoints || ''),
+    maxSeats: String(state.maxSeats || ''),
+    targetAudience: state.targetAudience || '',
+    startTimeInput: state.startTimeInput || '',
+    endTimeInput: state.endTimeInput || '',
+    deadlineInput: state.deadlineInput || '',
+    locationIdChoice: String(state.locationIdChoice || 'custom'),
+    customLocationName: state.customLocationName || '',
+    lat: String(state.lat || ''),
+    lng: String(state.lng || ''),
+    radius: String(state.radius || ''),
+    attendanceMode: state.attendanceMode || 'kiosk_qr',
+    hasMidcheck: Boolean(state.hasMidcheck),
+    description: state.description || '',
+    bannerUrl: state.bannerUrl || '',
+    agenda: (Array.isArray(state.agenda) ? state.agenda : []).map((a) => ({
+      time_slot: a.time_slot || '',
+      title: a.title || '',
+      description: a.description || '',
+    })),
+  });
+}
+
 const EVENT_DRAFT_PREFIX = 'kma_draft_event_v1_';
 
 const LOCKED_FIELD_LABELS = {
@@ -68,7 +102,7 @@ export default function EventCreatePage() {
   const { eventId: paramId } = useParams();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
-  const { toast } = useFeedback();
+  const { toast, confirm } = useFeedback();
 
   const editId = paramId || searchParams.get('edit') || searchParams.get('id') || '';
   const isEditMode = Boolean(editId);
@@ -197,6 +231,13 @@ export default function EventCreatePage() {
               ...(!isLockedKey('start_time') && savedDraft.startTimeInput !== undefined ? { startTimeInput: savedDraft.startTimeInput } : {}),
               ...(!isLockedKey('end_time') && savedDraft.endTimeInput !== undefined ? { endTimeInput: savedDraft.endTimeInput } : {}),
               ...(!isLockedKey('registration_deadline') && savedDraft.deadlineInput !== undefined ? { deadlineInput: savedDraft.deadlineInput } : {}),
+              ...(!isLockedKey('location_id') && savedDraft.locationIdChoice !== undefined ? { locationIdChoice: savedDraft.locationIdChoice } : {}),
+              ...(!isLockedKey('location_name') && savedDraft.customLocationName !== undefined ? { customLocationName: savedDraft.customLocationName } : {}),
+              ...(!isLockedKey('latitude') && savedDraft.lat !== undefined ? { lat: savedDraft.lat } : {}),
+              ...(!isLockedKey('longitude') && savedDraft.lng !== undefined ? { lng: savedDraft.lng } : {}),
+              ...(!isLockedKey('radius_meters') && savedDraft.radius !== undefined ? { radius: savedDraft.radius } : {}),
+              ...(!isLockedKey('attendance_mode') && savedDraft.attendanceMode !== undefined ? { attendanceMode: savedDraft.attendanceMode } : {}),
+              ...(!isLockedKey('midcheck_enabled') && savedDraft.hasMidcheck !== undefined ? { hasMidcheck: Boolean(savedDraft.hasMidcheck) } : {}),
               ...(savedDraft.description !== undefined ? { description: savedDraft.description } : {}),
               ...(savedDraft.bannerUrl !== undefined ? { bannerUrl: savedDraft.bannerUrl } : {}),
             }
@@ -221,10 +262,8 @@ export default function EventCreatePage() {
         setHasMidcheck(merged.hasMidcheck);
         if (savedDraft) setDraftRestored(true);
 
-        const initialAgenda =
-          Array.isArray(savedDraft?.agenda) && savedDraft.agenda.length > 0
-            ? savedDraft.agenda.map((a) => createAgendaRow(a))
-            : Array.isArray(ev.agendas) && ev.agendas.length > 0
+        const serverAgenda =
+          Array.isArray(ev.agendas) && ev.agendas.length > 0
             ? ev.agendas.map((a) =>
                 createAgendaRow({
                   time_slot: a.time_slot || '',
@@ -233,12 +272,14 @@ export default function EventCreatePage() {
                 })
               )
             : [createAgendaRow()];
+        const initialAgenda =
+          Array.isArray(savedDraft?.agenda) && savedDraft.agenda.length > 0
+            ? savedDraft.agenda.map((a) => createAgendaRow(a))
+            : serverAgenda;
         setAgenda(initialAgenda);
-        initialSnapshotRef.current = JSON.stringify({
-          title: baseState.title,
-          description: baseState.description,
-          startTimeInput: baseState.startTimeInput,
-          endTimeInput: baseState.endTimeInput,
+        initialSnapshotRef.current = serializeEventFormSnapshot({
+          ...baseState,
+          agenda: serverAgenda,
         });
       } else {
         const defaultCatId = catList[0] ? String(catList[0].id) : '';
@@ -247,6 +288,27 @@ export default function EventCreatePage() {
         const defaultLat = locList[0] ? String(locList[0].latitude) : '20.980833';
         const defaultLng = locList[0] ? String(locList[0].longitude) : '105.795833';
         const defaultRadius = locList[0] ? String(locList[0].default_radius) : '50';
+        const blankAgenda = [createAgendaRow()];
+        const baseCreateState = {
+          title: '',
+          categoryId: defaultCatId,
+          drlPoints: defaultDrl,
+          maxSeats: '120',
+          targetAudience: '',
+          startTimeInput: '',
+          endTimeInput: '',
+          deadlineInput: '',
+          locationIdChoice: defaultLocId,
+          customLocationName: '',
+          lat: defaultLat,
+          lng: defaultLng,
+          radius: defaultRadius,
+          attendanceMode: 'kiosk_qr',
+          hasMidcheck: false,
+          description: '',
+          bannerUrl: '',
+          agenda: blankAgenda,
+        };
 
         if (savedDraft) {
           setTitle(savedDraft.title || '');
@@ -269,22 +331,22 @@ export default function EventCreatePage() {
           setAgenda(
             Array.isArray(savedDraft.agenda) && savedDraft.agenda.length > 0
               ? savedDraft.agenda.map((a) => createAgendaRow(a))
-              : [createAgendaRow()]
+              : blankAgenda
           );
           setDraftRestored(true);
         } else {
-          setTitle('');
-          setMaxSeats('120');
-          setTargetAudience('');
-          setStartTimeInput('');
-          setEndTimeInput('');
-          setDeadlineInput('');
-          setCustomLocationName('');
-          setDescription('');
-          setBannerUrl('');
-          setAttendanceMode('kiosk_qr');
-          setHasMidcheck(false);
-          setAgenda([createAgendaRow()]);
+          setTitle(baseCreateState.title);
+          setMaxSeats(baseCreateState.maxSeats);
+          setTargetAudience(baseCreateState.targetAudience);
+          setStartTimeInput(baseCreateState.startTimeInput);
+          setEndTimeInput(baseCreateState.endTimeInput);
+          setDeadlineInput(baseCreateState.deadlineInput);
+          setCustomLocationName(baseCreateState.customLocationName);
+          setDescription(baseCreateState.description);
+          setBannerUrl(baseCreateState.bannerUrl);
+          setAttendanceMode(baseCreateState.attendanceMode);
+          setHasMidcheck(baseCreateState.hasMidcheck);
+          setAgenda(blankAgenda);
           setCategoryId(defaultCatId);
           setDrlPoints(defaultDrl);
           setLocationIdChoice(defaultLocId);
@@ -294,12 +356,7 @@ export default function EventCreatePage() {
         }
         setShowMapPicker(false);
         setFormErrors([]);
-        initialSnapshotRef.current = JSON.stringify({
-          title: '',
-          description: '',
-          startTimeInput: '',
-          endTimeInput: '',
-        });
+        initialSnapshotRef.current = serializeEventFormSnapshot(baseCreateState);
       }
     } catch (err) {
       if (isAbortError(err) || reqSeqRef.current !== reqId) return;
@@ -321,50 +378,7 @@ export default function EventCreatePage() {
     [isLockedEvent, lockedFields]
   );
 
-  // Auto-save draft to sessionStorage & beforeunload warning when form is dirty
-  const isDirty =
-    !loadingInit &&
-    !isLockedEvent &&
-    JSON.stringify({ title, description, startTimeInput, endTimeInput }) !== initialSnapshotRef.current;
-
-  useEffect(() => {
-    if (loadingInit || isLockedEvent) return;
-    if (!title.trim() && !description.trim() && !startTimeInput && !endTimeInput) return;
-    try {
-      sessionStorage.setItem(
-        draftKey,
-        JSON.stringify({
-          title,
-          categoryId,
-          drlPoints,
-          maxSeats,
-          targetAudience,
-          startTimeInput,
-          endTimeInput,
-          deadlineInput,
-          locationIdChoice,
-          customLocationName,
-          lat,
-          lng,
-          radius,
-          attendanceMode,
-          hasMidcheck,
-          description,
-          bannerUrl,
-          agenda: agenda.map(({ time_slot, title: t, description: d }) => ({
-            time_slot,
-            title: t,
-            description: d,
-          })),
-        })
-      );
-    } catch {
-      // ignore storage errors
-    }
-  }, [
-    loadingInit,
-    isLockedEvent,
-    draftKey,
+  const currentSnapshot = serializeEventFormSnapshot({
     title,
     categoryId,
     drlPoints,
@@ -383,7 +397,23 @@ export default function EventCreatePage() {
     description,
     bannerUrl,
     agenda,
-  ]);
+  });
+
+  // Auto-save draft to sessionStorage ONLY when form is dirty (never overwrite server data just by opening Edit)
+  const isDirty =
+    !loadingInit &&
+    !isLockedEvent &&
+    Boolean(initialSnapshotRef.current) &&
+    currentSnapshot !== initialSnapshotRef.current;
+
+  useEffect(() => {
+    if (loadingInit || isLockedEvent || !isDirty) return;
+    try {
+      sessionStorage.setItem(draftKey, currentSnapshot);
+    } catch {
+      // ignore storage errors
+    }
+  }, [loadingInit, isLockedEvent, isDirty, draftKey, currentSnapshot]);
 
   useEffect(() => {
     if (!isDirty) return undefined;
@@ -473,6 +503,9 @@ export default function EventCreatePage() {
     }
 
     const errors = [];
+    if (categories.length === 0) {
+      errors.push('Hệ thống chưa có danh mục sự kiện nào đang hoạt động. Vui lòng liên hệ Quản trị viên cấu hình danh mục trước.');
+    }
     if (!title.trim()) {
       errors.push('Vui lòng nhập tên sự kiện.');
     }
@@ -486,6 +519,17 @@ export default function EventCreatePage() {
       endDate = new Date(normalizeVietnamIso(`${endTimeInput}:00`));
       if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || endDate <= startDate) {
         errors.push('Thời gian kết thúc phải sau thời gian bắt đầu.');
+      } else {
+        const durMin = (endDate.getTime() - startDate.getTime()) / 60000;
+        const minDur = hasMidcheck ? 30 : 15;
+        if (durMin < minDur) {
+          errors.push(`Thời lượng sự kiện phải tối thiểu ${minDur} phút.`);
+        } else if (durMin > 72 * 60) {
+          errors.push('Thời lượng sự kiện không được vượt quá 72 giờ (3 ngày).');
+        }
+        if (!isEditMode && endDate.getTime() <= Date.now()) {
+          errors.push('Không thể tạo mới sự kiện đã kết thúc trong quá khứ.');
+        }
       }
     }
     if (deadlineInput && startDate && !Number.isNaN(startDate.getTime())) {
@@ -616,16 +660,75 @@ export default function EventCreatePage() {
     );
   }
 
+  const handleBackToEvents = async (e) => {
+    if (!isDirty) return;
+    e.preventDefault();
+    const ok = await confirm({
+      title: 'Rời khỏi biểu mẫu sự kiện?',
+      message: 'Bạn có thay đổi chưa lưu. Bản nháp đã được lưu tạm trong phiên hiện tại — bạn có muốn quay lại danh sách sự kiện?',
+      confirmText: 'Quay lại danh sách',
+      cancelText: 'Ở lại chỉnh sửa',
+    });
+    if (ok) {
+      navigate('/btc/events');
+    }
+  };
+
+  const liveTimeSummary = (() => {
+    if (!startTimeInput || !endTimeInput) return null;
+    const s = new Date(normalizeVietnamIso(`${startTimeInput}:00`));
+    const e = new Date(normalizeVietnamIso(`${endTimeInput}:00`));
+    if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) return null;
+    const durMin = Math.round((e.getTime() - s.getTime()) / 60000);
+    const warnings = [];
+    if (durMin > 12 * 60 && durMin <= 72 * 60) {
+      warnings.push(`Sự kiện kéo dài ${(durMin / 60).toFixed(1)} giờ (> 12 giờ) — hãy kiểm tra kỹ ngày kết thúc.`);
+    }
+    if (!isEditMode && s.getTime() < Date.now() && e.getTime() > Date.now()) {
+      warnings.push('Giờ bắt đầu nằm trong quá khứ — sự kiện sẽ chuyển sang "Đang diễn ra" ngay khi công khai.');
+    }
+    return {
+      text: `${formatDatetimeLocalVN(startTimeInput)} → ${formatDatetimeLocalVN(endTimeInput)}`,
+      durMin,
+      warnings,
+    };
+  })();
+
   return (
     <div style={{ maxWidth: 920 }}>
       <div style={{ marginBottom: 16 }}>
-        <Link to="/btc/events" className="action-link" style={{ fontSize: 13 }}>
+        <Link
+          to="/btc/events"
+          className="action-link"
+          style={{ fontSize: 13 }}
+          onClick={handleBackToEvents}
+        >
           ← Quay lại danh sách sự kiện
         </Link>
         <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', marginTop: 8, marginBottom: 0 }}>
           {isEditMode ? 'Chỉnh sửa sự kiện' : 'Tạo sự kiện mới'}
         </h1>
       </div>
+
+      {categories.length === 0 && (
+        <div
+          className="notice"
+          role="alert"
+          style={{
+            marginBottom: 18,
+            borderColor: '#FECACA',
+            background: 'var(--color-error-bg)',
+          }}
+        >
+          <div className="notice-title" style={{ color: 'var(--color-error)' }}>
+            Chưa có danh mục sự kiện khả dụng
+          </div>
+          <p style={{ margin: 0 }}>
+            Hệ thống hiện chưa có danh mục sự kiện nào đang hoạt động. Vui lòng liên hệ Quản trị viên tạo ít nhất 1 danh
+            mục trong mục Hệ thống trước khi tạo sự kiện mới.
+          </p>
+        </div>
+      )}
 
       {isEditMode && editId && (
         <BtcEventContextBar
@@ -924,6 +1027,40 @@ export default function EventCreatePage() {
                 />
               </div>
             </div>
+
+            {liveTimeSummary && (
+              <div
+                style={{
+                  marginTop: -6,
+                  marginBottom: 16,
+                  padding: '8px 12px',
+                  borderRadius: 8,
+                  background: liveTimeSummary.warnings.length > 0 ? 'var(--color-warning-bg)' : 'var(--color-bg-subtle, #F8FAFC)',
+                  border: `1px solid ${liveTimeSummary.warnings.length > 0 ? '#FDE68A' : 'var(--color-border)'}`,
+                  fontSize: 12.5,
+                  color: 'var(--color-text-secondary)',
+                }}
+              >
+                <div>
+                  <strong>Lịch diễn ra (VN):</strong> {liveTimeSummary.text}
+                  {liveTimeSummary.durMin > 0 && (
+                    <span>
+                      {' '}
+                      (
+                      {liveTimeSummary.durMin >= 60
+                        ? `${Math.floor(liveTimeSummary.durMin / 60)} giờ ${liveTimeSummary.durMin % 60 ? `${liveTimeSummary.durMin % 60} phút` : ''}`.trim()
+                        : `${liveTimeSummary.durMin} phút`}
+                      )
+                    </span>
+                  )}
+                </div>
+                {liveTimeSummary.warnings.map((w) => (
+                  <div key={w} style={{ color: 'var(--color-warning)', fontWeight: 600, marginTop: 4 }}>
+                    {w}
+                  </div>
+                ))}
+              </div>
+            )}
 
             <div className="form-group">
               <label className="form-label">Ảnh bìa sự kiện (Tùy chọn, JPG/PNG/WEBP ≤ 5MB)</label>

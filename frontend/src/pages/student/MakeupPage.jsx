@@ -2,8 +2,8 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { KMA_CONFIG, KmaTimeRules } from '../../core/config.js';
 import { KmaApi } from '../../core/api.js';
-import { formatDateTimeVN } from '../../core/dataStore.js';
-import { phaseLabelVN } from '../../core/listUtils.js';
+import { formatDateTimeVN, formatEventTimeRange } from '../../core/dataStore.js';
+import { phaseLabelVN, findConflictingPeerEvent } from '../../core/listUtils.js';
 import { useClientPagination } from '../../hooks/useClientPagination.js';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
@@ -35,6 +35,63 @@ function clearMakeupDraft() {
   } catch {
     // ignore storage errors
   }
+}
+
+async function compressEvidenceImage(file, maxDim = 1600, quality = 0.85) {
+  if (!file || typeof document === 'undefined' || typeof window === 'undefined' || typeof window.Image === 'undefined') {
+    return file;
+  }
+  // Skip small files (< 350 KB) to keep processing instantaneous
+  if (file.size <= 350 * 1024) return file;
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new window.Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) {
+          URL.revokeObjectURL(objectUrl);
+          resolve(file);
+          return;
+        }
+        const scale = Math.min(1, maxDim / Math.max(w, h));
+        const targetW = Math.max(1, Math.round(w * scale));
+        const targetH = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(objectUrl);
+          resolve(file);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+        canvas.toBlob(
+          (blob) => {
+            URL.revokeObjectURL(objectUrl);
+            if (!blob || blob.size >= file.size) {
+              resolve(file);
+              return;
+            }
+            const baseName = String(file.name || 'evidence').replace(/\.[^.]+$/, '');
+            resolve(new window.File([blob], `${baseName}.jpg`, { type: 'image/jpeg' }));
+          },
+          'image/jpeg',
+          quality
+        );
+      } catch {
+        URL.revokeObjectURL(objectUrl);
+        resolve(file);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(file);
+    };
+    img.src = objectUrl;
+  });
 }
 
 function mapMakeupRow(r) {
@@ -96,10 +153,24 @@ export default function MakeupPage() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [serverOffsetMs, setServerOffsetMs] = useState(0);
+  const [submitNetworkUncertain, setSubmitNetworkUncertain] = useState(false);
   const [modalDetail, setModalDetail] = useState(null);
+  const lastSyncedSearchRef = useRef(searchParams.toString());
 
   useEffect(() => {
-    const next = new URLSearchParams(searchParams);
+    const current = searchParams.toString();
+    if (current === lastSyncedSearchRef.current) return;
+    lastSyncedSearchRef.current = current;
+    setActiveTab(searchParams.get('tab') === 'history' ? 'history' : 'new');
+    setHistoryStatus(searchParams.get('status') || 'all');
+    setHistorySearch(searchParams.get('q') || '');
+    setHistoryMonth(searchParams.get('month') || '');
+    setHistoryYear(searchParams.get('year') || '');
+  }, [searchParams]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(lastSyncedSearchRef.current);
     if (activeTab === 'history') next.set('tab', 'history');
     else next.delete('tab');
     if (historyStatus && historyStatus !== 'all') next.set('status', historyStatus);
@@ -110,10 +181,12 @@ export default function MakeupPage() {
     else next.delete('month');
     if (historyYear) next.set('year', historyYear);
     else next.delete('year');
-    if (next.toString() !== searchParams.toString()) {
+    const nextStr = next.toString();
+    if (nextStr !== lastSyncedSearchRef.current) {
+      lastSyncedSearchRef.current = nextStr;
       setSearchParams(next, { replace: true });
     }
-  }, [activeTab, historyStatus, historySearch, historyMonth, historyYear, searchParams, setSearchParams]);
+  }, [activeTab, historyStatus, historySearch, historyMonth, historyYear, setSearchParams]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -148,6 +221,12 @@ export default function MakeupPage() {
         rawCheckoutAfter >= 0
           ? rawCheckoutAfter
           : KMA_CONFIG.TIME_WINDOWS.CHECKOUT_AFTER_END_MIN;
+      let nextOffset = 0;
+      const rawServerMs = Number(cfgRes?.server_time_ms);
+      if (Number.isFinite(rawServerMs) && rawServerMs > 0) {
+        nextOffset = rawServerMs - Date.now();
+      }
+      setServerOffsetMs(nextOffset);
       setAllowedHours(hours);
       setCheckoutWindowAfter(checkoutAfter);
       setEvents(evList);
@@ -156,8 +235,9 @@ export default function MakeupPage() {
       }
 
       if (selectableEvents.length > 0) {
+        const syncedNow = Date.now() + nextOffset;
         const eligible = selectableEvents.find(
-          (ev) => KmaTimeRules.evaluateMakeupWindow(ev, Date.now(), hours, checkoutAfter).allowed
+          (ev) => KmaTimeRules.evaluateMakeupWindow(ev, syncedNow, hours, checkoutAfter).allowed
         );
         setSelectedEventId((prev) =>
           prev && selectableEvents.some((e) => e.id === prev)
@@ -256,13 +336,17 @@ export default function MakeupPage() {
   const completedCount = events.length - eligibleEvents.length;
   const selectedEv = eligibleEvents.find((e) => e.id === selectedEventId) || eligibleEvents[0] || null;
   const isSelectedEventCompleted = Boolean(selectedEv && completedEventIds.has(selectedEv.id));
+  const selectedConflictEv = useMemo(() => {
+    if (!selectedEv) return null;
+    return findConflictingPeerEvent(selectedEv, events);
+  }, [selectedEv, events]);
   useEffect(() => {
     if (selectedEv && !selectedEv.midcheck_enabled && checkType === 'MIDCHECK') {
       setCheckType('CHECKIN');
     }
   }, [selectedEv, checkType]);
   const makeupWindow = selectedEv
-    ? KmaTimeRules.evaluateMakeupWindow(selectedEv, nowMs, allowedHours, checkoutWindowAfter)
+    ? KmaTimeRules.evaluateMakeupWindow(selectedEv, nowMs + serverOffsetMs, allowedHours, checkoutWindowAfter)
     : {
         allowed: false,
         message:
@@ -298,29 +382,31 @@ export default function MakeupPage() {
   const dropzoneDisabled =
     !makeupWindow.allowed || isSelectedEventCompleted || Boolean(existingMakeupRequest) || submitting || files.length >= 3;
 
-  const handleFileChange = (e) => {
+  const handleFileChange = async (e) => {
     if (!makeupWindow.allowed || Boolean(existingMakeupRequest) || submitting || filesRef.current.length >= 3) {
       e.target.value = '';
       return;
     }
     const picked = Array.from(e.target.files || []);
+    e.target.value = '';
     if (!picked.length) return;
 
     const validItems = [];
-    for (const file of picked) {
-      if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
-        toast.error(`Tệp "${file.name}" không đúng định dạng ảnh (JPG/PNG/WEBP).`);
+    for (const rawFile of picked) {
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(rawFile.type)) {
+        toast.error(`Tệp "${rawFile.name}" không đúng định dạng ảnh (JPG/PNG/WEBP).`);
         continue;
       }
-      if (file.size > 5 * 1024 * 1024) {
-        toast.error(`Ảnh "${file.name}" vượt quá giới hạn 5MB.`);
+      const compressed = await compressEvidenceImage(rawFile);
+      if (compressed.size > 5 * 1024 * 1024) {
+        toast.error(`Ảnh "${rawFile.name}" vượt quá giới hạn 5MB kể cả sau khi nén.`);
         continue;
       }
       validItems.push({
-        file,
-        name: file.name,
-        size: file.size,
-        previewUrl: URL.createObjectURL(file),
+        file: compressed,
+        name: compressed.name,
+        size: compressed.size,
+        previewUrl: URL.createObjectURL(compressed),
       });
     }
 
@@ -335,7 +421,6 @@ export default function MakeupPage() {
       combined.slice(3).forEach((item) => URL.revokeObjectURL(item.previewUrl));
       return kept;
     });
-    e.target.value = '';
   };
 
   const removeFile = (idx) => {
@@ -383,6 +468,7 @@ export default function MakeupPage() {
     }
 
     setSubmitting(true);
+    setSubmitNetworkUncertain(false);
     try {
       const formData = new FormData();
       formData.append('event_id', selectedEv.id);
@@ -403,6 +489,14 @@ export default function MakeupPage() {
       await loadData();
       refreshNotifications();
     } catch (err) {
+      const isUncertainNet = Boolean(
+        err?.isTimeout ||
+          err?.isNetworkError ||
+          err?.isOffline ||
+          !('status' in (err || {})) ||
+          (Number(err?.status) >= 500 && Number(err?.status) <= 526)
+      );
+      setSubmitNetworkUncertain(isUncertainNet);
       const msg = err.message || 'Không thể gửi đơn điểm danh bù.';
       setFormErrors([msg]);
       toast.error(msg);
@@ -491,6 +585,22 @@ export default function MakeupPage() {
                     ))}
                   </ul>
                 )}
+                {submitNetworkUncertain && (
+                  <div style={{ marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      onClick={async () => {
+                        setSubmitNetworkUncertain(false);
+                        setFormErrors([]);
+                        setActiveTab('history');
+                        await loadData();
+                      }}
+                    >
+                      Kiểm tra danh sách đơn đã gửi
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -576,6 +686,18 @@ export default function MakeupPage() {
                 </div>
                 <p>{makeupWindow.message}</p>
               </div>
+
+              {selectedConflictEv && (
+                <div className="notice notice-warning" role="alert" style={{ marginBottom: 18 }}>
+                  <div className="notice-title">Lưu ý trùng khung giờ sự kiện</div>
+                  <p style={{ margin: 0 }}>
+                    Sự kiện đang chọn bị trùng khung giờ với &ldquo;<strong>{selectedConflictEv.title}</strong>&rdquo; (
+                    {formatEventTimeRange(selectedConflictEv.start_time, selectedConflictEv.end_time)}). Hệ thống chỉ
+                    ghi nhận điểm danh / đơn điểm danh bù cho tối đa 1 sự kiện trong cùng khung giờ — nếu bạn đã điểm
+                    danh hoặc gửi đơn ở sự kiện kia, đơn này sẽ không được chấp nhận.
+                  </p>
+                </div>
+              )}
 
               {existingMakeupRequest && (
                 <div

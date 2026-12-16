@@ -262,8 +262,25 @@ export default function UsersPage() {
     }
   }, [loading, setPage]);
 
+  const lastSyncedSearchRef = useRef(searchParams.toString());
+
   useEffect(() => {
-    const next = new URLSearchParams(searchParams);
+    const current = searchParams.toString();
+    if (current === lastSyncedSearchRef.current) return;
+    lastSyncedSearchRef.current = current;
+    setRoleFilter(searchParams.get('role') || 'all');
+    setSearchTerm(searchParams.get('q') || '');
+    setStatusFilter(searchParams.get('status') || 'all');
+    setFaceFilter(searchParams.get('face') || 'all');
+    setCohortFilter(searchParams.get('cohort') || 'all');
+    setClassFilter(searchParams.get('class') || 'all');
+    setFacultyFilter(searchParams.get('faculty') || 'all');
+    setSortBy(searchParams.get('sort') || 'default');
+    setPage(Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1));
+  }, [searchParams, setPage]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(lastSyncedSearchRef.current);
     if (roleFilter !== 'all') next.set('role', roleFilter);
     else next.delete('role');
     if (searchTerm.trim()) next.set('q', searchTerm.trim());
@@ -284,7 +301,9 @@ export default function UsersPage() {
       if (page > 1) next.set('page', String(page));
       else next.delete('page');
     }
-    if (next.toString() !== searchParams.toString()) {
+    const nextStr = next.toString();
+    if (nextStr !== lastSyncedSearchRef.current) {
+      lastSyncedSearchRef.current = nextStr;
       setSearchParams(next, { replace: true });
     }
   }, [
@@ -297,7 +316,6 @@ export default function UsersPage() {
     facultyFilter,
     sortBy,
     page,
-    searchParams,
     setSearchParams,
   ]);
 
@@ -344,9 +362,9 @@ export default function UsersPage() {
     if (!ok) return;
 
     setBulkBusy(true);
+    let totalSucceeded = 0;
+    let totalSkipped = 0;
     try {
-      let totalSucceeded = 0;
-      let totalSkipped = 0;
       const CHUNK = 500;
       for (let i = 0; i < ids.length; i += CHUNK) {
         const chunkIds = ids.slice(i, i + CHUNK);
@@ -371,6 +389,9 @@ export default function UsersPage() {
         toast.warning(`Không có tài khoản nào được ${actionMeta.verb} (bỏ qua ${totalSkipped}).`);
       }
     } catch (err) {
+      if (totalSucceeded > 0) {
+        await loadUsersFromBackend();
+      }
       toast.error(err.message || `Không thể thực hiện thao tác ${actionMeta.verb} hàng loạt.`);
     } finally {
       setBulkBusy(false);

@@ -38,6 +38,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:?Set strong 32+ char JWT_SECRET in .env}
       CORS_ORIGINS: ${CORS_ORIGINS:-https://kmahub.example.edu.vn}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-172.30.99.0/24,127.0.0.1}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
+      TRUST_CF_CONNECTING_IP: ${TRUST_CF_CONNECTING_IP:-false}
       ALLOW_DEMO_FACE_AUTO_PASS: "false"
       BLOCK_DESKTOP_ATTENDANCE: ${BLOCK_DESKTOP_ATTENDANCE:-false}
     volumes:

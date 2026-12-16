@@ -150,6 +150,16 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
     }
   }, [open]);
 
+  useEffect(() => {
+    if (!bulkUploading || typeof window === 'undefined') return undefined;
+    const handleBeforeUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [bulkUploading]);
+
   const handleClose = () => {
     if (bulkUploading) return;
     onClose?.();

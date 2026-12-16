@@ -812,40 +812,29 @@ def bulk_delete_student_face_profiles(
     )
 
 
-@router.post("/faces/{user_id}", response_model=StudentFaceProfileResponse)
-async def upsert_student_face_profile(
-    user_id: str,
-    face_image: UploadFile = File(...),
-    current_user: User = Depends(require_role(["admin"])),
-    db: Session = Depends(get_db),
-):
-    """
-    Admin adds or replaces the single (1:1) verification face photo for a student.
-    Rejects photos where ONNX AI detects no clear face so working 512-D embeddings
-    are never wiped, and rolls back + cleans up disk file cleanly on any failure.
-    """
-    actor_id = current_user.id
-    student = db.query(User).filter(User.id == user_id).first()
-    if not student:
-        raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản sinh viên.")
-    if student.role != "student":
-        raise HTTPException(status_code=400, detail="Chỉ gán ảnh khuôn mặt xác minh cho tài khoản Sinh viên.")
+def _check_student_exists_sync(user_id: str) -> None:
+    db = SessionLocal()
+    try:
+        student = db.query(User).filter(User.id == user_id).first()
+        if not student:
+            raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản sinh viên.")
+        if student.role != "student":
+            raise HTTPException(status_code=400, detail="Chỉ gán ảnh khuôn mặt xác minh cho tài khoản Sinh viên.")
+    finally:
+        db.close()
 
-    new_url, orig_name = await save_uploaded_image(face_image, "faces")
+
+def _upsert_student_face_profile_sync(
+    actor_id: str,
+    user_id: str,
+    new_url: str,
+    orig_name: str,
+    extracted_vec: Optional[List[float]],
+) -> tuple[StudentFaceProfileResponse, Optional[str]]:
+    db = SessionLocal()
     old_url: Optional[str] = None
     try:
         now = vn_now()
-        engine_status = get_ai_engine_status()
-        ai_ready = bool(engine_status.get("detector_ready") and engine_status.get("recognizer_ready"))
-        extracted_vec = await run_in_threadpool(extract_embedding_from_image_hook, new_url)
-        if ai_ready and extracted_vec is None:
-            raise HTTPException(
-                status_code=400,
-                detail="AI không phát hiện thấy đúng 1 khuôn mặt rõ nét trong ảnh. Vui lòng chọn ảnh chân dung chụp chính diện rõ mặt.",
-            )
-
-        # Refresh REPEATABLE READ snapshot after ONNX extraction so concurrent role changes/uploads are visible
-        db.rollback()
         actor = db.query(User).filter(User.id == actor_id).first()
         if not actor or not bool(actor.is_active):
             raise HTTPException(
@@ -912,38 +901,75 @@ async def upsert_student_face_profile(
         )
         db.commit()
         db.refresh(fp)
+        resp = StudentFaceProfileResponse(
+            user_id=student.id,
+            student_code=code,
+            username=student.username,
+            full_name=student.full_name,
+            email=student.email,
+            class_name=student.class_name,
+            cohort=student.cohort,
+            faculty=student.faculty,
+            is_active=bool(student.is_active),
+            has_face_profile=True,
+            image_url=fp.image_url,
+            file_name=fp.file_name,
+            updated_at=fp.updated_at,
+        )
+        return resp, old_url
     except IntegrityError:
         db.rollback()
-        delete_uploaded_file(new_url)
         raise HTTPException(
             status_code=409,
             detail="Xung đột dữ liệu khi cập nhật ảnh khuôn mặt (có thể đang được xử lý đồng thời). Vui lòng thử lại.",
         )
     except Exception:
         db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+@router.post("/faces/{user_id}", response_model=StudentFaceProfileResponse)
+async def upsert_student_face_profile(
+    user_id: str,
+    face_image: UploadFile = File(...),
+    current_user: User = Depends(require_role(["admin"])),
+):
+    """
+    Admin adds or replaces the single (1:1) verification face photo for a student.
+    Runs DB + ONNX extraction off the asyncio event loop (`run_in_threadpool`) so Kiosk QR never stalls.
+    """
+    actor_id = current_user.id
+    await run_in_threadpool(_check_student_exists_sync, user_id)
+
+    new_url, orig_name = await save_uploaded_image(face_image, "faces")
+    old_url: Optional[str] = None
+    try:
+        engine_status = get_ai_engine_status()
+        ai_ready = bool(engine_status.get("detector_ready") and engine_status.get("recognizer_ready"))
+        extracted_vec = await run_in_threadpool(extract_embedding_from_image_hook, new_url)
+        if ai_ready and extracted_vec is None:
+            raise HTTPException(
+                status_code=400,
+                detail="AI không phát hiện thấy đúng 1 khuôn mặt rõ nét trong ảnh. Vui lòng chọn ảnh chân dung chụp chính diện rõ mặt.",
+            )
+        resp, old_url = await run_in_threadpool(
+            _upsert_student_face_profile_sync,
+            actor_id,
+            user_id,
+            new_url,
+            orig_name,
+            extracted_vec,
+        )
+    except Exception:
         delete_uploaded_file(new_url)
         raise
 
-    invalidate_embedding_cache(student.id)
-
+    invalidate_embedding_cache(user_id)
     if old_url and old_url != new_url:
         delete_uploaded_file(old_url)
-
-    return StudentFaceProfileResponse(
-        user_id=student.id,
-        student_code=code,
-        username=student.username,
-        full_name=student.full_name,
-        email=student.email,
-        class_name=student.class_name,
-        cohort=student.cohort,
-        faculty=student.faculty,
-        is_active=bool(student.is_active),
-        has_face_profile=True,
-        image_url=fp.image_url,
-        file_name=fp.file_name,
-        updated_at=fp.updated_at,
-    )
+    return resp
 
 
 @router.delete("/faces/{user_id}", response_model=MessageResponse)

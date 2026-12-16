@@ -204,6 +204,8 @@ export default function ProtectedImage({
     return _blobUrlCache.get(`${src}|${thumbSize ?? ''}`) || '';
   });
   const [failed, setFailed] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const autoRetriedRef = useRef(false);
   const [isVisible, setIsVisible] = useState(() => {
     if (typeof window === 'undefined' || typeof window.IntersectionObserver !== 'function') {
       return true;
@@ -211,6 +213,20 @@ export default function ProtectedImage({
     return false;
   });
   const placeholderRef = useRef(null);
+
+  useEffect(() => {
+    autoRetriedRef.current = false;
+  }, [src, thumbSize]);
+
+  useEffect(() => {
+    if (!failed || typeof window === 'undefined') return undefined;
+    const handleOnline = () => {
+      setFailed(false);
+      setRetryNonce((n) => n + 1);
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [failed]);
 
   useEffect(() => {
     if (!src || !isProtectedMediaUrl(src)) return undefined;
@@ -268,20 +284,84 @@ export default function ProtectedImage({
     }
 
     let cancelled = false;
+    let retryTimer = null;
     getCachedProtectedUrl(src, thumbSize)
       .then((objectUrl) => {
         if (!cancelled) setResolvedUrl(objectUrl);
       })
-      .catch(() => {
-        if (!cancelled) setFailed(true);
+      .catch((err) => {
+        if (cancelled) return;
+        const isTerminal = err?.status === 403 || err?.status === 404;
+        if (!isTerminal && !autoRetriedRef.current) {
+          autoRetriedRef.current = true;
+          retryTimer = setTimeout(() => {
+            if (!cancelled) setRetryNonce((n) => n + 1);
+          }, 900);
+          return;
+        }
+        setFailed(true);
       });
 
     return () => {
       cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [src, thumbSize, isVisible]);
+  }, [src, thumbSize, isVisible, retryNonce]);
 
-  if (!src || failed) {
+  if (!src) {
+    return fallback;
+  }
+
+  if (failed) {
+    if (isProtected) {
+      return (
+        <span
+          role="button"
+          tabIndex={0}
+          title="Nhấn để tải lại ảnh"
+          onClick={(e) => {
+            e.stopPropagation();
+            setFailed(false);
+            setRetryNonce((n) => n + 1);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              e.stopPropagation();
+              setFailed(false);
+              setRetryNonce((n) => n + 1);
+            }
+          }}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            cursor: 'pointer',
+          }}
+        >
+          {fallback || (
+            <span
+              className={className}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                fontSize: 11.5,
+                color: 'var(--color-primary)',
+                textDecoration: 'underline',
+                padding: '4px 8px',
+                borderRadius: 6,
+                background: 'var(--color-bg-subtle, #F8FAFC)',
+                border: '1px dashed var(--color-border)',
+                ...style,
+              }}
+            >
+              Tải lại ảnh
+            </span>
+          )}
+        </span>
+      );
+    }
     return fallback;
   }
 

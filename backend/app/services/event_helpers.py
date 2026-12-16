@@ -258,6 +258,7 @@ def perform_event_deletion(
             ev_img_rows = (
                 db.query(MakeupEvidence.image_url)
                 .filter(MakeupEvidence.makeup_request_id.in_(mk_ids))
+                .with_for_update(read=True)
                 .all()
             )
             for (img_url,) in ev_img_rows:
@@ -271,10 +272,11 @@ def perform_event_deletion(
             EventRegistration.event_id == ev_id,
             EventRegistration.status == "registered",
         )
+        .with_for_update(read=True)
         .all()
     ]
 
-    # OPS-07: Prefer indexed Notification.event_id lookup, with exact-link fallback for legacy NULL rows
+    # OPS-07 / DB-03: Locking read avoids missing notifications committed after snapshot S0
     old_notif_ids = [
         r[0]
         for r in db.query(Notification.id)
@@ -293,6 +295,7 @@ def perform_event_deletion(
                 ),
             )
         )
+        .with_for_update()
         .all()
     ]
     if old_notif_ids:
@@ -303,31 +306,34 @@ def perform_event_deletion(
             Notification.id.in_(old_notif_ids)
         ).delete(synchronize_session=False)
 
+    # DB-01: Queue student/BTC/admin notifications for post-commit insertion (after Event(X) lock releases)
+    # so `fk_notif_user` shared locks on `users` NEVER deadlock AB-BA with User(X)->Event(X/S) flows!
+    pending_notifications: List[Dict[str, Any]] = []
     actor_role_label = "Quản trị viên" if actor.role == "admin" else "Ban Tổ Chức"
     for uid in registered_user_ids:
-        db.add(
-            Notification(
-                user_id=uid,
-                target_role="student",
-                title="Thông báo hủy sự kiện đã đăng ký",
-                content=f"Sự kiện \"{title}\" bạn đăng ký đã được {actor_role_label} gỡ bỏ khỏi hệ thống.{reason_suffix}",
-                type="warning",
-                link="/student/my-events",
-                created_at=now,
-            )
+        pending_notifications.append(
+            {
+                "user_id": uid,
+                "target_role": "student",
+                "title": "Thông báo hủy sự kiện đã đăng ký",
+                "content": f"Sự kiện \"{title}\" bạn đăng ký đã được {actor_role_label} gỡ bỏ khỏi hệ thống.{reason_suffix}",
+                "type": "warning",
+                "link": "/student/my-events",
+                "created_at": now,
+            }
         )
 
     if actor.role == "admin" and organizer_id:
-        db.add(
-            Notification(
-                user_id=organizer_id,
-                target_role="all",
-                title="Sự kiện đã bị Quản trị viên xóa",
-                content=f"Sự kiện \"{title}\" đã được Quản trị viên xóa khỏi hệ thống.{reason_suffix}",
-                type="danger",
-                link="/btc/events",
-                created_at=now,
-            )
+        pending_notifications.append(
+            {
+                "user_id": organizer_id,
+                "target_role": "all",
+                "title": "Sự kiện đã bị Quản trị viên xóa",
+                "content": f"Sự kiện \"{title}\" đã được Quản trị viên xóa khỏi hệ thống.{reason_suffix}",
+                "type": "danger",
+                "link": "/btc/events",
+                "created_at": now,
+            }
         )
     elif actor.role == "btc":
         active_admin_ids = [
@@ -337,19 +343,19 @@ def perform_event_deletion(
             .all()
         ]
         for admin_id in active_admin_ids:
-            db.add(
-                Notification(
-                    user_id=admin_id,
-                    target_role="admin",
-                    title="BTC đã xóa sự kiện",
-                    content=(
+            pending_notifications.append(
+                {
+                    "user_id": admin_id,
+                    "target_role": "admin",
+                    "title": "BTC đã xóa sự kiện",
+                    "content": (
                         f"BTC {actor.full_name} đã xóa sự kiện \"{title}\" "
                         f"(Mã SK: {ev_id} | {len(registered_user_ids)} SV đăng ký).{reason_suffix}"
                     ),
-                    type="warning",
-                    link="/admin/events",
-                    created_at=now,
-                )
+                    "type": "warning",
+                    "link": "/admin/events",
+                    "created_at": now,
+                }
             )
 
     db.query(AttendanceChallenge).filter(
@@ -382,11 +388,100 @@ def perform_event_deletion(
         "title": title,
         "banner_url": banner_url,
         "media_files_to_delete": media_files_to_delete,
+        "pending_notifications": pending_notifications,
         "attendance_deleted": attendance_deleted,
         "makeup_deleted": makeup_deleted,
         "forced": is_forced_delete,
         "notified_students": len(registered_user_ids),
     }
+
+
+def flush_post_commit_notifications(db: Session, notif_payloads: List[Dict[str, Any]]) -> None:
+    """
+    DB-01: Persists queued `Notification` payloads in a separate short transaction AFTER the
+    primary Event lock has been released, eliminating AB-BA InnoDB deadlocks on `fk_notif_user`.
+    """
+    if not notif_payloads:
+        return
+    try:
+        # Insert in deterministic user_id order and skip any user concurrently deleted
+        user_ids = sorted({p["user_id"] for p in notif_payloads if p.get("user_id")})
+        existing_uids = (
+            {row[0] for row in db.query(User.id).filter(User.id.in_(user_ids)).all()}
+            if user_ids
+            else set()
+        )
+        for p in sorted(notif_payloads, key=lambda item: str(item.get("user_id") or "")):
+            uid = p.get("user_id")
+            if uid and uid not in existing_uids:
+                continue
+            db.add(Notification(**p))
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
+def build_overlap_conflict_notifications(
+    db: Session,
+    ev: Event,
+    now,
+    *,
+    title: str = "Cảnh báo trùng lịch sự kiện sau khi đổi giờ",
+    reason_prefix: str = "vừa đổi lịch sang",
+) -> List[Dict[str, Any]]:
+    """Builds post-commit conflict notification dicts for registered students overlapping another active event."""
+    if not ev or ev.status == "cancelled" or ev.moderation_status == "locked" or not ev.start_time or not ev.end_time:
+        return []
+    registered_uids = [
+        row[0]
+        for row in db.query(EventRegistration.user_id)
+        .filter(
+            EventRegistration.event_id == ev.id,
+            EventRegistration.status == "registered",
+        )
+        .distinct()
+        .all()
+    ]
+    if not registered_uids:
+        return []
+    conflict_rows = (
+        db.query(EventRegistration.user_id, Event.title, Event.start_time, Event.id)
+        .join(Event, Event.id == EventRegistration.event_id)
+        .filter(
+            EventRegistration.user_id.in_(registered_uids),
+            EventRegistration.status == "registered",
+            Event.id != ev.id,
+            Event.status != "cancelled",
+            Event.moderation_status != "locked",
+            Event.start_time < ev.end_time,
+            Event.end_time > ev.start_time,
+        )
+        .order_by(Event.start_time.asc(), Event.id.asc())
+        .all()
+    )
+    first_conflict_by_user: Dict[str, str] = {}
+    for stu_uid, other_title, _, _ in conflict_rows:
+        if stu_uid not in first_conflict_by_user:
+            first_conflict_by_user[stu_uid] = other_title
+    range_str = format_overlap_time_range(ev)
+    return [
+        {
+            "user_id": stu_uid,
+            "event_id": ev.id,
+            "target_role": "student",
+            "title": title,
+            "content": (
+                f'Sự kiện "{ev.title}" {reason_prefix} {range_str}, '
+                f'bị trùng khung giờ với sự kiện "{other_title}" bạn đã đăng ký. '
+                "Hệ thống chỉ ghi nhận điểm danh & ĐRL cho tối đa 1 sự kiện trong khung giờ trùng — "
+                "vui lòng kiểm tra lại tại Sự kiện của tôi."
+            ),
+            "type": "warning",
+            "link": "/student/my-events",
+            "created_at": now,
+        }
+        for stu_uid, other_title in first_conflict_by_user.items()
+    ]
 
 
 def count_active_registrations(
@@ -508,16 +603,27 @@ def find_overlapping_participated_event(
     db: Session,
     user_id: str,
     target_event: Event,
+    *,
+    include_pending: bool = True,
 ) -> Optional[Event]:
     """
     Layer-2 schedule overlap guard: returns the earliest conflicting active Event (id != target_event.id)
     overlapping [target_event.start_time, target_event.end_time] in which `user_id` already has active participation:
-    - an Attendance row with validation_status in (VALID, MANUAL_APPROVED, PENDING_REVIEW) or is_valid=True, OR
-    - a MakeupRequest row with status in (APPROVED, PENDING_REVIEW).
+    - When `include_pending=True` (student submission): blocks on VALID/MANUAL_APPROVED/PENDING_REVIEW attendance
+      or APPROVED/PENDING_REVIEW makeup.
+    - When `include_pending=False` (BTC/Admin approval — BIZ-01): blocks ONLY on confirmed
+      VALID/MANUAL_APPROVED attendance or APPROVED makeup, preventing mutual cross-BTC approval deadlocks.
     REJECTED / INVALID rows, cancelled events, admin-locked events, and back-to-back events never block.
     """
     if not target_event or target_event.start_time is None or target_event.end_time is None:
         return None
+
+    att_statuses = (
+        ["VALID", "MANUAL_APPROVED", "PENDING_REVIEW"]
+        if include_pending
+        else ["VALID", "MANUAL_APPROVED"]
+    )
+    mk_statuses = ["APPROVED", "PENDING_REVIEW"] if include_pending else ["APPROVED"]
 
     att_exists = (
         db.query(Attendance.id)
@@ -525,7 +631,7 @@ def find_overlapping_participated_event(
             Attendance.event_id == Event.id,
             Attendance.user_id == user_id,
             or_(
-                Attendance.validation_status.in_(["VALID", "MANUAL_APPROVED", "PENDING_REVIEW"]),
+                Attendance.validation_status.in_(att_statuses),
                 Attendance.is_valid == True,  # noqa: E712
             ),
         )
@@ -536,7 +642,7 @@ def find_overlapping_participated_event(
         .filter(
             MakeupRequest.event_id == Event.id,
             MakeupRequest.user_id == user_id,
-            MakeupRequest.status.in_(["APPROVED", "PENDING_REVIEW"]),
+            MakeupRequest.status.in_(mk_statuses),
         )
         .exists()
     )

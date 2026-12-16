@@ -798,6 +798,11 @@ def _verify_phase3_commit(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
             )
+        if current_user.role != "student":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Chỉ tài khoản Sinh viên mới có thể thực hiện điểm danh.",
+            )
 
         fresh_ev = (
             db.query(Event)
@@ -962,15 +967,17 @@ def _verify_phase3_commit(
                 and face_valid_final
                 and liveness_passed_final
             )
-            # Reserve hard permanent INVALID strictly for deterministic fraud (exact SHA replay above)
-            # or unverified gps_only extreme far-distance (>2x radius without QR verification).
-            # Noisy signals (MiniFASNetV2 < 0.28, indoor GPS jump with qr_verified=True, low match,
-            # perceptual dHash similarity) route to PENDING_REVIEW with high-priority BTC warning!
-            is_hard_invalid = (not is_valid) and is_gps_only_far
+            # BIZ-03: Reserve hard permanent INVALID strictly for deterministic fraud (exact SHA replay above).
+            # For gps_only far-distance where real student passed Face AI & Liveness, route to PENDING_REVIEW
+            # with high-priority warning instead of permanently locking them out!
+            is_hard_invalid = (not is_valid) and is_gps_only_far and not (
+                face_valid_final and liveness_passed_final
+            )
 
             high_priority_warning = (not is_valid) and (not is_hard_invalid) and (
                 is_strong_spoof
                 or is_indoor_gps_jump
+                or is_gps_only_far
                 or is_phash_replay
                 or (
                     has_registered_profile
@@ -1364,17 +1371,32 @@ def get_my_attendance_summary(
     Prioritizes VALID/MANUAL_APPROVED records over REJECTED/INVALID rows, distinguishes
     pending makeup vs pending verification, and excludes cancelled/locked events from earned DRL.
     """
+    active_reg_event_ids = {
+        row[0]
+        for row in db.query(EventRegistration.event_id)
+        .filter(
+            EventRegistration.user_id == current_user.id,
+            EventRegistration.status == "registered",
+        )
+        .all()
+    }
     logs = (
         db.query(Attendance)
         .options(joinedload(Attendance.event))
-        .filter(Attendance.user_id == current_user.id)
+        .filter(
+            Attendance.user_id == current_user.id,
+            Attendance.event_id.in_(active_reg_event_ids) if active_reg_event_ids else False,
+        )
         .order_by(Attendance.checked_at.desc())
         .all()
     )
     makeups = (
         db.query(MakeupRequest)
         .options(joinedload(MakeupRequest.event))
-        .filter(MakeupRequest.user_id == current_user.id)
+        .filter(
+            MakeupRequest.user_id == current_user.id,
+            MakeupRequest.event_id.in_(active_reg_event_ids) if active_reg_event_ids else False,
+        )
         .order_by(MakeupRequest.submitted_at.desc())
         .all()
     )
@@ -1483,9 +1505,13 @@ def get_my_attendance_summary(
             or bool(co and co["validation_status"] == "PENDING_REVIEW")
         )
 
-        if drl_eval["is_completed"] or (ev_disqualified and all_required_done):
+        if ev_disqualified:
+            status_code = "blocked"
+            status_label = "Sự kiện bị khóa/hủy"
+            earned_drl = 0
+        elif drl_eval["is_completed"]:
             status_code = "valid"
-            status_label = "Hợp lệ (SK tạm khóa/hủy)" if ev_disqualified else "Hợp lệ"
+            status_label = "Hợp lệ"
             earned_drl = drl_eval["drl_earned"]
         elif has_pending_makeup:
             status_code = "pending"

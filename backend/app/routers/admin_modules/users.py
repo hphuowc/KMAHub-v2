@@ -130,6 +130,8 @@ def create_user(
         if payload.role in ("admin", "btc"):
             generated_staff_pw = effective_password
 
+    is_student_role = payload.role == "student"
+    effective_student_code = student_code_upper if is_student_role else None
     user = User(
         username=username_lower,
         email=email_lower,
@@ -137,10 +139,10 @@ def create_user(
         role=payload.role,
         full_name=full_name_clean,
         phone=payload.phone,
-        student_code=student_code_upper,
-        class_name=payload.class_name,
-        cohort=payload.cohort,
-        faculty=payload.faculty,
+        student_code=effective_student_code,
+        class_name=payload.class_name if is_student_role else None,
+        cohort=payload.cohort if is_student_role else None,
+        faculty=payload.faculty if is_student_role else None,
         birth_date=payload.birth_date,
         unit_code=payload.unit_code,
         management_scope=payload.management_scope,
@@ -182,6 +184,82 @@ def _normalize_bulk_role(raw_role: Optional[str]) -> str:
     if cleaned in ("admin", "quan tri vien", "quản trị viên"):
         return "admin"
     return ""
+
+
+def _release_upcoming_student_seats(db: Session, student_ids: Iterable[str], now_vn: datetime) -> None:
+    """
+    SYS-03: When locking student accounts, releases seats on upcoming-only events
+    (`start_time > now_vn` with zero attendance/makeup rows) while preserving all historical DRL records.
+    Follows global lock order: Event (ORDER BY id) -> EventRegistration -> Attendance -> MakeupRequest.
+    """
+    uid_list = sorted(set(student_ids))
+    if not uid_list:
+        return
+    affected_event_ids = sorted(
+        {
+            row[0]
+            for row in db.query(EventRegistration.event_id)
+            .join(Event, Event.id == EventRegistration.event_id)
+            .filter(
+                EventRegistration.user_id.in_(uid_list),
+                EventRegistration.status == "registered",
+                Event.start_time > now_vn,
+            )
+            .distinct()
+            .all()
+        }
+    )
+    if not affected_event_ids:
+        return
+
+    locked_events = _lock_affected_events(db, affected_event_ids)
+    event_by_id = {ev.id: ev for ev in locked_events}
+    active_regs = (
+        db.query(EventRegistration)
+        .filter(
+            EventRegistration.user_id.in_(uid_list),
+            EventRegistration.event_id.in_(affected_event_ids),
+            EventRegistration.status == "registered",
+        )
+        .order_by(EventRegistration.event_id, EventRegistration.id)
+        .with_for_update()
+        .all()
+    )
+    if not active_regs:
+        return
+
+    reg_eids = sorted({r.event_id for r in active_regs})
+    att_pairs = {
+        (row[0], row[1])
+        for row in db.query(Attendance.user_id, Attendance.event_id)
+        .filter(Attendance.user_id.in_(uid_list), Attendance.event_id.in_(reg_eids))
+        .with_for_update(read=True)
+        .all()
+    }
+    mk_pairs = {
+        (row[0], row[1])
+        for row in db.query(MakeupRequest.user_id, MakeupRequest.event_id)
+        .filter(MakeupRequest.user_id.in_(uid_list), MakeupRequest.event_id.in_(reg_eids))
+        .with_for_update(read=True)
+        .all()
+    }
+
+    touched_events: List[Event] = []
+    touched_ids: Set[str] = set()
+    for reg in active_regs:
+        ev = event_by_id.get(reg.event_id)
+        if not ev or ev.start_time <= now_vn:
+            continue
+        if (reg.user_id, reg.event_id) in att_pairs or (reg.user_id, reg.event_id) in mk_pairs:
+            continue
+        reg.status = "cancelled"
+        if ev.id not in touched_ids:
+            touched_ids.add(ev.id)
+            touched_events.append(ev)
+
+    if touched_events:
+        db.flush()
+        _sync_locked_events(db, touched_events)
 
 
 def _assert_locked_admin_actor(actor: Optional[User]) -> User:
@@ -530,6 +608,24 @@ def _execute_bulk_import_users_sync(
             faculty_val = raw_faculty.strip() or ("An toàn thông tin" if role_val == "student" else None)
 
             if (
+                not re.match(r"^[a-zA-Z0-9._-]{3,50}$", username_lower)
+                or not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email_lower)
+            ):
+                error_count += 1
+                items.append(
+                    BulkUserItemResult(
+                        row_number=row_num,
+                        student_code=display_code[:20],
+                        full_name=name_val[:100],
+                        email=email_lower[:100],
+                        role=role_val,
+                        status="error",
+                        message="Tên đăng nhập hoặc Email sai định dạng (username 3–50 ký tự [a-zA-Z0-9._-], email hợp lệ).",
+                    )
+                )
+                continue
+
+            if (
                 len(username_lower) > 50
                 or len(email_lower) > 100
                 or len(name_val) > 100
@@ -668,12 +764,15 @@ def _execute_bulk_import_users_sync(
         else:
             db.rollback()
 
+        # Prioritize error & skipped rows first so large imports never hide failures beyond items[:200]
+        status_rank = {"error": 0, "skipped": 1, "created": 2}
+        sorted_items = sorted(items, key=lambda item: (status_rank.get(item.status, 3), item.row_number))
         return BulkUserImportResponse(
             total_rows=len(parsed_rows),
             created_count=created_count,
             skipped_count=skipped_count,
             error_count=error_count,
-            items=items[:200],
+            items=sorted_items[:200],
             created_credentials=created_credentials,
         )
     except Exception:
@@ -859,6 +958,18 @@ def bulk_action_users(
             user.is_active = True
             succeeded_ids.append(user.id)
 
+    if payload.action == "lock" and succeeded_ids:
+        now_utc_lock = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.query(RefreshToken).filter(
+            RefreshToken.user_id.in_(succeeded_ids),
+            RefreshToken.revoked_at.is_(None),
+        ).update({RefreshToken.revoked_at: now_utc_lock}, synchronize_session=False)
+        locked_student_ids = [
+            uid for uid in succeeded_ids if uid in users_map and users_map[uid].role == "student"
+        ]
+        if locked_student_ids:
+            _release_upcoming_student_seats(db, locked_student_ids, vn_now())
+
     if payload.action == "delete" and deletable_users:
         deletable_ids = [u.id for u in deletable_users]
         # Query affected events non-locking, then acquire Event (ORDER BY id) FOR UPDATE
@@ -1042,6 +1153,8 @@ def update_user(
         revoke_sessions = True
     if update_data.get("is_active") is False and user.is_active:
         revoke_sessions = True
+        if user.role == "student" and update_data.get("role", user.role) == "student":
+            _release_upcoming_student_seats(db, [user.id], vn_now())
     if "role" in update_data and update_data["role"] != user.role:
         new_role = update_data["role"]
         # Prevent demoting BTC/Admin to student while they still own events
@@ -1120,6 +1233,23 @@ def update_user(
                         if touched_events:
                             db.flush()
                             _sync_locked_events(db, touched_events)
+
+                # Close any pending attendance rows so BTC queues never retain face-less items after role change
+                pending_atts = (
+                    db.query(Attendance)
+                    .filter(
+                        Attendance.user_id == user.id,
+                        Attendance.validation_status == "PENDING_REVIEW",
+                    )
+                    .with_for_update()
+                    .all()
+                )
+                for att in pending_atts:
+                    att.validation_status = "REJECTED"
+                    att.is_valid = False
+                    att.reviewer_id = current_user.id
+                    att.reviewed_at = now_vn
+                    att.review_note = "Tự động đóng do tài khoản đã chuyển đổi vai trò."
 
                 # Close any pending makeup requests so BTC queues never retain orphaned requests
                 pending_makeups = (

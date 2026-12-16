@@ -47,6 +47,7 @@ export default function HomePage() {
   const [categories, setCategories] = useState([]);
   const [homeBannerUrl, setHomeBannerUrl] = useState('');
   const [homeBannerMode, setHomeBannerMode] = useState('overlay');
+  const [homeBannerFailed, setHomeBannerFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [busyEventIds, setBusyEventIds] = useState(() => new Set());
@@ -56,19 +57,32 @@ export default function HomePage() {
     return ['all', 'ongoing', 'upcoming', 'ended'].includes(raw) ? raw : 'all';
   });
   const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
+  const lastSyncedSearchRef = useRef(searchParams.toString());
 
   useEffect(() => {
-    const next = new URLSearchParams(searchParams);
+    const current = searchParams.toString();
+    if (current === lastSyncedSearchRef.current) return;
+    lastSyncedSearchRef.current = current;
+    setActiveCategory(searchParams.get('cat') || 'all');
+    const raw = searchParams.get('status') || 'all';
+    setStatusFilter(['all', 'ongoing', 'upcoming', 'ended'].includes(raw) ? raw : 'all');
+    setSearchTerm(searchParams.get('q') || '');
+  }, [searchParams]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(lastSyncedSearchRef.current);
     if (activeCategory !== 'all') next.set('cat', activeCategory);
     else next.delete('cat');
     if (statusFilter !== 'all') next.set('status', statusFilter);
     else next.delete('status');
     if (searchTerm.trim()) next.set('q', searchTerm.trim());
     else next.delete('q');
-    if (next.toString() !== searchParams.toString()) {
+    const nextStr = next.toString();
+    if (nextStr !== lastSyncedSearchRef.current) {
+      lastSyncedSearchRef.current = nextStr;
       setSearchParams(next, { replace: true });
     }
-  }, [activeCategory, statusFilter, searchTerm, searchParams, setSearchParams]);
+  }, [activeCategory, statusFilter, searchTerm, setSearchParams]);
   const deferredSearchTerm = useDeferredValue(searchTerm);
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_COUNT);
   const [modalEventTitle, setModalEventTitle] = useState('');
@@ -98,6 +112,7 @@ export default function HomePage() {
           }
           setHomeBannerUrl(catRes.home_banner_url || '');
           setHomeBannerMode(catRes.home_banner_mode || 'overlay');
+          setHomeBannerFailed(false);
         }
         setLoadError('');
       } catch (err) {
@@ -227,6 +242,9 @@ export default function HomePage() {
       refreshNotifications();
     } catch (err) {
       toast.error(err.message || 'Không thể đăng ký sự kiện.');
+      if (err?.status === 400 || err?.status === 409) {
+        loadData(true);
+      }
     } finally {
       setBusyEventIds((prev) => {
         const next = new Set(prev);
@@ -269,6 +287,9 @@ export default function HomePage() {
       broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể hủy đăng ký sự kiện.');
+      if (err?.status === 400 || err?.status === 409) {
+        loadData(true);
+      }
     } finally {
       setBusyEventIds((prev) => {
         const next = new Set(prev);
@@ -302,11 +323,15 @@ export default function HomePage() {
 
   return (
     <>
-      {safeHomeBanner && homeBannerMode === 'image_only' ? (
+      {safeHomeBanner && !homeBannerFailed && homeBannerMode === 'image_only' ? (
         <div className="student-hero student-hero-image-only">
-          <img src={safeHomeBanner} alt="Banner KMA Hub" />
+          <img
+            src={safeHomeBanner}
+            alt="Banner KMA Hub"
+            onError={() => setHomeBannerFailed(true)}
+          />
         </div>
-      ) : safeHomeBanner ? (
+      ) : safeHomeBanner && !homeBannerFailed ? (
         <div
           className="student-hero student-hero-with-image"
           style={{ backgroundImage: `url("${safeHomeBanner}")` }}
@@ -622,13 +647,32 @@ export default function HomePage() {
 
                     <div style={{ display: 'flex', gap: 6 }}>
                       {ev.status === 'ongoing' || (isManualPhaseActive(ev) && isRegistered) ? (
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() => handleStudentCheckin(ev)}
-                        >
-                          Điểm danh ngay
-                        </button>
+                        isRegistered ? (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => handleStudentCheckin(ev)}
+                          >
+                            Điểm danh ngay
+                          </button>
+                        ) : conflictEv ? (
+                          <button
+                            type="button"
+                            className="btn btn-outline btn-sm"
+                            disabled
+                            title={`Trùng giờ với "${conflictEv.title}".`}
+                          >
+                            Trùng lịch sự kiện
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-outline btn-sm"
+                            onClick={() => handleStudentCheckin(ev)}
+                          >
+                            Chưa đăng ký
+                          </button>
+                        )
                       ) : ev.status === 'ended' ? (
                         <span className="badge badge-neutral">Đã kết thúc</span>
                       ) : isRegistered ? (

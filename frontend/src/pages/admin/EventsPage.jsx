@@ -15,6 +15,12 @@ import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
 import LoadErrorState from '../../components/LoadErrorState.jsx';
 import EventStatusBadge from '../../components/EventStatusBadge.jsx';
 
+function normalizeConfirmTitle(val) {
+  return String(val || '')
+    .trim()
+    .replace(/\s+/g, ' ');
+}
+
 export default function EventsPage() {
   const { toast, confirm } = useFeedback();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -61,6 +67,14 @@ export default function EventsPage() {
   const [confirmTitleText, setConfirmTitleText] = useState('');
   const [reasonError, setReasonError] = useState('');
   const [reasonSubmitting, setReasonSubmitting] = useState(false);
+
+  const [btcOptions, setBtcOptions] = useState([]);
+  const [btcOptionsLoading, setBtcOptionsLoading] = useState(false);
+  const [transferModalEvent, setTransferModalEvent] = useState(null);
+  const [transferTargetId, setTransferTargetId] = useState('');
+  const [transferReason, setTransferReason] = useState('');
+  const [transferError, setTransferError] = useState('');
+  const [transferSubmitting, setTransferSubmitting] = useState(false);
 
   const loadEvents = useCallback(async (silent = false) => {
     const reqId = ++reqSeqRef.current;
@@ -134,6 +148,8 @@ export default function EventsPage() {
     getId: (ev) => ev.id,
   });
 
+  const lastSyncedSearchRef = useRef(searchParams.toString());
+
   useEffect(() => {
     if (!loading && !urlPageAppliedRef.current) {
       urlPageAppliedRef.current = true;
@@ -142,7 +158,20 @@ export default function EventsPage() {
   }, [loading, setPage]);
 
   useEffect(() => {
-    const next = new URLSearchParams(searchParams);
+    const current = searchParams.toString();
+    if (current === lastSyncedSearchRef.current) return;
+    lastSyncedSearchRef.current = current;
+    const rawStatus = searchParams.get('status') || 'all';
+    setStatusFilter(['all', 'upcoming', 'ongoing', 'ended'].includes(rawStatus) ? rawStatus : 'all');
+    const rawMod = searchParams.get('mod') || 'all';
+    setModFilter(['all', 'approved', 'locked'].includes(rawMod) ? rawMod : 'all');
+    setSearchTerm(searchParams.get('q') || '');
+    const urlPage = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1);
+    setPage(urlPage);
+  }, [searchParams, setPage]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(lastSyncedSearchRef.current);
     if (statusFilter !== 'all') next.set('status', statusFilter);
     else next.delete('status');
     if (modFilter !== 'all') next.set('mod', modFilter);
@@ -153,10 +182,12 @@ export default function EventsPage() {
       if (page > 1) next.set('page', String(page));
       else next.delete('page');
     }
-    if (next.toString() !== searchParams.toString()) {
+    const nextStr = next.toString();
+    if (nextStr !== lastSyncedSearchRef.current) {
+      lastSyncedSearchRef.current = nextStr;
       setSearchParams(next, { replace: true });
     }
-  }, [statusFilter, modFilter, searchTerm, page, searchParams, setSearchParams]);
+  }, [statusFilter, modFilter, searchTerm, page, setSearchParams]);
 
   const openReasonModal = (config) => {
     setReasonText('');
@@ -176,9 +207,9 @@ export default function EventsPage() {
   const executeBulkAction = async (action, ids, reason) => {
     const verb = action === 'delete' ? 'xóa' : action === 'lock' ? 'tạm khóa' : 'mở khóa';
     setBulkBusy(true);
+    let totalSucceeded = 0;
+    let totalSkipped = 0;
     try {
-      let totalSucceeded = 0;
-      let totalSkipped = 0;
       const CHUNK = 500;
       for (let i = 0; i < ids.length; i += CHUNK) {
         const chunkIds = ids.slice(i, i + CHUNK);
@@ -196,20 +227,96 @@ export default function EventsPage() {
       broadcastEventsChanged();
 
       if (totalSucceeded > 0 && totalSkipped > 0) {
+        const forceHint =
+          action === 'delete'
+            ? ' Sự kiện đã phát sinh điểm danh cần xóa cưỡng bức riêng từng sự kiện.'
+            : '';
         toast.warning(
-          `Đã ${verb} thành công ${totalSucceeded} sự kiện (bỏ qua ${totalSkipped} sự kiện).`
+          `Đã ${verb} thành công ${totalSucceeded} sự kiện (bỏ qua ${totalSkipped} sự kiện).${forceHint}`
         );
       } else if (totalSucceeded > 0) {
         toast.success(`Đã ${verb} thành công ${totalSucceeded} sự kiện.`);
       } else {
-        toast.warning(`Không có sự kiện nào được ${verb} (bỏ qua ${totalSkipped}).`);
+        const forceHint =
+          action === 'delete'
+            ? ' Các sự kiện đã phát sinh điểm danh chỉ có thể xóa cưỡng bức từng sự kiện.'
+            : '';
+        toast.warning(`Không có sự kiện nào được ${verb} (bỏ qua ${totalSkipped}).${forceHint}`);
       }
       return true;
     } catch (err) {
+      if (totalSucceeded > 0) {
+        await loadEvents(true);
+        broadcastEventsChanged();
+      }
       toast.error(err.message || `Không thể thực hiện thao tác ${verb} hàng loạt.`);
       return false;
     } finally {
       setBulkBusy(false);
+    }
+  };
+
+  const openTransferModal = async (ev) => {
+    setTransferModalEvent(ev);
+    setTransferTargetId('');
+    setTransferReason('');
+    setTransferError('');
+    setBtcOptionsLoading(true);
+    try {
+      const res = await KmaApi.get('/admin/users?role=btc&status=active');
+      const items = Array.isArray(res) ? res : Array.isArray(res?.items) ? res.items : [];
+      const activeBtcs = items.filter(
+        (u) => u && u.role === 'btc' && u.is_active !== false && String(u.id) !== String(ev.organizer_id)
+      );
+      setBtcOptions(activeBtcs);
+    } catch (err) {
+      setBtcOptions([]);
+      setTransferError(err.message || 'Không thể tải danh sách tài khoản BTC đang hoạt động.');
+    } finally {
+      setBtcOptionsLoading(false);
+    }
+  };
+
+  const closeTransferModal = () => {
+    if (transferSubmitting) return;
+    setTransferModalEvent(null);
+    setTransferTargetId('');
+    setTransferReason('');
+    setTransferError('');
+  };
+
+  const handleTransferSubmit = async (e) => {
+    e.preventDefault();
+    if (!transferModalEvent || transferSubmitting) return;
+    if (!transferTargetId) {
+      setTransferError('Vui lòng chọn Ban Tổ Chức nhận bàn giao.');
+      return;
+    }
+    setTransferError('');
+    setTransferSubmitting(true);
+    try {
+      const updated = await KmaApi.patch(
+        `/admin/events/${encodeURIComponent(transferModalEvent.id)}/transfer-organizer`,
+        {
+          new_organizer_id: transferTargetId,
+          reason: transferReason.trim() || undefined,
+        }
+      );
+      setEvents((prev) => prev.map((item) => (item.id === transferModalEvent.id ? updated : item)));
+      if (detailEvent?.id === transferModalEvent.id) {
+        setDetailEvent(updated);
+      }
+      broadcastEventsChanged();
+      toast.success(`Đã chuyển quyền phụ trách sự kiện "${transferModalEvent.title}" thành công.`);
+      setTransferModalEvent(null);
+      setTransferTargetId('');
+      setTransferReason('');
+    } catch (err) {
+      const msg = err.message || 'Không thể chuyển quyền phụ trách sự kiện.';
+      setTransferError(msg);
+      toast.error(msg);
+    } finally {
+      setTransferSubmitting(false);
     }
   };
 
@@ -290,8 +397,8 @@ export default function EventsPage() {
     e.preventDefault();
     if (!reasonModal || reasonSubmitting) return;
     if (reasonModal.force) {
-      const expected = String(reasonModal.expectedTitle || '').trim();
-      if (confirmTitleText.trim() !== expected) {
+      const expected = normalizeConfirmTitle(reasonModal.expectedTitle);
+      if (normalizeConfirmTitle(confirmTitleText) !== expected) {
         setReasonError(`Vui lòng nhập chính xác tên sự kiện "${expected}" để xác nhận.`);
         return;
       }
@@ -368,7 +475,9 @@ export default function EventsPage() {
         }
       }
     } catch (err) {
-      toast.error(err.message || 'Không thể hoàn tất thao tác quản trị sự kiện.');
+      const msg = err.message || 'Không thể hoàn tất thao tác quản trị sự kiện.';
+      setReasonError(msg);
+      toast.error(msg);
     } finally {
       setReasonSubmitting(false);
     }
@@ -875,6 +984,16 @@ export default function EventsPage() {
             {detailEvent && (
               <button
                 type="button"
+                className="btn btn-outline btn-sm"
+                disabled={busyEventIds.has(detailEvent.id)}
+                onClick={() => openTransferModal(detailEvent)}
+              >
+                Chuyển BTC
+              </button>
+            )}
+            {detailEvent && (
+              <button
+                type="button"
                 className="btn btn-danger btn-sm"
                 disabled={busyEventIds.has(detailEvent.id)}
                 onClick={() => handleDeleteEvent(detailEvent)}
@@ -934,7 +1053,8 @@ export default function EventsPage() {
               disabled={
                 reasonSubmitting ||
                 (Boolean(reasonModal?.force) &&
-                  confirmTitleText.trim() !== String(reasonModal?.expectedTitle || '').trim())
+                  normalizeConfirmTitle(confirmTitleText) !==
+                    normalizeConfirmTitle(reasonModal?.expectedTitle))
               }
             >
               {reasonSubmitting ? 'Đang xử lý...' : reasonModal?.confirmText || 'Xác nhận'}
@@ -961,16 +1081,34 @@ export default function EventsPage() {
             )}
             {reasonModal.force && (
               <div className="form-group" style={{ marginBottom: 12 }}>
+                <div style={{ fontSize: 13, marginBottom: 6, color: 'var(--color-text-secondary)' }}>
+                  Tên sự kiện cần nhập lại chính xác để mở khóa nút xóa:
+                </div>
+                <div
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 6,
+                    background: 'var(--color-bg-subtle, #F8FAFC)',
+                    border: '1px solid var(--color-border)',
+                    color: 'var(--color-error)',
+                    fontWeight: 700,
+                    fontSize: 13.5,
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                    userSelect: 'text',
+                    marginBottom: 8,
+                  }}
+                >
+                  {normalizeConfirmTitle(reasonModal.expectedTitle)}
+                </div>
                 <label className="form-label" htmlFor="adminForceDeleteTitleInput" style={{ fontSize: 13 }}>
-                  Nhập chính xác tên sự kiện{' '}
-                  <strong style={{ color: 'var(--color-error)' }}>{reasonModal.expectedTitle}</strong> để mở
-                  khóa nút xóa:
+                  Nhập lại tên sự kiện ở trên:
                 </label>
                 <input
                   id="adminForceDeleteTitleInput"
                   type="text"
                   className="form-input"
-                  placeholder={reasonModal.expectedTitle}
+                  placeholder="Nhập chính xác tên sự kiện..."
                   value={confirmTitleText}
                   disabled={reasonSubmitting}
                   onChange={(e) => {
@@ -1015,6 +1153,99 @@ export default function EventsPage() {
                 }}
               >
                 {reasonError}
+              </div>
+            )}
+          </form>
+        )}
+      </Modal>
+
+      <Modal
+        open={Boolean(transferModalEvent)}
+        onClose={closeTransferModal}
+        title="Chuyển quyền phụ trách sự kiện (BTC)"
+        subtitle={transferModalEvent?.title}
+        maxWidth={480}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={transferSubmitting}
+              onClick={closeTransferModal}
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              form="adminTransferOrganizerForm"
+              className="btn btn-primary btn-sm"
+              disabled={transferSubmitting || btcOptionsLoading || !transferTargetId}
+            >
+              {transferSubmitting ? 'Đang chuyển...' : 'Xác nhận chuyển BTC'}
+            </button>
+          </>
+        }
+      >
+        {transferModalEvent && (
+          <form id="adminTransferOrganizerForm" noValidate onSubmit={handleTransferSubmit}>
+            <div style={{ fontSize: 13.5, color: 'var(--color-text-secondary)', marginBottom: 12, lineHeight: 1.5 }}>
+              Đơn vị hiện phụ trách: <strong>{transferModalEvent.organizer_name || 'Chưa rõ'}</strong>.
+              Sau khi bàn giao, BTC mới sẽ toàn quyền quản lý điểm danh, đơn bù và báo cáo của sự kiện này.
+            </div>
+            <div className="form-group" style={{ marginBottom: 12 }}>
+              <label className="form-label" htmlFor="transferBtcSelect">
+                Chọn tài khoản BTC mới (đang hoạt động)
+              </label>
+              <select
+                id="transferBtcSelect"
+                className="form-select"
+                value={transferTargetId}
+                disabled={btcOptionsLoading || transferSubmitting}
+                onChange={(e) => {
+                  setTransferTargetId(e.target.value);
+                  if (transferError) setTransferError('');
+                }}
+              >
+                <option value="">
+                  {btcOptionsLoading
+                    ? 'Đang tải danh sách BTC...'
+                    : btcOptions.length === 0
+                    ? 'Không có tài khoản BTC khả dụng khác'
+                    : '-- Chọn tài khoản BTC nhận bàn giao --'}
+                </option>
+                {btcOptions.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.full_name} ({u.username}{u.management_scope ? ` · ${u.management_scope}` : ''})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="form-group" style={{ marginBottom: 0 }}>
+              <label className="form-label" htmlFor="transferBtcReason">
+                Lý do bàn giao (tùy chọn)
+              </label>
+              <input
+                id="transferBtcReason"
+                type="text"
+                className="form-input"
+                maxLength={300}
+                placeholder="VD: Cán bộ cũ chuyển công tác / bàn giao CLB..."
+                value={transferReason}
+                disabled={transferSubmitting}
+                onChange={(e) => setTransferReason(e.target.value)}
+              />
+            </div>
+            {transferError && (
+              <div
+                role="alert"
+                style={{
+                  marginTop: 8,
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  color: 'var(--color-error)',
+                }}
+              >
+                {transferError}
               </div>
             )}
           </form>

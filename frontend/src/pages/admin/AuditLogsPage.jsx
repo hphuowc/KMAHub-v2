@@ -53,9 +53,23 @@ export default function AuditLogsPage() {
   const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
   const deferredSearchTerm = useDeferredValue(searchTerm);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const lastSyncedSearchRef = useRef(searchParams.toString());
 
   useEffect(() => {
-    const next = new URLSearchParams(searchParams);
+    const current = searchParams.toString();
+    if (current === lastSyncedSearchRef.current) return;
+    lastSyncedSearchRef.current = current;
+    setViewMode(searchParams.get('tab') === 'logins' ? 'logins' : 'audit');
+    setRoleFilter(searchParams.get('role') || 'all');
+    setActionGroupFilter(searchParams.get('group') || 'all');
+    setLoginStatusFilter(searchParams.get('login_status') || 'all');
+    setMonthFilter(searchParams.get('month') || '');
+    setYearFilter(searchParams.get('year') || '');
+    setSearchTerm(searchParams.get('q') || '');
+  }, [searchParams]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(lastSyncedSearchRef.current);
     if (viewMode === 'logins') next.set('tab', 'logins');
     else next.delete('tab');
     if (roleFilter !== 'all') next.set('role', roleFilter);
@@ -70,7 +84,9 @@ export default function AuditLogsPage() {
     else next.delete('year');
     if (searchTerm.trim()) next.set('q', searchTerm.trim());
     else next.delete('q');
-    if (next.toString() !== searchParams.toString()) {
+    const nextStr = next.toString();
+    if (nextStr !== lastSyncedSearchRef.current) {
+      lastSyncedSearchRef.current = nextStr;
       setSearchParams(next, { replace: true });
     }
   }, [
@@ -81,7 +97,6 @@ export default function AuditLogsPage() {
     monthFilter,
     yearFilter,
     searchTerm,
-    searchParams,
     setSearchParams,
   ]);
 

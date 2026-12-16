@@ -58,6 +58,8 @@ _IP_LOGIN_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=100, m
 _USER_IP_LOGIN_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=6, max_keys=25000)
 _ACCOUNT_BURST_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=20, max_keys=25000)
 _CHANGE_PW_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=5, max_keys=25000)
+_REFRESH_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=60, max_keys=25000)
+_REFRESH_RACE_GRACE_SECONDS = 5.0
 
 _LOCAL_DEV_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]", "testserver"}
 
@@ -155,24 +157,46 @@ def _create_refresh_token_row(
 
 
 def _verify_refresh_csrf(request: Request) -> None:
-    """Verifies CSRF via Origin (or Referer fallback) against CORS_ORIGINS or same Host when present."""
+    """Verifies CSRF via Origin (or Referer fallback) against CORS_ORIGINS or same Host."""
     origin_hdr = (request.headers.get("origin") or "").strip()
     referer_hdr = (request.headers.get("referer") or "").strip()
     candidate = origin_hdr or referer_hdr
+
+    raw_host = (request.headers.get("host") or request.url.hostname or "").strip().lower()
+    host_only = raw_host.split("]", 1)[0] + "]" if raw_host.startswith("[") else raw_host.split(":", 1)[0]
+    is_non_local_prod = (
+        (settings.APP_ENV or "").strip().lower() == "production"
+        and host_only not in _LOCAL_DEV_HOSTS
+    )
+
     if not candidate:
+        if is_non_local_prod:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Thiếu header nguồn yêu cầu (CSRF Origin/Referer check failed).",
+            )
         return
 
     parsed = urlparse(candidate)
-    if not parsed.scheme or not parsed.netloc:
+    scheme = (parsed.scheme or "").lower()
+    netloc = (parsed.netloc or "").lower()
+    if not scheme or not netloc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Nguồn yêu cầu không hợp lệ (CSRF origin/referer check failed).",
         )
 
-    normalized_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    cand_host = netloc.split("]", 1)[0] + "]" if netloc.startswith("[") else netloc.split(":", 1)[0]
+    if is_non_local_prod and cand_host not in _LOCAL_DEV_HOSTS and scheme != "https":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Yêu cầu làm mới phiên trên môi trường công khai bắt buộc sử dụng HTTPS.",
+        )
+
+    normalized_origin = f"{scheme}://{netloc}"
     allowed_origins = {o.rstrip("/").lower() for o in (settings.CORS_ORIGINS or []) if o}
     req_host = (request.headers.get("host") or request.url.netloc or "").strip().lower()
-    if normalized_origin in allowed_origins or (req_host and parsed.netloc.lower() == req_host):
+    if normalized_origin in allowed_origins or (req_host and netloc == req_host):
         return
 
     raise HTTPException(
@@ -420,6 +444,11 @@ def refresh_access_token(
     - Detects refresh-token reuse (`revoked_at is not None`) and immediately revokes the entire token family.
     """
     _verify_refresh_csrf(request)
+    client_ip = extract_client_ip(request)
+    _REFRESH_LIMITER.consume(
+        normalize_ip_for_rate_limit(client_ip),
+        "Quá nhiều yêu cầu làm mới phiên đăng nhập. Vui lòng thử lại sau ít phút.",
+    )
 
     raw_cookie = (request.cookies.get(settings.REFRESH_COOKIE_NAME) or "").strip()
     if not raw_cookie:
@@ -448,8 +477,41 @@ def refresh_access_token(
         _clear_refresh_cookie(err_resp, request)
         return err_resp
 
-    # Reuse detection: an already-revoked refresh token was replayed -> revoke entire family!
+    # Reuse detection with 5-second same-device multi-tab rotation grace window:
+    # If a sibling tab rotated this exact token < 5s ago from the same IP+UA and the replacement is still active,
+    # return HTTP 409 without revoking the family or clearing the cookie so the racing tab can adopt the new token.
     if token_row.revoked_at is not None:
+        req_ip_trunc = (client_ip or "")[:64]
+        req_ua_trunc = (request.headers.get("user-agent") or "")[:255]
+        elapsed_since_revoke = (now_utc - token_row.revoked_at).total_seconds()
+        # Allow small negative delta (-1.5s) because MySQL DATETIME(0) rounds microseconds >= .5s up
+        is_recent_tab_race = (
+            token_row.replaced_by_id is not None
+            and -1.5 <= elapsed_since_revoke <= _REFRESH_RACE_GRACE_SECONDS
+            and (token_row.ip_address or "") == req_ip_trunc
+            and (token_row.user_agent or "") == req_ua_trunc
+        )
+        if is_recent_tab_race:
+            replacement_active = (
+                db.query(RefreshToken.id)
+                .filter(
+                    RefreshToken.id == token_row.replaced_by_id,
+                    RefreshToken.revoked_at.is_(None),
+                    RefreshToken.expires_at > now_utc,
+                )
+                .first()
+                is not None
+            )
+            if replacement_active:
+                return JSONResponse(
+                    status_code=status.HTTP_409_CONFLICT,
+                    content={
+                        "detail": "Phiên đang được làm mới ở tab khác, vui lòng thử lại.",
+                        "code": "REFRESH_RACE",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+
         (
             db.query(RefreshToken)
             .filter(
@@ -647,34 +709,44 @@ def logout_current_session(
     request: Request,
     response: Response,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security_scheme),
-    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """F-02: Revokes the current session JWT (`jti` denylist) and current HttpOnly refresh cookie."""
+    """
+    F-02 / AUTH-02: Revokes the current session JWT (`jti` denylist) and current HttpOnly refresh cookie.
+    Works cleanly even when the Bearer access token is missing or expired so logout ALWAYS revokes the cookie.
+    """
+    actor: Optional[User] = None
     if credentials and credentials.credentials:
         payload = decode_access_token(credentials.credentials)
         if payload:
             revoke_jti(payload.get("jti"), payload.get("exp"), db=db)
+            uid = payload.get("sub")
+            if uid:
+                actor = db.query(User).filter(User.id == uid).first()
 
     raw_cookie = (request.cookies.get(settings.REFRESH_COOKIE_NAME) or "").strip()
     if raw_cookie:
         now_utc = _utc_now_naive()
-        (
+        cookie_row = (
             db.query(RefreshToken)
-            .filter(
-                RefreshToken.token_hash == _hash_refresh_token(raw_cookie),
-                RefreshToken.revoked_at.is_(None),
-            )
-            .update({RefreshToken.revoked_at: now_utc}, synchronize_session=False)
+            .filter(RefreshToken.token_hash == _hash_refresh_token(raw_cookie))
+            .with_for_update()
+            .first()
         )
+        if cookie_row:
+            if cookie_row.revoked_at is None:
+                cookie_row.revoked_at = now_utc
+            if actor is None:
+                actor = db.query(User).filter(User.id == cookie_row.user_id).first()
 
-    record_audit_log(
-        db,
-        current_user,
-        action="Đăng xuất hệ thống",
-        target=f"{current_user.student_code or current_user.username} ({current_user.full_name})",
-        detail="Người dùng đăng xuất và thu hồi phiên hiện tại.",
-    )
+    if actor is not None:
+        record_audit_log(
+            db,
+            actor,
+            action="Đăng xuất hệ thống",
+            target=f"{actor.student_code or actor.username} ({actor.full_name})",
+            detail="Người dùng đăng xuất và thu hồi phiên hiện tại.",
+        )
     db.commit()
     _clear_refresh_cookie(response, request)
     return MessageResponse(message="Đã đăng xuất phiên hiện tại thành công.")

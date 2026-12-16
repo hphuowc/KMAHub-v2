@@ -217,6 +217,8 @@ export default function PublicEventPreviewPage() {
   const effectiveStatus = ev.effective_status || ev.status || 'upcoming';
   const currentSeats = Number(ev.current_seats) || 0;
   const maxSeats = Number(ev.max_seats) || 0;
+  const isFull = maxSeats > 0 && currentSeats >= maxSeats;
+  const isRegOpen = ev.registration_open !== false;
   const pct = maxSeats > 0 ? Math.min(100, Math.round((currentSeats / maxSeats) * 1000) / 10) : 0;
   const paragraphs = String(ev.description || '')
     .split('\n')
@@ -386,13 +388,39 @@ export default function PublicEventPreviewPage() {
                   </div>
 
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                    <button type="button" className="btn btn-primary btn-block" onClick={handlePrimaryCta}>
-                      {user.isAuthenticated
-                        ? user.role === 'student'
-                          ? 'Xem & Đăng ký trong cổng Sinh viên'
-                          : 'Mở trang quản trị'
-                        : 'Đăng nhập để đăng ký tham gia'}
-                    </button>
+                    {effectiveStatus === 'cancelled' ? (
+                      <button type="button" className="btn btn-outline btn-block" disabled>
+                        Sự kiện đã bị hủy
+                      </button>
+                    ) : effectiveStatus === 'ended' ? (
+                      <button type="button" className="btn btn-outline btn-block" disabled>
+                        Sự kiện đã kết thúc
+                      </button>
+                    ) : !isRegOpen && effectiveStatus === 'upcoming' ? (
+                      <button type="button" className="btn btn-outline btn-block" onClick={handlePrimaryCta}>
+                        {user.isAuthenticated
+                          ? 'Đã đóng đăng ký — Xem chi tiết'
+                          : 'Đã đóng đăng ký — Đăng nhập để xem'}
+                      </button>
+                    ) : isFull && effectiveStatus === 'upcoming' ? (
+                      <button type="button" className="btn btn-outline btn-block" onClick={handlePrimaryCta}>
+                        {user.isAuthenticated
+                          ? 'Đã đủ chỗ — Xem trong cổng Sinh viên'
+                          : 'Đã đủ chỗ — Đăng nhập để xem'}
+                      </button>
+                    ) : (
+                      <button type="button" className="btn btn-primary btn-block" onClick={handlePrimaryCta}>
+                        {user.isAuthenticated
+                          ? user.role === 'student'
+                            ? effectiveStatus === 'ongoing'
+                              ? 'Mở cổng Sinh viên để điểm danh'
+                              : 'Xem & Đăng ký trong cổng Sinh viên'
+                            : 'Mở trang quản trị'
+                          : effectiveStatus === 'ongoing'
+                          ? 'Đăng nhập để điểm danh sự kiện'
+                          : 'Đăng nhập để đăng ký tham gia'}
+                      </button>
+                    )}
 
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                       <button type="button" className="btn btn-outline btn-sm" onClick={handleDownloadIcs}>

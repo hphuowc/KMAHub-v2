@@ -10,9 +10,10 @@ import {
 } from '../../core/dataStore.js';
 import {
   broadcastEventsChanged,
+  subscribeEventsChanged,
   isManualPhaseActive,
   canCancelRegistration,
-  findConflictingRegisteredEvent,
+  findConflictingPeerEvent,
   phaseLabelVN,
   copyTextToClipboard,
 } from '../../core/listUtils.js';
@@ -44,21 +45,25 @@ export default function EventDetailPage() {
   const reqSeqRef = useRef(0);
   const loadAbortRef = useRef(null);
 
-  const loadDetail = useCallback(async () => {
+  const loadDetail = useCallback(async ({ silent = false } = {}) => {
     if (loadAbortRef.current) {
       loadAbortRef.current.abort();
       loadAbortRef.current = null;
     }
     const seqId = ++reqSeqRef.current;
     if (!reqId) {
-      setErrorMsg('Không xác định được mã sự kiện.');
-      setLoading(false);
+      if (!silent) {
+        setErrorMsg('Không xác định được mã sự kiện.');
+        setLoading(false);
+      }
       return;
     }
     const controller = new AbortController();
     loadAbortRef.current = controller;
-    setLoading(true);
-    setErrorMsg('');
+    if (!silent) {
+      setLoading(true);
+      setErrorMsg('');
+    }
     try {
       const [data, regRes] = await Promise.all([
         KmaApi.get(`/events/${encodeURIComponent(reqId)}`, {
@@ -73,13 +78,16 @@ export default function EventDetailPage() {
       if (reqSeqRef.current !== seqId) return;
       setEv(data);
       setRegisteredEvents(Array.isArray(regRes) ? regRes : []);
+      setErrorMsg('');
     } catch (err) {
       if (isAbortError(err) || reqSeqRef.current !== seqId) return;
-      setEv(null);
-      setRegisteredEvents([]);
-      setErrorMsg(err.message || 'Không tìm thấy sự kiện yêu cầu.');
+      if (!silent) {
+        setEv(null);
+        setRegisteredEvents([]);
+        setErrorMsg(err.message || 'Không tìm thấy sự kiện yêu cầu.');
+      }
     } finally {
-      if (reqSeqRef.current === seqId) {
+      if (!silent && reqSeqRef.current === seqId) {
         setLoading(false);
       }
       if (loadAbortRef.current === controller) {
@@ -89,8 +97,10 @@ export default function EventDetailPage() {
   }, [reqId, isStudent]);
 
   useEffect(() => {
-    loadDetail();
+    loadDetail({ silent: false });
+    const unsub = subscribeEventsChanged(() => loadDetail({ silent: true }));
     return () => {
+      unsub();
       if (loadAbortRef.current) {
         loadAbortRef.current.abort();
         loadAbortRef.current = null;
@@ -105,14 +115,13 @@ export default function EventDetailPage() {
   const conflictEv = useMemo(() => {
     if (
       !ev ||
-      ev.is_registered ||
       ev.status === 'ended' ||
       ev.status === 'cancelled' ||
       ev.moderation_status === 'locked'
     ) {
       return null;
     }
-    return findConflictingRegisteredEvent(ev, registeredEvents);
+    return findConflictingPeerEvent(ev, registeredEvents);
   }, [ev, registeredEvents]);
 
   if (loading) {
@@ -197,6 +206,9 @@ export default function EventDetailPage() {
       refreshNotifications();
     } catch (err) {
       toast.error(err.message || 'Không thể đăng ký sự kiện.');
+      if (err?.status === 400 || err?.status === 409) {
+        loadDetail({ silent: true });
+      }
     } finally {
       setBusy(false);
     }
@@ -232,6 +244,9 @@ export default function EventDetailPage() {
       broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể hủy đăng ký sự kiện.');
+      if (err?.status === 400 || err?.status === 409) {
+        loadDetail({ silent: true });
+      }
     } finally {
       setBusy(false);
     }
@@ -260,7 +275,7 @@ export default function EventDetailPage() {
   const isKiosk = (ev.attendance_mode || 'kiosk_qr') === 'kiosk_qr';
   const hasActiveManualPhase = isManualPhaseActive(ev);
   const canAttendNow = ev.status === 'ongoing' || (hasActiveManualPhase && isRegistered);
-  const canCancelReg = canCancelRegistration(ev);
+  const canCancelReg = canCancelRegistration(ev, { hasConflict: Boolean(conflictEv) });
   const activePhaseText = phaseLabelVN(ev.manual_phase, '');
 
   return (
@@ -439,9 +454,21 @@ export default function EventDetailPage() {
                 <div className="notice notice-warning" role="alert" style={{ marginBottom: 16 }}>
                   <div className="notice-title">Trùng khung giờ sự kiện</div>
                   <p>
-                    Sự kiện này bị trùng giờ với &ldquo;<strong>{conflictEv.title}</strong>&rdquo; (
-                    {formatEventTimeRange(conflictEv.start_time, conflictEv.end_time)}) mà bạn đã
-                    đăng ký. Nếu muốn tham gia sự kiện này, hãy hủy đăng ký sự kiện cũ trước.
+                    {isRegistered ? (
+                      <>
+                        Sự kiện bạn đã đăng ký đang bị trùng giờ với &ldquo;
+                        <strong>{conflictEv.title}</strong>&rdquo; (
+                        {formatEventTimeRange(conflictEv.start_time, conflictEv.end_time)}). Hệ thống
+                        chỉ ghi nhận điểm danh &amp; ĐRL cho tối đa 1 sự kiện trong cùng khung giờ —
+                        bạn có thể hủy đăng ký 1 trong 2 sự kiện nếu muốn đổi.
+                      </>
+                    ) : (
+                      <>
+                        Sự kiện này bị trùng giờ với &ldquo;<strong>{conflictEv.title}</strong>&rdquo; (
+                        {formatEventTimeRange(conflictEv.start_time, conflictEv.end_time)}) mà bạn đã
+                        đăng ký. Nếu muốn tham gia sự kiện này, hãy hủy đăng ký sự kiện cũ trước.
+                      </>
+                    )}
                   </p>
                   <div className="notice-actions">
                     <Link

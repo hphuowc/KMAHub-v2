@@ -1070,7 +1070,7 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         if body.get("frame2_image_url"):
             self.created_upload_urls.append(body["frame2_image_url"])
 
-        self.assertEqual(body["validation_status"], "INVALID")
+        self.assertEqual(body["validation_status"], "PENDING_REVIEW")
         self.assertGreater(float(body["distance_meters"]), 10_000_000.0)
         self.assertEqual(float(body["gps_accuracy"]), 999999.99)
 
@@ -1081,7 +1081,7 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
             .first()
         )
         self.assertIsNotNone(persisted)
-        self.assertEqual(persisted.validation_status, "INVALID")
+        self.assertEqual(persisted.validation_status, "PENDING_REVIEW")
         self.assertGreater(float(persisted.distance_meters), 10_000_000.0)
         self.assertEqual(float(persisted.gps_accuracy), 999999.99)
 
@@ -2331,10 +2331,17 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         self.assertTrue(rt2)
         self.assertNotEqual(rt1, rt2)
 
-        # 4. Reuse detection: replaying rt1 revokes ENTIRE family (including rt2!)
+        # 4a. Multi-tab grace (AUTH-01): immediate same-IP/UA replay within 5s returns 409 REFRESH_RACE WITHOUT revoking rt2!
+        c_race = TestClient(app)
+        c_race.cookies.set(cookie_name, rt1)
+        r_race = c_race.post("/api/auth/refresh")
+        self.assertEqual(r_race.status_code, 409, r_race.text)
+        self.assertEqual(r_race.json().get("code"), "REFRESH_RACE")
+
+        # 4b. Reuse detection: replaying rt1 from a DIFFERENT User-Agent revokes ENTIRE family (including rt2!)
         c_replay = TestClient(app)
         c_replay.cookies.set(cookie_name, rt1)
-        r_replay = c_replay.post("/api/auth/refresh")
+        r_replay = c_replay.post("/api/auth/refresh", headers={"User-Agent": "EvilScraper/9.9"})
         self.assertEqual(r_replay.status_code, 401)
         self.assertEqual(r_replay.headers.get("cache-control"), "no-store")
 
@@ -3574,6 +3581,338 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
             json={"status": "APPROVED", "review_note": "Duyệt sau khi A là INVALID"},
         )
         self.assertEqual(r_mk_rev_ok.status_code, 200, r_mk_rev_ok.text)
+
+    def test_plan1_auth_bearerless_logout_and_bulk_lock_revokes_refresh(self):
+        from app.core.config import settings
+        from app.models.models import RefreshToken
+
+        cookie_name = settings.REFRESH_COOKIE_NAME
+        stu = self._create_temp_user(
+            "student",
+            f"sv_p1_{self.tag}",
+            self.student_user.password_hash,
+            student_code=f"CT09P1{self.tag[:4].upper()}",
+        )
+        self.db.commit()
+
+        # 1. Login -> get refresh cookie -> call /auth/logout WITHOUT Bearer header -> cookie must be revoked!
+        c1 = TestClient(app)
+        r_in = c1.post("/api/auth/login", json={"username": stu.username, "password": self.pw_plain})
+        self.assertEqual(r_in.status_code, 200, r_in.text)
+        rt1 = c1.cookies.get(cookie_name)
+        self.assertTrue(rt1)
+
+        r_out = c1.post("/api/auth/logout")
+        self.assertEqual(r_out.status_code, 200, r_out.text)
+
+        c_check = TestClient(app)
+        c_check.cookies.set(cookie_name, rt1)
+        self.assertEqual(c_check.post("/api/auth/refresh").status_code, 401)
+
+        # 2. Login again -> Admin bulk-locks student -> refresh_tokens MUST be revoked immediately!
+        c2 = TestClient(app)
+        r_in2 = c2.post("/api/auth/login", json={"username": stu.username, "password": self.pw_plain})
+        self.assertEqual(r_in2.status_code, 200, r_in2.text)
+        rt2 = c2.cookies.get(cookie_name)
+        self.assertTrue(rt2)
+
+        r_lock = self.client.post(
+            "/api/admin/users/bulk-action",
+            headers=_auth_header(self.admin_user),
+            json={"user_ids": [stu.id], "action": "lock"},
+        )
+        self.assertEqual(r_lock.status_code, 200, r_lock.text)
+        self.assertEqual(r_lock.json()["succeeded_count"], 1)
+
+        self.db.rollback()
+        active_rt = (
+            self.db.query(RefreshToken)
+            .filter(RefreshToken.user_id == stu.id, RefreshToken.revoked_at.is_(None))
+            .count()
+        )
+        self.assertEqual(active_rt, 0)
+
+    def test_plan3_mutual_pending_approval_duration_admin_override_and_conflict_cancel(self):
+        from app.models.models import Attendance, EventRegistration, MakeupRequest
+
+        now = vn_now()
+        btc_headers = _auth_header(self.btc_user)
+        admin_headers = _auth_header(self.admin_user)
+        stu = self._create_temp_user(
+            "student",
+            f"sv_p3_{self.tag}",
+            self.student_user.password_hash,
+            student_code=f"CT09P3{self.tag[:4].upper()}",
+        )
+        self.db.commit()
+        stu_headers = _auth_header(stu)
+
+        # 1. BIZ-02: Event > 72h rejected on create (400) and ended-in-past event rejected on create (400)
+        cat = self._create_temp_category(is_active=True)
+        self.db.commit()
+        cat_id = cat.id
+        r_long = self.client.post(
+            "/api/btc/events",
+            headers=btc_headers,
+            json={
+                "title": f"Too Long Event {self.tag}",
+                "category_id": cat_id,
+                "organizer_name": "BTC Test",
+                "location_name": "Hội trường",
+                "latitude": 20.9806,
+                "longitude": 105.7962,
+                "radius_meters": 100,
+                "start_time": (now + timedelta(days=2)).isoformat(timespec="seconds"),
+                "end_time": (now + timedelta(days=10)).isoformat(timespec="seconds"),
+                "registration_deadline": (now + timedelta(days=1)).isoformat(timespec="seconds"),
+                "max_seats": 50,
+                "drl_points": 3,
+            },
+        )
+        self.assertEqual(r_long.status_code, 400, r_long.text)
+
+        r_past = self.client.post(
+            "/api/btc/events",
+            headers=btc_headers,
+            json={
+                "title": f"Past Event {self.tag}",
+                "category_id": cat_id,
+                "organizer_name": "BTC Test",
+                "location_name": "Hội trường",
+                "latitude": 20.9806,
+                "longitude": 105.7962,
+                "radius_meters": 100,
+                "start_time": (now - timedelta(hours=4)).isoformat(timespec="seconds"),
+                "end_time": (now - timedelta(hours=2)).isoformat(timespec="seconds"),
+                "registration_deadline": (now - timedelta(hours=5)).isoformat(timespec="seconds"),
+                "max_seats": 50,
+                "drl_points": 3,
+            },
+        )
+        self.assertEqual(r_past.status_code, 400, r_past.text)
+
+        # 2. BIZ-01: Mutual PENDING_REVIEW approval deadlock resolved (first succeeds, second blocked)
+        ev_a = self._create_temp_event(status_val="ended", start_offset_hours=-3)
+        ev_b = self._create_temp_event(status_val="ended", start_offset_hours=-2)
+        ev_a.title = f"MutualA {self.tag}"
+        ev_b.title = f"MutualB {self.tag}"
+        self.db.add_all([
+            EventRegistration(event_id=ev_a.id, user_id=stu.id, status="registered"),
+            EventRegistration(event_id=ev_b.id, user_id=stu.id, status="registered"),
+        ])
+        att_a = Attendance(
+            event_id=ev_a.id,
+            user_id=stu.id,
+            check_type="CHECKIN",
+            checked_at=now - timedelta(hours=2),
+            gps_valid=True,
+            face_valid=False,
+            liveness_passed=True,
+            is_valid=False,
+            validation_status="PENDING_REVIEW",
+        )
+        att_b = Attendance(
+            event_id=ev_b.id,
+            user_id=stu.id,
+            check_type="CHECKIN",
+            checked_at=now - timedelta(hours=2),
+            gps_valid=True,
+            face_valid=False,
+            liveness_passed=True,
+            is_valid=False,
+            validation_status="PENDING_REVIEW",
+        )
+        self.db.add_all([att_a, att_b])
+        self.db.commit()
+
+        r_app_a = self.client.post(f"/api/btc/attendance/{att_a.id}/approve", headers=btc_headers)
+        self.assertEqual(r_app_a.status_code, 200, r_app_a.text)
+        r_app_b = self.client.post(f"/api/btc/attendance/{att_b.id}/approve", headers=btc_headers)
+        self.assertEqual(r_app_b.status_code, 400, r_app_b.text)
+
+        # 3. BIZ-03: BTC cannot override REJECTED attendance (409), Admin CAN override with reason (200)
+        ev_c = self._create_temp_event(status_val="ended", start_offset_hours=-10)
+        ev_c.title = f"OverrideC {self.tag}"
+        self.db.add(EventRegistration(event_id=ev_c.id, user_id=stu.id, status="registered"))
+        att_rej = Attendance(
+            event_id=ev_c.id,
+            user_id=stu.id,
+            check_type="CHECKIN",
+            checked_at=now - timedelta(hours=9),
+            gps_valid=True,
+            face_valid=False,
+            liveness_passed=True,
+            is_valid=False,
+            validation_status="REJECTED",
+        )
+        self.db.add(att_rej)
+        self.db.commit()
+
+        r_btc_ov = self.client.post(
+            f"/api/btc/attendance/{att_rej.id}/approve",
+            headers=btc_headers,
+            json={"reason": "BTC thử ghi đè"},
+        )
+        self.assertEqual(r_btc_ov.status_code, 409, r_btc_ov.text)
+
+        r_adm_no_note = self.client.post(
+            f"/api/btc/attendance/{att_rej.id}/approve",
+            headers=admin_headers,
+            json={"reason": ""},
+        )
+        self.assertEqual(r_adm_no_note.status_code, 400, r_adm_no_note.text)
+
+        r_adm_ov = self.client.post(
+            f"/api/btc/attendance/{att_rej.id}/approve",
+            headers=admin_headers,
+            json={"reason": "Admin xác minh sinh viên có mặt thực tế"},
+        )
+        self.assertEqual(r_adm_ov.status_code, 200, r_adm_ov.text)
+
+        # 4. BIZ-05: Conflict-exception cancel allowed past registration_deadline (still before start_time)
+        ev_x = self._create_temp_event(status_val="upcoming", start_offset_hours=73)
+        ev_y = self._create_temp_event(status_val="upcoming", start_offset_hours=74)
+        ev_x.title = f"ConflictCancelX {self.tag}"
+        ev_x.registration_deadline = now - timedelta(minutes=10)
+        ev_y.title = f"ConflictCancelY {self.tag}"
+        self.db.add_all([
+            EventRegistration(event_id=ev_x.id, user_id=stu.id, status="registered"),
+            EventRegistration(event_id=ev_y.id, user_id=stu.id, status="registered"),
+        ])
+        self.db.commit()
+
+        r_cancel_ok = self.client.delete(f"/api/events/{ev_x.id}/register", headers=stu_headers)
+        self.assertEqual(r_cancel_ok.status_code, 200, r_cancel_ok.text)
+
+    def test_plan4_transfer_organizer_lock_releases_seat_history_blocked_and_makeup_cap3(self):
+        from app.models.models import Attendance, Event, EventRegistration, MakeupRequest
+
+        now = vn_now()
+        admin_headers = _auth_header(self.admin_user)
+        btc2 = self._create_temp_user("btc", f"btc2_p4_{self.tag}", self.btc_user.password_hash)
+        stu = self._create_temp_user(
+            "student",
+            f"sv_p4_{self.tag}",
+            self.student_user.password_hash,
+            student_code=f"CT09P4{self.tag[:4].upper()}",
+        )
+        self.db.commit()
+        stu_headers = _auth_header(stu)
+
+        # 1. SYS-02: Admin transfers event ownership to btc2
+        ev_tr = self._create_temp_event(status_val="upcoming", start_offset_hours=96)
+        ev_tr.title = f"TransferEv {self.tag}"
+        self.db.commit()
+        r_tr = self.client.patch(
+            f"/api/admin/events/{ev_tr.id}/transfer-organizer",
+            headers=admin_headers,
+            json={"new_organizer_id": btc2.id, "reason": "Bàn giao phụ trách"},
+        )
+        self.assertEqual(r_tr.status_code, 200, r_tr.text)
+        self.db.rollback()
+        ev_tr_db = self.db.query(Event).filter(Event.id == ev_tr.id).first()
+        self.assertEqual(ev_tr_db.organizer_id, btc2.id)
+
+        # 2. SYS-03: Locking student releases upcoming registration seat & decrements current_seats
+        r_reg = self.client.post(f"/api/events/{ev_tr.id}/register", headers=stu_headers)
+        self.assertEqual(r_reg.status_code, 200, r_reg.text)
+        r_lock_stu = self.client.put(
+            f"/api/admin/users/{stu.id}",
+            headers=admin_headers,
+            json={"is_active": False},
+        )
+        self.assertEqual(r_lock_stu.status_code, 200, r_lock_stu.text)
+        self.db.rollback()
+        reg_after = (
+            self.db.query(EventRegistration)
+            .filter(EventRegistration.event_id == ev_tr.id, EventRegistration.user_id == stu.id)
+            .first()
+        )
+        self.assertEqual(reg_after.status, "cancelled")
+        ev_tr_after = self.db.query(Event).filter(Event.id == ev_tr.id).first()
+        self.assertEqual(int(ev_tr_after.current_seats or 0), 0)
+
+        # Unlock student for history & makeup checks (locking bumped token_version, so re-issue token)
+        r_unlk = self.client.put(
+            f"/api/admin/users/{stu.id}",
+            headers=admin_headers,
+            json={"is_active": True},
+        )
+        self.assertEqual(r_unlk.status_code, 200, r_unlk.text)
+        self.db.rollback()
+        stu = self.db.query(User).filter(User.id == stu.id).first()
+        stu_headers = _auth_header(stu)
+
+        # 3. SYS-04: Locked event in /attendance/my-summary returns status="blocked" & earned_drl=0
+        ev_lck = self._create_temp_event(status_val="ended", start_offset_hours=-5)
+        ev_lck.title = f"LockedHist {self.tag}"
+        ev_lck.moderation_status = "locked"
+        ev_lck.registration_open = False
+        self.db.add(EventRegistration(event_id=ev_lck.id, user_id=stu.id, status="registered"))
+        self.db.add_all([
+            Attendance(
+                event_id=ev_lck.id,
+                user_id=stu.id,
+                check_type="CHECKIN",
+                checked_at=now - timedelta(hours=5),
+                gps_valid=True,
+                face_valid=True,
+                liveness_passed=True,
+                is_valid=True,
+                validation_status="VALID",
+            ),
+            Attendance(
+                event_id=ev_lck.id,
+                user_id=stu.id,
+                check_type="CHECKOUT",
+                checked_at=now - timedelta(hours=3),
+                gps_valid=True,
+                face_valid=True,
+                liveness_passed=True,
+                is_valid=True,
+                validation_status="VALID",
+            ),
+        ])
+        self.db.commit()
+
+        r_sum = self.client.get("/api/attendance/my-summary", headers=stu_headers)
+        self.assertEqual(r_sum.status_code, 200, r_sum.text)
+        matched_rows = [row for row in r_sum.json() if row["event_id"] == ev_lck.id]
+        self.assertEqual(len(matched_rows), 1)
+        self.assertEqual(matched_rows[0]["status"], "blocked")
+        self.assertEqual(matched_rows[0]["earned_drl"], 0)
+
+        # 4. SYS-04: Makeup max-3 attempts cap per (event, student)
+        ev_mk = self._create_temp_event(status_val="ended", start_offset_hours=-4)
+        ev_mk.title = f"MakeupCap {self.tag}"
+        ev_mk.start_time = now - timedelta(hours=3)
+        ev_mk.end_time = now - timedelta(hours=1)
+        ev_mk.registration_open = False
+        self.db.add(EventRegistration(event_id=ev_mk.id, user_id=stu.id, status="registered"))
+        for i in range(3):
+            self.db.add(
+                MakeupRequest(
+                    event_id=ev_mk.id,
+                    user_id=stu.id,
+                    check_type="CHECKIN",
+                    reason=f"Rejected attempt {i + 1}",
+                    status="REJECTED",
+                    submitted_at=now - timedelta(minutes=20 - i),
+                )
+            )
+        self.db.commit()
+
+        img = Image.new("RGB", (64, 64), color=(100, 120, 140))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG")
+        r_mk4 = self.client.post(
+            "/api/makeup/submit",
+            headers=stu_headers,
+            data={"event_id": ev_mk.id, "check_type": "CHECKIN", "reason": "Lần thứ 4 cần kiểm tra giới hạn"},
+            files=[("evidences", ("ev.jpg", buf.getvalue(), "image/jpeg"))],
+        )
+        self.assertEqual(r_mk4.status_code, 400, r_mk4.text)
+        self.assertIn("3 lần", r_mk4.json()["detail"])
 
 
 if __name__ == "__main__":

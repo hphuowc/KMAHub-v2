@@ -8,6 +8,7 @@ import {
   clearAccessToken,
   clearLegacyAuthStorage,
   refreshAccessToken,
+  broadcastAuthTokenSync,
 } from '../core/api.js';
 import { extractCohort } from '../core/listUtils.js';
 import { clearProtectedImageCache } from '../components/ProtectedImage.jsx';
@@ -121,6 +122,8 @@ export function getAccountPathForRole(role) {
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(EMPTY_USER);
   const [bootstrapping, setBootstrapping] = useState(true);
+  const [bootError, setBootError] = useState('');
+  const [bootRetryTick, setBootRetryTick] = useState(0);
   const lastExpiredNoticeRef = useRef(0);
   const authEpochRef = useRef(0);
   const meAbortRef = useRef(null);
@@ -226,12 +229,21 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     let active = true;
     clearLegacyAuthStorage();
+    setBootstrapping(true);
+    setBootError('');
 
     (async () => {
       const bootEpoch = authEpochRef.current;
       try {
-        const refreshed = await refreshAccessToken();
+        let refreshed = await refreshAccessToken();
         if (!active || bootEpoch !== authEpochRef.current) return;
+        if (refreshed?.reason === 'transient_error') {
+          await new Promise((resolve) => setTimeout(resolve, 800));
+          if (!active || bootEpoch !== authEpochRef.current) return;
+          refreshed = await refreshAccessToken();
+          if (!active || bootEpoch !== authEpochRef.current) return;
+        }
+
         if (refreshed?.access_token) {
           if (refreshed.user && (refreshed.user.id || refreshed.user.db_user_id)) {
             applyProfile(refreshed.user, refreshed.access_token);
@@ -245,14 +257,29 @@ export function AuthProvider({ children }) {
               setUser(EMPTY_USER);
             }
           }
+          setBootError('');
+        } else if (refreshed?.reason === 'transient_error') {
+          setBootError(
+            refreshed.error?.message ||
+              'Không thể kết nối tới máy chủ để kiểm tra phiên đăng nhập. Vui lòng thử lại.'
+          );
         } else {
           clearAccessToken();
           setUser(EMPTY_USER);
+          setBootError('');
         }
-      } catch {
+      } catch (err) {
         if (active && bootEpoch === authEpochRef.current) {
-          clearAccessToken();
-          setUser(EMPTY_USER);
+          if (err?.status === 401 || err?.status === 403) {
+            clearAccessToken();
+            setUser(EMPTY_USER);
+            setBootError('');
+          } else {
+            setBootError(
+              err?.message ||
+                'Không thể kết nối tới máy chủ để kiểm tra phiên đăng nhập. Vui lòng thử lại.'
+            );
+          }
         }
       } finally {
         if (active) {
@@ -280,7 +307,7 @@ export function AuthProvider({ children }) {
         loginAbortRef.current = null;
       }
     };
-  }, [applyProfile]);
+  }, [applyProfile, bootRetryTick]);
 
   useEffect(() => {
     const handleUnauthorized = (e) => {
@@ -308,13 +335,28 @@ export function AuthProvider({ children }) {
       try {
         authChannel = new window.BroadcastChannel(AUTH_CHANNEL_NAME);
         authChannel.onmessage = (event) => {
-          const msgType = event?.data?.type;
+          const data = event?.data;
+          const msgType = data?.type;
           if (msgType === 'logout' || msgType === 'logout-all') {
             bumpAuthEpoch();
             clearAccessToken();
             clearLegacyAuthStorage();
             clearProtectedImageCache();
+            setBootError('');
             setUser(EMPTY_USER);
+          } else if (
+            msgType === 'token-refreshed' &&
+            typeof data?.access_token === 'string' &&
+            data.access_token.trim()
+          ) {
+            const syncedToken = data.access_token.trim();
+            setAccessToken(syncedToken);
+            setBootError('');
+            if (data.user && (data.user.id || data.user.db_user_id)) {
+              setUser(buildUserState(data.user, syncedToken));
+            } else {
+              setUser((prev) => (prev.isAuthenticated ? { ...prev, token: syncedToken } : prev));
+            }
           }
         };
       } catch {
@@ -398,7 +440,9 @@ export function AuthProvider({ children }) {
             throw epochChangedError();
           }
           if (me && me.id) {
-            return applyProfile(me, res.access_token);
+            const applied = applyProfile(me, res.access_token);
+            broadcastAuthTokenSync(res.access_token, me);
+            return applied;
           }
         } catch (err) {
           if (loginEpoch !== authEpochRef.current) {
@@ -420,6 +464,7 @@ export function AuthProvider({ children }) {
           throw new Error('Không thể xác thực phiên đăng nhập từ máy chủ.');
         }
         setUser(nextUser);
+        broadcastAuthTokenSync(res.access_token, res);
         return nextUser;
       } finally {
         if (loginAbortRef.current === loginController) {
@@ -435,6 +480,7 @@ export function AuthProvider({ children }) {
       bumpAuthEpoch();
       if (newToken) {
         setAccessToken(newToken);
+        broadcastAuthTokenSync(newToken, null);
       }
       setUser((prev) =>
         prev.isAuthenticated
@@ -450,15 +496,14 @@ export function AuthProvider({ children }) {
   );
 
   const logout = useCallback(() => {
-    const hadToken = Boolean(getAccessToken());
     bumpAuthEpoch();
-    if (hadToken) {
-      KmaApi.post('/auth/logout', {}, { skipAuthEvents: true, skipRefreshRetry: true }).catch(() => {});
-    }
+    // Always call /auth/logout so the HttpOnly refresh cookie is revoked even if the in-memory token already cleared
+    KmaApi.post('/auth/logout', {}, { skipAuthEvents: true, skipRefreshRetry: true }).catch(() => {});
     clearAccessToken();
     clearLegacyAuthStorage();
     clearProtectedImageCache();
     broadcastAuthMessage({ type: 'logout' });
+    setBootError('');
     setUser(EMPTY_USER);
   }, [bumpAuthEpoch]);
 
@@ -477,10 +522,66 @@ export function AuthProvider({ children }) {
     setUser(EMPTY_USER);
   }, [bumpAuthEpoch]);
 
+  const retryBootstrap = useCallback(() => {
+    setBootRetryTick((t) => t + 1);
+  }, []);
+
   const contextValue = useMemo(
-    () => ({ user, bootstrapping, login, logout, logoutAll, refreshProfile, updateSessionToken }),
-    [user, bootstrapping, login, logout, logoutAll, refreshProfile, updateSessionToken]
+    () => ({
+      user,
+      bootstrapping,
+      bootError,
+      retryBootstrap,
+      login,
+      logout,
+      logoutAll,
+      refreshProfile,
+      updateSessionToken,
+    }),
+    [user, bootstrapping, bootError, retryBootstrap, login, logout, logoutAll, refreshProfile, updateSessionToken]
   );
+
+  if (bootError && !user.isAuthenticated) {
+    return (
+      <AuthContext.Provider value={contextValue}>
+        <div
+          style={{
+            minHeight: '100vh',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 20,
+            background: 'var(--color-bg, #F8FAFC)',
+          }}
+        >
+          <div className="card" style={{ maxWidth: 440, width: '100%' }}>
+            <div className="card-body" style={{ textAlign: 'center', padding: 28 }}>
+              <h2 style={{ fontSize: 18, marginBottom: 8 }}>Kết nối máy chủ tạm gián đoạn</h2>
+              <p style={{ fontSize: 14, color: 'var(--color-text-secondary)', marginBottom: 20, lineHeight: 1.6 }}>
+                {bootError}
+              </p>
+              <div style={{ display: 'flex', gap: 10, justifyContent: 'center', flexWrap: 'wrap' }}>
+                <button type="button" className="btn btn-primary btn-sm" onClick={retryBootstrap}>
+                  Thử kết nối lại
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  onClick={() => {
+                    clearAccessToken();
+                    setBootError('');
+                    setUser(EMPTY_USER);
+                  }}
+                >
+                  Về trang đăng nhập
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </AuthContext.Provider>
+    );
+  }
 
   return <AuthContext.Provider value={contextValue}>{children}</AuthContext.Provider>;
 }

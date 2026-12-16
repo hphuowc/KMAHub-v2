@@ -432,6 +432,11 @@ class EventModerationRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=300)
 
 
+class EventTransferOrganizerRequest(BaseModel):
+    new_organizer_id: str = Field(..., min_length=1, max_length=36)
+    reason: Optional[str] = Field(default=None, max_length=300)
+
+
 class ActionReasonRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=300)
 

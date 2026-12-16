@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import { formatShortDate, formatTimeOnly, deriveSemester } from '../../core/dataStore.js';
@@ -36,9 +36,21 @@ export default function HistoryPage() {
   const [monthFilter, setMonthFilter] = useState(() => searchParams.get('month') || '');
   const [yearFilter, setYearFilter] = useState(() => searchParams.get('year') || '');
   const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
+  const lastSyncedSearchRef = useRef(searchParams.toString());
 
   useEffect(() => {
-    const next = new URLSearchParams(searchParams);
+    const current = searchParams.toString();
+    if (current === lastSyncedSearchRef.current) return;
+    lastSyncedSearchRef.current = current;
+    setSemesterFilter(searchParams.get('semester') || 'all');
+    setStatusFilter(searchParams.get('status') || 'all');
+    setMonthFilter(searchParams.get('month') || '');
+    setYearFilter(searchParams.get('year') || '');
+    setSearchTerm(searchParams.get('q') || '');
+  }, [searchParams]);
+
+  useEffect(() => {
+    const next = new URLSearchParams(lastSyncedSearchRef.current);
     if (semesterFilter !== 'all') next.set('semester', semesterFilter);
     else next.delete('semester');
     if (statusFilter !== 'all') next.set('status', statusFilter);
@@ -49,10 +61,12 @@ export default function HistoryPage() {
     else next.delete('year');
     if (searchTerm.trim()) next.set('q', searchTerm.trim());
     else next.delete('q');
-    if (next.toString() !== searchParams.toString()) {
+    const nextStr = next.toString();
+    if (nextStr !== lastSyncedSearchRef.current) {
+      lastSyncedSearchRef.current = nextStr;
       setSearchParams(next, { replace: true });
     }
-  }, [semesterFilter, statusFilter, monthFilter, yearFilter, searchTerm, searchParams, setSearchParams]);
+  }, [semesterFilter, statusFilter, monthFilter, yearFilter, searchTerm, setSearchParams]);
 
   const loadHistory = useCallback(async () => {
     setLoading(true);
@@ -172,7 +186,7 @@ export default function HistoryPage() {
     [filtered]
   );
   const validCount = filtered.filter((r) => r.status === 'valid').length;
-  const pendingCount = filtered.filter((r) => r.status !== 'valid').length;
+  const pendingCount = filtered.filter((r) => r.status === 'pending' || r.status === 'incomplete').length;
 
   return (
     <div className="history-page">
@@ -225,6 +239,7 @@ export default function HistoryPage() {
                 { key: 'valid', label: 'Hợp lệ' },
                 { key: 'pending', label: 'Chờ duyệt bù' },
                 { key: 'incomplete', label: 'Thiếu lượt' },
+                { key: 'blocked', label: 'Bị khóa/hủy' },
               ].map((t) => (
                 <button
                   key={t.key}
@@ -397,10 +412,12 @@ export default function HistoryPage() {
                               ? 'badge-success'
                               : r.status === 'pending'
                               ? 'badge-warning'
+                              : r.status === 'blocked'
+                              ? 'badge-neutral'
                               : 'badge-error'
                           }`}
                         >
-                          {r.statusLabel}
+                          {r.status === 'blocked' ? r.statusLabel || 'Sự kiện bị khóa/hủy' : r.statusLabel}
                         </span>
                       </td>
                     </tr>
@@ -420,10 +437,12 @@ export default function HistoryPage() {
                           ? 'badge-success'
                           : r.status === 'pending'
                           ? 'badge-warning'
+                          : r.status === 'blocked'
+                          ? 'badge-neutral'
                           : 'badge-error'
                       }`}
                     >
-                      {r.statusLabel}
+                      {r.status === 'blocked' ? r.statusLabel || 'Sự kiện bị khóa/hủy' : r.statusLabel}
                     </span>
                   </div>
 

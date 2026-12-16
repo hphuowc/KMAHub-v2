@@ -366,10 +366,10 @@ export default function AttendancePage() {
 
     const verb = action === 'approve' ? 'phê duyệt' : 'từ chối';
     setBulkBusy(true);
+    let totalSucceeded = 0;
+    let totalSkipped = 0;
+    let totalFailed = 0;
     try {
-      let totalSucceeded = 0;
-      let totalSkipped = 0;
-      let totalFailed = 0;
       let lastRes = null;
       const CHUNK = 500;
       const totalChunks = Math.ceil(ids.length / CHUNK);
@@ -405,6 +405,9 @@ export default function AttendancePage() {
       clearSelection();
       await loadRecords();
     } catch (err) {
+      if (totalSucceeded > 0) {
+        await loadRecords();
+      }
       toast.error(
         err.message ||
           (action === 'approve'
@@ -441,9 +444,9 @@ export default function AttendancePage() {
 
     const verb = action === 'approve' ? 'phê duyệt' : 'từ chối';
     setBulkBusy(true);
+    let totalSucceeded = 0;
+    let totalSkipped = 0;
     try {
-      let totalSucceeded = 0;
-      let totalSkipped = 0;
       let lastRes = null;
       const CHUNK = 500;
       const totalChunks = Math.ceil(ids.length / CHUNK);
@@ -478,6 +481,9 @@ export default function AttendancePage() {
       clearSelection();
       await loadRecords();
     } catch (err) {
+      if (totalSucceeded > 0) {
+        await loadRecords();
+      }
       toast.error(
         err.message ||
           (action === 'approve'
