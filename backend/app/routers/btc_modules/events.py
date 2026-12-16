@@ -38,6 +38,7 @@ from ...services.event_helpers import (
     LOCKED_DURING_LIVE_WINDOW_FIELDS,
     compute_effective_status,
     count_active_registrations,
+    format_overlap_time_range,
     perform_event_deletion,
     safe_delete_event_banner,
     serialize_event,
@@ -537,6 +538,8 @@ def update_event(
 
     old_status = ev.status
     old_banner_url = ev.banner_url
+    old_start_time = ev.start_time
+    old_end_time = ev.end_time
     for field, val in update_data.items():
         setattr(ev, field, val)
 
@@ -587,6 +590,65 @@ def update_event(
             ev.status = "ongoing"
         else:
             ev.status = "ended"
+
+    schedule_changed = (ev.start_time != old_start_time) or (ev.end_time != old_end_time)
+    if (
+        schedule_changed
+        and ev.status != "cancelled"
+        and ev.moderation_status != "locked"
+        and ev.start_time is not None
+        and ev.end_time is not None
+    ):
+        rescheduled_user_ids = [
+            row[0]
+            for row in db.query(EventRegistration.user_id)
+            .filter(
+                EventRegistration.event_id == ev.id,
+                EventRegistration.status == "registered",
+            )
+            .distinct()
+            .all()
+        ]
+        if rescheduled_user_ids:
+            conflict_rows = (
+                db.query(EventRegistration.user_id, Event.title, Event.start_time, Event.id)
+                .join(Event, Event.id == EventRegistration.event_id)
+                .filter(
+                    EventRegistration.user_id.in_(rescheduled_user_ids),
+                    EventRegistration.status == "registered",
+                    Event.id != ev.id,
+                    Event.status != "cancelled",
+                    Event.moderation_status != "locked",
+                    Event.start_time < ev.end_time,
+                    Event.end_time > ev.start_time,
+                )
+                .order_by(Event.start_time.asc(), Event.id.asc())
+                .all()
+            )
+            first_conflict_title_by_user: dict[str, str] = {}
+            for stu_uid, other_title, _, _ in conflict_rows:
+                if stu_uid not in first_conflict_title_by_user:
+                    first_conflict_title_by_user[stu_uid] = other_title
+
+            new_range_str = format_overlap_time_range(ev)
+            for stu_uid, other_title in first_conflict_title_by_user.items():
+                db.add(
+                    Notification(
+                        user_id=stu_uid,
+                        event_id=ev.id,
+                        target_role="student",
+                        title="Cảnh báo trùng lịch sự kiện sau khi đổi giờ",
+                        content=(
+                            f'Sự kiện "{ev.title}" vừa đổi lịch sang {new_range_str}, '
+                            f'bị trùng khung giờ với sự kiện "{other_title}" bạn đã đăng ký. '
+                            "Hệ thống chỉ ghi nhận điểm danh & ĐRL cho tối đa 1 sự kiện trong khung giờ trùng — "
+                            "vui lòng kiểm tra lại tại Sự kiện của tôi."
+                        ),
+                        type="warning",
+                        link="/student/my-events",
+                        created_at=now,
+                    )
+                )
 
     if agendas_payload is not None:
         db.query(EventAgenda).filter(EventAgenda.event_id == ev.id).delete(synchronize_session=False)

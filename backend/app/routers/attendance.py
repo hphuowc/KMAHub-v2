@@ -37,7 +37,11 @@ from ..schemas.schemas import (
     AttendanceSessionResponse,
     AttendanceVerifyResponse,
 )
-from ..services.event_helpers import evaluate_student_event_drl
+from ..services.event_helpers import (
+    evaluate_student_event_drl,
+    find_overlapping_participated_event,
+    format_overlap_time_range,
+)
 from ..services.gps_geofence import is_within_geofence
 from ..services.face_ai import (
     PASSIVE_STRONG_SPOOF_THRESHOLD,
@@ -358,7 +362,40 @@ def create_attendance_session(
         "Bạn đang tạo phiên điểm danh quá nhanh. Vui lòng chờ một lát rồi thử lại.",
     )
 
+    if current_user.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ tài khoản Sinh viên mới có thể thực hiện điểm danh.",
+        )
+
+    # Global lock order: User (FOR UPDATE) -> Event -> EventRegistration -> AttendanceChallenge
+    student_id = current_user.id
+    db.rollback()
+    locked_user = (
+        db.query(User)
+        .filter(User.id == student_id, User.is_active == True)  # noqa: E712
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not locked_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+        )
+    current_user = locked_user
+
     event = _assert_student_event_ready(db, payload.event_id, current_user)
+    conflict_ev = find_overlapping_participated_event(db, current_user.id, event)
+    if conflict_ev is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f'Bạn đã có lượt điểm danh/đơn bù tại sự kiện "{conflict_ev.title}" '
+                f"({format_overlap_time_range(conflict_ev)}) trùng khung giờ. "
+                "Hệ thống chỉ ghi nhận tối đa 1 sự kiện trong cùng khung giờ."
+            ),
+        )
     cfg = get_runtime_config(db)
     now = vn_now()
     phase = _assert_phase_open_and_unclaimed(db, event, current_user, payload.check_type, cfg, now)
@@ -514,6 +551,17 @@ def _verify_phase1_precheck(
         cfg = get_runtime_config(db)
 
         phase = _assert_phase_open_and_unclaimed(db, event, current_user, raw_phase, cfg, now)
+
+        conflict_ev = find_overlapping_participated_event(db, current_user.id, event)
+        if conflict_ev is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f'Bạn đã có lượt điểm danh/đơn bù tại sự kiện "{conflict_ev.title}" '
+                    f"({format_overlap_time_range(conflict_ev)}) trùng khung giờ. "
+                    "Hệ thống chỉ ghi nhận tối đa 1 sự kiện trong cùng khung giờ."
+                ),
+            )
 
         if not cleaned_nonce:
             if mode == "kiosk_qr":
@@ -737,16 +785,22 @@ def _verify_phase3_commit(
         is_exact_sha_replay = bool(ctx["is_exact_sha_replay"])
         has_registered_profile = bool(ctx["has_registered_profile"])
 
-        current_user = db.query(User).filter(User.id == user_id, User.is_active == True).first()  # noqa: E712
+        # Global lock order: User (FOR UPDATE) -> Event (shared) -> AttendanceChallenge / EventRegistration -> Attendance -> MakeupRequest
+        # Acquiring User FOR UPDATE as the very first query serializes concurrent overlapping /verify commits.
+        current_user = (
+            db.query(User)
+            .filter(User.id == user_id, User.is_active == True)  # noqa: E712
+            .with_for_update()
+            .first()
+        )
         if not current_user:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
             )
 
-        # Global lock order: Event (shared) -> AttendanceChallenge / EventRegistration -> Attendance -> MakeupRequest
         fresh_ev = (
-            db.query(Event.id, Event.title, Event.status, Event.moderation_status, Event.midcheck_enabled)
+            db.query(Event)
             .filter(Event.id == event_id)
             .with_for_update(read=True)
             .first()
@@ -757,6 +811,17 @@ def _verify_phase3_commit(
                 detail="Sự kiện hiện đang bị khóa hoặc đã hủy.",
             )
         event_title = fresh_ev.title
+
+        conflict_ev = find_overlapping_participated_event(db, user_id, fresh_ev)
+        if conflict_ev is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f'Bạn đã có lượt điểm danh/đơn bù tại sự kiện "{conflict_ev.title}" '
+                    f"({format_overlap_time_range(conflict_ev)}) trùng khung giờ. "
+                    "Hệ thống chỉ ghi nhận tối đa 1 sự kiện trong cùng khung giờ."
+                ),
+            )
 
         now = vn_now()
         locked_challenge = (

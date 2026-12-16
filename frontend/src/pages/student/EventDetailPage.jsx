@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Link, useSearchParams, useParams, useNavigate, useLocation } from 'react-router-dom';
 import { KmaApi, isAbortError } from '../../core/api.js';
 import {
@@ -12,10 +12,12 @@ import {
   broadcastEventsChanged,
   isManualPhaseActive,
   canCancelRegistration,
+  findConflictingRegisteredEvent,
   phaseLabelVN,
   copyTextToClipboard,
 } from '../../core/listUtils.js';
 import { downloadEventIcs, buildGoogleCalendarUrl } from '../../core/calendarUtils.js';
+import { useAuth } from '../../context/AuthContext.jsx';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
@@ -26,12 +28,15 @@ export default function EventDetailPage() {
   const [searchParams] = useSearchParams();
   const location = useLocation();
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const isStudent = user?.role === 'student';
   const { refreshNotifications } = useNotifications();
   const { toast, confirm } = useFeedback();
   const fromMyEvents = location.state?.from === 'my-events';
 
   const reqId = eventId || searchParams.get('event') || '';
   const [ev, setEv] = useState(null);
+  const [registeredEvents, setRegisteredEvents] = useState([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
   const [busy, setBusy] = useState(false);
@@ -55,14 +60,23 @@ export default function EventDetailPage() {
     setLoading(true);
     setErrorMsg('');
     try {
-      const data = await KmaApi.get(`/events/${encodeURIComponent(reqId)}`, {
-        signal: controller.signal,
-      });
+      const [data, regRes] = await Promise.all([
+        KmaApi.get(`/events/${encodeURIComponent(reqId)}`, {
+          signal: controller.signal,
+        }),
+        isStudent
+          ? KmaApi.get('/events?registered_only=true', {
+              signal: controller.signal,
+            }).catch(() => [])
+          : Promise.resolve([]),
+      ]);
       if (reqSeqRef.current !== seqId) return;
       setEv(data);
+      setRegisteredEvents(Array.isArray(regRes) ? regRes : []);
     } catch (err) {
       if (isAbortError(err) || reqSeqRef.current !== seqId) return;
       setEv(null);
+      setRegisteredEvents([]);
       setErrorMsg(err.message || 'Không tìm thấy sự kiện yêu cầu.');
     } finally {
       if (reqSeqRef.current === seqId) {
@@ -72,7 +86,7 @@ export default function EventDetailPage() {
         loadAbortRef.current = null;
       }
     }
-  }, [reqId]);
+  }, [reqId, isStudent]);
 
   useEffect(() => {
     loadDetail();
@@ -87,6 +101,19 @@ export default function EventDetailPage() {
   useEffect(() => {
     if (ev?.title) document.title = `${ev.title} — KMA Hub`;
   }, [ev?.title]);
+
+  const conflictEv = useMemo(() => {
+    if (
+      !ev ||
+      ev.is_registered ||
+      ev.status === 'ended' ||
+      ev.status === 'cancelled' ||
+      ev.moderation_status === 'locked'
+    ) {
+      return null;
+    }
+    return findConflictingRegisteredEvent(ev, registeredEvents);
+  }, [ev, registeredEvents]);
 
   if (loading) {
     return (
@@ -146,7 +173,7 @@ export default function EventDetailPage() {
   };
 
   const handleRegister = async () => {
-    if (busy || isFull) return;
+    if (busy || isFull || conflictEv) return;
     setBusy(true);
     try {
       const res = await KmaApi.post(`/events/${encodeURIComponent(ev.id)}/register`);
@@ -159,6 +186,11 @@ export default function EventDetailPage() {
               current_seats: typeof nextSeats === 'number' ? nextSeats : prev.current_seats + 1,
             }
           : prev
+      );
+      setRegisteredEvents((prev) =>
+        prev.some((item) => String(item.id) === String(ev.id))
+          ? prev
+          : [...prev, { ...ev, is_registered: true }]
       );
       toast.success(res?.message || `Đăng ký tham gia "${ev.title}" thành công!`);
       broadcastEventsChanged();
@@ -195,6 +227,7 @@ export default function EventDetailPage() {
             }
           : prev
       );
+      setRegisteredEvents((prev) => prev.filter((item) => String(item.id) !== String(ev.id)));
       toast.info(res?.message || `Đã hủy đăng ký "${ev.title}".`);
       broadcastEventsChanged();
     } catch (err) {
@@ -402,6 +435,28 @@ export default function EventDetailPage() {
                 )}
               </div>
 
+              {conflictEv && (
+                <div className="notice notice-warning" role="alert" style={{ marginBottom: 16 }}>
+                  <div className="notice-title">Trùng khung giờ sự kiện</div>
+                  <p>
+                    Sự kiện này bị trùng giờ với &ldquo;<strong>{conflictEv.title}</strong>&rdquo; (
+                    {formatEventTimeRange(conflictEv.start_time, conflictEv.end_time)}) mà bạn đã
+                    đăng ký. Nếu muốn tham gia sự kiện này, hãy hủy đăng ký sự kiện cũ trước.
+                  </p>
+                  <div className="notice-actions">
+                    <Link
+                      to={`/student/events/${encodeURIComponent(conflictEv.id)}`}
+                      className="btn btn-outline btn-sm"
+                    >
+                      Xem sự kiện đang trùng
+                    </Link>
+                    <Link to="/student/my-events" className="btn btn-ghost btn-sm">
+                      Mở Sự kiện của tôi
+                    </Link>
+                  </div>
+                </div>
+              )}
+
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {ev.status === 'cancelled' ? (
                   <button type="button" className="btn btn-outline btn-block" disabled>
@@ -435,7 +490,12 @@ export default function EventDetailPage() {
                   <button
                     type="button"
                     className="btn btn-primary btn-block"
-                    disabled={busy || !ev.registration_open || isFull}
+                    disabled={busy || !ev.registration_open || isFull || Boolean(conflictEv)}
+                    title={
+                      conflictEv
+                        ? `Trùng giờ với "${conflictEv.title}". Hủy sự kiện cũ nếu muốn đổi.`
+                        : undefined
+                    }
                     onClick={handleRegister}
                   >
                     {busy
@@ -444,6 +504,8 @@ export default function EventDetailPage() {
                       ? 'Đã đóng đăng ký'
                       : isFull
                       ? 'Đã hết chỗ'
+                      : conflictEv
+                      ? 'Trùng lịch sự kiện'
                       : 'Đăng ký tham gia'}
                   </button>
                 )}
@@ -519,7 +581,12 @@ export default function EventDetailPage() {
             <button
               type="button"
               className="btn btn-primary btn-block"
-              disabled={busy || !ev.registration_open || isFull}
+              disabled={busy || !ev.registration_open || isFull || Boolean(conflictEv)}
+              title={
+                conflictEv
+                  ? `Trùng giờ với "${conflictEv.title}". Hủy sự kiện cũ nếu muốn đổi.`
+                  : undefined
+              }
               onClick={handleRegister}
             >
               {busy
@@ -528,6 +595,8 @@ export default function EventDetailPage() {
                 ? 'Đã đóng ĐK'
                 : isFull
                 ? 'Đã hết chỗ'
+                : conflictEv
+                ? 'Trùng lịch sự kiện'
                 : 'Đăng ký ngay'}
             </button>
           )}

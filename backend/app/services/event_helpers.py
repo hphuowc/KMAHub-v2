@@ -463,6 +463,98 @@ def sync_event_seats(db: Session, ev: Event, for_update: bool = True) -> int:
     return live
 
 
+def format_overlap_time_range(ev: Event) -> str:
+    """Formats an event's [start_time, end_time] concisely for overlap warning/error messages."""
+    if not ev or ev.start_time is None or ev.end_time is None:
+        return ""
+    if ev.start_time.date() == ev.end_time.date():
+        return f"{ev.start_time.strftime('%H:%M')} - {ev.end_time.strftime('%H:%M %d/%m/%Y')}"
+    if ev.start_time.year == ev.end_time.year:
+        return f"{ev.start_time.strftime('%H:%M %d/%m')} - {ev.end_time.strftime('%H:%M %d/%m')}"
+    return f"{ev.start_time.strftime('%H:%M %d/%m/%Y')} - {ev.end_time.strftime('%H:%M %d/%m/%Y')}"
+
+
+def find_overlapping_registered_event(
+    db: Session,
+    user_id: str,
+    target_event: Event,
+) -> Optional[Event]:
+    """
+    Layer-1 schedule overlap guard: returns the earliest conflicting active Event (id != target_event.id)
+    where `user_id` currently holds a `registered` EventRegistration and
+    `other.start_time < target.end_time AND other.end_time > target.start_time`.
+    Back-to-back events (end == start), cancelled events, and admin-locked events do NOT overlap.
+    """
+    if not target_event or target_event.start_time is None or target_event.end_time is None:
+        return None
+    return (
+        db.query(Event)
+        .join(EventRegistration, EventRegistration.event_id == Event.id)
+        .filter(
+            EventRegistration.user_id == user_id,
+            EventRegistration.status == "registered",
+            Event.id != target_event.id,
+            Event.status != "cancelled",
+            Event.moderation_status != "locked",
+            Event.start_time < target_event.end_time,
+            Event.end_time > target_event.start_time,
+        )
+        .order_by(Event.start_time.asc(), Event.id.asc())
+        .first()
+    )
+
+
+def find_overlapping_participated_event(
+    db: Session,
+    user_id: str,
+    target_event: Event,
+) -> Optional[Event]:
+    """
+    Layer-2 schedule overlap guard: returns the earliest conflicting active Event (id != target_event.id)
+    overlapping [target_event.start_time, target_event.end_time] in which `user_id` already has active participation:
+    - an Attendance row with validation_status in (VALID, MANUAL_APPROVED, PENDING_REVIEW) or is_valid=True, OR
+    - a MakeupRequest row with status in (APPROVED, PENDING_REVIEW).
+    REJECTED / INVALID rows, cancelled events, admin-locked events, and back-to-back events never block.
+    """
+    if not target_event or target_event.start_time is None or target_event.end_time is None:
+        return None
+
+    att_exists = (
+        db.query(Attendance.id)
+        .filter(
+            Attendance.event_id == Event.id,
+            Attendance.user_id == user_id,
+            or_(
+                Attendance.validation_status.in_(["VALID", "MANUAL_APPROVED", "PENDING_REVIEW"]),
+                Attendance.is_valid == True,  # noqa: E712
+            ),
+        )
+        .exists()
+    )
+    makeup_exists = (
+        db.query(MakeupRequest.id)
+        .filter(
+            MakeupRequest.event_id == Event.id,
+            MakeupRequest.user_id == user_id,
+            MakeupRequest.status.in_(["APPROVED", "PENDING_REVIEW"]),
+        )
+        .exists()
+    )
+    return (
+        db.query(Event)
+        .filter(
+            Event.id != target_event.id,
+            Event.status != "cancelled",
+            Event.moderation_status != "locked",
+            Event.start_time < target_event.end_time,
+            Event.end_time > target_event.start_time,
+            or_(att_exists, makeup_exists),
+        )
+        .order_by(Event.start_time.asc(), Event.id.asc())
+        .first()
+    )
+
+
 def serialize_event(
     db: Session,
     ev: Event,

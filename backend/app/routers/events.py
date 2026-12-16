@@ -27,6 +27,8 @@ from ..services.event_helpers import (
     sync_event_seats,
     compute_effective_status,
     count_active_registrations,
+    find_overlapping_registered_event,
+    format_overlap_time_range,
 )
 from ..services.system_config_service import get_runtime_config, record_audit_log
 
@@ -225,19 +227,24 @@ def register_event(
             detail="Chỉ tài khoản Sinh viên mới có thể đăng ký tham gia sự kiện.",
         )
 
-    # Global lock order: User (shared) -> Event (FOR UPDATE) -> EventRegistration (FOR UPDATE)
-    # Zero contention across students; closes cancelled->registered re-registration race vs delete_user.
-    locked_user_row = (
-        db.query(User.id)
-        .filter(User.id == current_user.id)
-        .with_for_update(read=True)
+    # Global lock order: User (FOR UPDATE) -> Event (FOR UPDATE) -> EventRegistration (FOR UPDATE)
+    # Serializes concurrent registrations per student to prevent 2-tab double-registration across
+    # overlapping events and closes cancelled->registered re-registration race vs delete_user.
+    student_id = current_user.id
+    db.rollback()
+    locked_user = (
+        db.query(User)
+        .filter(User.id == student_id, User.is_active == True)  # noqa: E712
+        .populate_existing()
+        .with_for_update()
         .first()
     )
-    if not locked_user_row:
+    if not locked_user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
         )
+    current_user = locked_user
 
     ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
     if not ev:
@@ -272,6 +279,17 @@ def register_event(
         return MessageResponse(
             message="Bạn đã đăng ký tham gia sự kiện này rồi.",
             data={"is_registered": True, "current_seats": live_seats},
+        )
+
+    conflict_ev = find_overlapping_registered_event(db, current_user.id, ev)
+    if conflict_ev is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f'Bạn đã đăng ký sự kiện "{conflict_ev.title}" '
+                f"({format_overlap_time_range(conflict_ev)}) bị trùng khung giờ với sự kiện này. "
+                "Vui lòng hủy đăng ký sự kiện cũ nếu muốn đổi."
+            ),
         )
 
     live_count = count_active_registrations(db, ev.id, for_update=True)

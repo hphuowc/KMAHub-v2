@@ -596,6 +596,31 @@
   background: var(--color-error);
 }
 
+.event-conflict-hint {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background-color: var(--color-warning-bg);
+  border: 1px solid rgba(180, 83, 9, 0.22);
+  font-size: 12px;
+  line-height: 1.45;
+  color: #78350F;
+}
+
+.event-conflict-hint-link {
+  display: inline-block;
+  margin-left: 6px;
+  font-weight: 600;
+  color: var(--color-warning);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  white-space: nowrap;
+}
+
+.event-conflict-hint-link:hover {
+  color: #78350F;
+}
+
 .student-load-more-wrap {
   display: flex;
   justify-content: center;

@@ -196,6 +196,60 @@ export function canCancelRegistration(ev) {
   return true;
 }
 
+function parseEventTimestampMs(iso) {
+  if (!iso) return null;
+  const ms = new Date(normalizeVietnamIso(iso)).getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Finds the first active event in `registeredEvents` whose time window strictly overlaps
+ * `targetEvent` (`otherStart < targetEnd && otherEnd > targetStart`), excluding `targetEvent` itself.
+ * Does not skip already-registered targets (used to detect overlaps among registered events).
+ */
+export function findConflictingPeerEvent(targetEvent, registeredEvents) {
+  if (!targetEvent?.start_time || !targetEvent?.end_time) return null;
+  if (!Array.isArray(registeredEvents) || registeredEvents.length === 0) return null;
+
+  const targetStart = parseEventTimestampMs(targetEvent.start_time);
+  const targetEnd = parseEventTimestampMs(targetEvent.end_time);
+  if (targetStart === null || targetEnd === null) return null;
+
+  const targetId =
+    targetEvent.id !== undefined && targetEvent.id !== null ? String(targetEvent.id) : null;
+
+  for (const other of registeredEvents) {
+    if (!other || !other.start_time || !other.end_time) continue;
+    if (
+      targetId !== null &&
+      other.id !== undefined &&
+      other.id !== null &&
+      String(other.id) === targetId
+    ) {
+      continue;
+    }
+    if (other.status === 'cancelled' || other.moderation_status === 'locked') continue;
+
+    const otherStart = parseEventTimestampMs(other.start_time);
+    const otherEnd = parseEventTimestampMs(other.end_time);
+    if (otherStart === null || otherEnd === null) continue;
+
+    if (otherStart < targetEnd && otherEnd > targetStart) {
+      return other;
+    }
+  }
+  return null;
+}
+
+/**
+ * Finds the first active registered event conflicting with an unregistered `targetEvent`.
+ * Returns `null` if `targetEvent` is already registered or lacks valid start/end times.
+ */
+export function findConflictingRegisteredEvent(targetEvent, registeredEvents) {
+  if (!targetEvent || targetEvent.is_registered) return null;
+  return findConflictingPeerEvent(targetEvent, registeredEvents);
+}
+
 /**
  * Formats an attendance phase code into Vietnamese display label.
  * Accepts either a string fallback or an options object `{ short?: boolean, fallback?: string }`.

@@ -10,6 +10,7 @@ import {
   subscribeEventsChanged,
   isManualPhaseActive,
   canCancelRegistration,
+  findConflictingPeerEvent,
 } from '../../core/listUtils.js';
 import { useClientPagination } from '../../hooks/useClientPagination.js';
 import Pagination from '../../components/Pagination.jsx';
@@ -84,6 +85,17 @@ export default function MyEventsPage() {
       upcoming: myEvents.filter((e) => e.status === 'upcoming').length,
       ended: myEvents.filter((e) => e.status === 'ended').length,
     }),
+    [myEvents]
+  );
+
+  const activeRegisteredEvents = useMemo(
+    () =>
+      myEvents.filter(
+        (e) =>
+          e.status !== 'cancelled' &&
+          e.moderation_status !== 'locked' &&
+          e.status !== 'ended'
+      ),
     [myEvents]
   );
 
@@ -233,6 +245,13 @@ export default function MyEventsPage() {
                 <tbody>
                   {paged.map((ev) => {
                     const canCancel = canCancelRegistration(ev);
+                    const isActiveRegistered =
+                      ev.status !== 'cancelled' &&
+                      ev.moderation_status !== 'locked' &&
+                      ev.status !== 'ended';
+                    const conflictEv = isActiveRegistered
+                      ? findConflictingPeerEvent(ev, activeRegisteredEvents)
+                      : null;
                     const deadlineMs = ev.registration_deadline
                       ? new Date(normalizeVietnamIso(ev.registration_deadline)).getTime()
                       : Number.NaN;
@@ -258,6 +277,12 @@ export default function MyEventsPage() {
                           >
                             {ev.location_name}
                           </div>
+                          {conflictEv && (
+                            <div className="event-conflict-hint" role="status" style={{ marginTop: 6 }}>
+                              Trùng khung giờ với &ldquo;{conflictEv.title}&rdquo; — chỉ được điểm
+                              danh &amp; nhận ĐRL 1 trong 2 sự kiện.
+                            </div>
+                          )}
                         </td>
                         <td style={{ whiteSpace: 'nowrap' }}>
                           <div>{formatEventTimeRange(ev.start_time, ev.end_time)}</div>
@@ -282,7 +307,12 @@ export default function MyEventsPage() {
                         <td>
                           <span className="badge badge-warning">+{ev.drl_points} ĐRL</span>
                         </td>
-                        <td><EventStatusBadge status={ev.status} /></td>
+                        <td>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                            <EventStatusBadge status={ev.status} />
+                            {conflictEv && <span className="badge badge-warning">Trùng lịch</span>}
+                          </div>
+                        </td>
                         <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                           <div style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
                             <Link
@@ -337,6 +367,13 @@ export default function MyEventsPage() {
             <div className="kma-mobile-card-list">
               {paged.map((ev) => {
                 const canCancel = canCancelRegistration(ev);
+                const isActiveRegistered =
+                  ev.status !== 'cancelled' &&
+                  ev.moderation_status !== 'locked' &&
+                  ev.status !== 'ended';
+                const conflictEv = isActiveRegistered
+                  ? findConflictingPeerEvent(ev, activeRegisteredEvents)
+                  : null;
                 const deadlineMs = ev.registration_deadline
                   ? new Date(normalizeVietnamIso(ev.registration_deadline)).getTime()
                   : Number.NaN;
@@ -382,7 +419,15 @@ export default function MyEventsPage() {
 
                     <div className="kma-mobile-card-badges">
                       <span className="badge badge-warning">+{ev.drl_points} ĐRL</span>
+                      {conflictEv && <span className="badge badge-warning">Trùng lịch</span>}
                     </div>
+
+                    {conflictEv && (
+                      <div className="event-conflict-hint" role="status" style={{ marginTop: 8 }}>
+                        Trùng khung giờ với &ldquo;{conflictEv.title}&rdquo; — chỉ được điểm danh
+                        &amp; nhận ĐRL 1 trong 2 sự kiện.
+                      </div>
+                    )}
 
                     <div className="kma-mobile-card-actions">
                       <Link

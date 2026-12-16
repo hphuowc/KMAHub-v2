@@ -13,6 +13,7 @@ import {
   subscribeEventsChanged,
   isManualPhaseActive,
   canCancelRegistration,
+  findConflictingRegisteredEvent,
 } from '../../core/listUtils.js';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
@@ -139,6 +140,14 @@ export default function HomePage() {
       upcoming: events.filter((e) => e.status === 'upcoming').length,
       ended: events.filter((e) => e.status === 'ended').length,
     }),
+    [events]
+  );
+
+  const registeredActiveEvents = useMemo(
+    () =>
+      events.filter(
+        (e) => e.is_registered && e.status !== 'cancelled' && e.moderation_status !== 'locked'
+      ),
     [events]
   );
 
@@ -435,6 +444,14 @@ export default function HomePage() {
               const fillPct = maxSeats > 0 ? Math.min(100, Math.round((curSeats / maxSeats) * 100)) : 0;
               const isFull = maxSeats > 0 && curSeats >= maxSeats;
               const isAlmostFull = !isFull && maxSeats > 0 && fillPct >= 85;
+              const isRegistrableStatus =
+                ev.status !== 'ended' &&
+                ev.status !== 'cancelled' &&
+                ev.moderation_status !== 'locked';
+              const conflictEv =
+                !isRegistered && isRegistrableStatus
+                  ? findConflictingRegisteredEvent(ev, registeredActiveEvents)
+                  : null;
 
               return (
                 <div key={ev.id} className="event-card card-hover" data-category={ev.category_slug}>
@@ -472,6 +489,11 @@ export default function HomePage() {
                             }}
                           >
                             Đã đăng ký
+                          </span>
+                        )}
+                        {conflictEv && (
+                          <span className="badge badge-warning" style={{ fontWeight: 700 }}>
+                            Trùng lịch
                           </span>
                         )}
                       </div>
@@ -563,6 +585,21 @@ export default function HomePage() {
                         />
                       </div>
                     </div>
+
+                    {conflictEv && (
+                      <div className="event-conflict-hint" role="status">
+                        <span>
+                          Trùng giờ với &ldquo;{conflictEv.title}&rdquo; (
+                          {formatEventTimeRange(conflictEv.start_time, conflictEv.end_time)})
+                        </span>
+                        <Link
+                          to={`/student/events/${encodeURIComponent(conflictEv.id)}`}
+                          className="event-conflict-hint-link"
+                        >
+                          Xem lịch trùng
+                        </Link>
+                      </div>
+                    )}
                   </div>
 
                   <div
@@ -611,7 +648,12 @@ export default function HomePage() {
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          disabled={busy || !ev.registration_open || isFull}
+                          disabled={busy || !ev.registration_open || isFull || Boolean(conflictEv)}
+                          title={
+                            conflictEv
+                              ? `Trùng giờ với "${conflictEv.title}". Hủy sự kiện cũ nếu muốn đổi.`
+                              : undefined
+                          }
                           onClick={() => handleStudentRegister(ev)}
                         >
                           {busy
@@ -620,6 +662,8 @@ export default function HomePage() {
                             ? 'Đã đóng ĐK'
                             : isFull
                             ? 'Hết chỗ'
+                            : conflictEv
+                            ? 'Trùng lịch sự kiện'
                             : 'Đăng ký'}
                         </button>
                       )}

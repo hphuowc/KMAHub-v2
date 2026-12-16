@@ -22,6 +22,10 @@ from ..models.models import (
     Notification,
 )
 from ..schemas.schemas import MakeupResponse, MakeupEvidenceResponse, MessageResponse
+from ..services.event_helpers import (
+    find_overlapping_participated_event,
+    format_overlap_time_range,
+)
 from ..services.face_ai import compute_image_hashes, hamming_distance_hex
 from ..services.rate_limiter import SlidingWindowLimiter
 from ..services.time_engine import evaluate_makeup_window
@@ -256,6 +260,17 @@ def _makeup_precheck_sync(
         requested_phases = _expand_makeup_phases(phase, midcheck_enabled)
         _check_makeup_conflicts(db, event.id, user_id, requested_phases, midcheck_enabled=midcheck_enabled)
 
+        conflict_ev = find_overlapping_participated_event(db, user_id, event)
+        if conflict_ev is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f'Bạn đã có lượt điểm danh/đơn bù tại sự kiện "{conflict_ev.title}" '
+                    f"({format_overlap_time_range(conflict_ev)}) trùng khung giờ. "
+                    "Hệ thống chỉ ghi nhận tối đa 1 sự kiện trong cùng khung giờ."
+                ),
+            )
+
         cfg = get_runtime_config(db)
         now = vn_now()
         window_eval = evaluate_makeup_window(
@@ -325,7 +340,21 @@ def _makeup_save_and_commit_sync(
         db.rollback()
         now = vn_now()
 
-        # Global lock order: Event (shared) -> EventRegistration -> Attendance -> MakeupRequest
+        # Global lock order: User (FOR UPDATE) -> Event (shared) -> EventRegistration -> Attendance -> MakeupRequest
+        locked_user = (
+            db.query(User)
+            .filter(User.id == user_id, User.is_active == True)  # noqa: E712
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if not locked_user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+            )
+        current_user = locked_user
+
         fresh_event = (
             db.query(Event)
             .filter(Event.id == event_id)
@@ -340,6 +369,17 @@ def _makeup_save_and_commit_sync(
             )
         ev_title = fresh_event.title
         ev_organizer_id = fresh_event.organizer_id
+
+        conflict_ev = find_overlapping_participated_event(db, user_id, fresh_event)
+        if conflict_ev is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f'Bạn đã có lượt điểm danh/đơn bù tại sự kiện "{conflict_ev.title}" '
+                    f"({format_overlap_time_range(conflict_ev)}) trùng khung giờ. "
+                    "Hệ thống chỉ ghi nhận tối đa 1 sự kiện trong cùng khung giờ."
+                ),
+            )
 
         locked_reg = (
             db.query(EventRegistration)

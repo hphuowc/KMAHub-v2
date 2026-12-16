@@ -26,6 +26,10 @@ from ...schemas.schemas import (
     MakeupReviewAction,
     MessageResponse,
 )
+from ...services.event_helpers import (
+    find_overlapping_participated_event,
+    format_overlap_time_range,
+)
 from ...services.system_config_service import record_audit_log
 from .common import _assert_event_access, _assert_event_mutable, _owned_events_query
 
@@ -217,6 +221,17 @@ def _apply_attendance_review(
                 detail=f"Sinh viên đã có bản ghi hợp lệ cho lượt {att.check_type} trước đó.",
             )
 
+        conflict_ev = find_overlapping_participated_event(db, att.user_id, ev)
+        if conflict_ev is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f'Sinh viên đã có lượt điểm danh/đơn bù tại sự kiện "{conflict_ev.title}" '
+                    f"({format_overlap_time_range(conflict_ev)}) trùng khung giờ. "
+                    "Hệ thống chỉ ghi nhận tối đa 1 sự kiện trong cùng khung giờ."
+                ),
+            )
+
     if action == "approve":
         approve_note_suffix = f": {reason.strip()}" if reason and reason.strip() else ""
         att.is_valid = True
@@ -305,7 +320,17 @@ def bulk_review_attendance(
 
     authorized_targets.sort(key=lambda m: (str(m.event_id), str(m.user_id), int(m.id)))
     sorted_event_ids = sorted({m.event_id for m in authorized_targets if m.event_id})
-    # BUG-02: Lock referenced Event rows with shared lock (global order: Event -> EventRegistration -> Attendance -> MakeupRequest)
+    sorted_user_ids = sorted({m.user_id for m in authorized_targets if m.user_id})
+    # Global lock order: User (sorted id ASC, FOR UPDATE on approve) -> Event (shared) -> EventRegistration -> Attendance
+    if payload.action == "approve" and sorted_user_ids:
+        db.rollback()
+        (
+            db.query(User.id)
+            .filter(User.id.in_(sorted_user_ids))
+            .order_by(User.id.asc())
+            .with_for_update()
+            .all()
+        )
     events_by_id = (
         {
             ev.id: ev
@@ -319,7 +344,7 @@ def bulk_review_attendance(
         if sorted_event_ids
         else {}
     )
-    target_user_ids = {m.user_id for m in authorized_targets if m.user_id}
+    target_user_ids = set(sorted_user_ids)
     user_info_map: Dict[str, Tuple[Optional[str], str]] = (
         {
             row.id: (row.student_code, row.full_name or row.id)
@@ -425,24 +450,43 @@ def approve_attendance(
             detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
         )
 
+    ev_id = meta.event_id
+    stu_id = meta.user_id
+    stu_code = meta.student_code
+    stu_name = meta.full_name
+
     try:
+        # Global lock order: User (FOR UPDATE) -> Event (shared) -> EventRegistration -> Attendance
+        db.rollback()
+        db.query(User.id).filter(User.id == stu_id).with_for_update().first()
+        locked_ev = (
+            db.query(Event)
+            .filter(Event.id == ev_id)
+            .populate_existing()
+            .with_for_update(read=True)
+            .first()
+        )
+        if not locked_ev:
+            raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+
         att, ev = _apply_attendance_review(
             db,
             att_id=attendance_id,
-            event_id=meta.event_id,
-            user_id=meta.user_id,
+            event_id=ev_id,
+            user_id=stu_id,
             action="approve",
             current_user=current_user,
             now=vn_now(),
-            user_info_map={meta.user_id: (meta.student_code, meta.full_name or meta.user_id)},
+            ev=locked_ev,
+            user_info_map={stu_id: (stu_code, stu_name or stu_id)},
         )
 
-        student_label = meta.full_name or att.user_id
+        student_label = stu_name or att.user_id
         record_audit_log(
             db,
             current_user,
             action="Phê duyệt điểm danh ngoại lệ",
-            target=f"{meta.student_code or att.user_id} — {ev.title}",
+            target=f"{stu_code or att.user_id} — {ev.title}",
             detail=f"Duyệt lượt {att.check_type} cho {student_label}.",
             event_id=ev.id,
         )
@@ -679,6 +723,18 @@ def _apply_makeup_review(
             detail="Sinh viên không còn trạng thái đăng ký hợp lệ cho sự kiện này nên không thể phê duyệt điểm danh bù.",
         )
 
+    if is_approve:
+        conflict_ev = find_overlapping_participated_event(db, makeup.user_id, ev)
+        if conflict_ev is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f'Sinh viên đã có lượt điểm danh/đơn bù tại sự kiện "{conflict_ev.title}" '
+                    f"({format_overlap_time_range(conflict_ev)}) trùng khung giờ. "
+                    "Hệ thống chỉ ghi nhận tối đa 1 sự kiện trong cùng khung giờ."
+                ),
+            )
+
     phases_to_insert: List[str] = []
     if is_approve:
         if makeup.check_type == "BOTH":
@@ -792,7 +848,17 @@ def bulk_review_makeup_requests(
 
     authorized_targets.sort(key=lambda m: (str(m.event_id), str(m.user_id), int(m.id)))
     sorted_event_ids = sorted({m.event_id for m in authorized_targets if m.event_id})
-    # BUG-02: Lock referenced Event rows with shared lock (global order: Event -> EventRegistration -> Attendance -> MakeupRequest)
+    sorted_user_ids = sorted({m.user_id for m in authorized_targets if m.user_id})
+    # Global lock order: User (sorted id ASC, FOR UPDATE on approve) -> Event (shared) -> EventRegistration -> Attendance -> MakeupRequest
+    if is_approve and sorted_user_ids:
+        db.rollback()
+        (
+            db.query(User.id)
+            .filter(User.id.in_(sorted_user_ids))
+            .order_by(User.id.asc())
+            .with_for_update()
+            .all()
+        )
     events_by_id = (
         {
             ev.id: ev
@@ -806,7 +872,7 @@ def bulk_review_makeup_requests(
         if sorted_event_ids
         else {}
     )
-    target_user_ids = {m.user_id for m in authorized_targets if m.user_id}
+    target_user_ids = set(sorted_user_ids)
     user_info_map: Dict[str, Tuple[Optional[str], str]] = (
         {
             row.id: (row.student_code, row.full_name or row.id)
@@ -911,6 +977,21 @@ def review_makeup_request(
     clean_note = (payload.review_note or "").strip() or None
     verdict = "PHÊ DUYỆT" if payload.status == "APPROVED" else "TỪ CHỐI"
     try:
+        locked_ev = None
+        if payload.status == "APPROVED":
+            # Global lock order: User (FOR UPDATE) -> Event (shared) -> EventRegistration -> Attendance -> MakeupRequest
+            db.rollback()
+            db.query(User.id).filter(User.id == stu_id).with_for_update().first()
+            locked_ev = (
+                db.query(Event)
+                .filter(Event.id == ev_id)
+                .populate_existing()
+                .with_for_update(read=True)
+                .first()
+            )
+            if not locked_ev:
+                raise HTTPException(status_code=404, detail="Không tìm thấy đơn điểm danh bù.")
+
         makeup, ev = _apply_makeup_review(
             db,
             makeup_id=makeup_id,
@@ -920,6 +1001,7 @@ def review_makeup_request(
             current_user=current_user,
             now=vn_now(),
             review_note=clean_note,
+            ev=locked_ev,
             user_info_map={stu_id: (stu_code, stu_name or stu_id)},
         )
 

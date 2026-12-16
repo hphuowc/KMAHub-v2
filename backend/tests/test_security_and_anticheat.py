@@ -1208,8 +1208,13 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         f2_bytes = _make_patterned_jpeg(2)
         f3_bytes = _make_patterned_jpeg(3)
 
+        now_r3 = vn_now()
         ev1 = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev1.start_time = now_r3 - timedelta(minutes=2)
+        ev1.end_time = now_r3 + timedelta(minutes=10)
         ev2 = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev2.start_time = now_r3 + timedelta(minutes=10)
+        ev2.end_time = now_r3 + timedelta(hours=2)
         for ev in (ev1, ev2):
             ev.latitude = 20.9806
             ev.longitude = 105.7962
@@ -2660,26 +2665,32 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
             )
         )
 
-        # Create 3 ongoing events for distinct scenarios
+        # Create 3 non-overlapping back-to-back events (all within active CHECKIN window)
+        now = vn_now()
         ev_503 = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev_503.start_time = now - timedelta(minutes=1)
+        ev_503.end_time = now + timedelta(minutes=5)
         ev_503.attendance_mode = "gps_only"
         ev_503.latitude = 20.9806
         ev_503.longitude = 105.7962
         ev_503.radius_meters = 100
 
         ev_spoof = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev_spoof.start_time = now + timedelta(minutes=5)
+        ev_spoof.end_time = now + timedelta(minutes=10)
         ev_spoof.attendance_mode = "kiosk_qr"
         ev_spoof.latitude = 20.9806
         ev_spoof.longitude = 105.7962
         ev_spoof.radius_meters = 100
 
         ev_kiosk_gps = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev_kiosk_gps.start_time = now + timedelta(minutes=10)
+        ev_kiosk_gps.end_time = now + timedelta(hours=2)
         ev_kiosk_gps.attendance_mode = "kiosk_qr"
         ev_kiosk_gps.latitude = 20.9806
         ev_kiosk_gps.longitude = 105.7962
         ev_kiosk_gps.radius_meters = 100
 
-        now = vn_now()
         n_503 = f"a2n503_{self.tag}"
         n_spoof = f"a2nspf_{self.tag}"
         n_kiosk = f"a2nksk_{self.tag}"
@@ -3203,6 +3214,366 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         dh = compute_bgr_dhash(grad)
         self.assertIsNotNone(dh)
         self.assertEqual(len(dh), 16)
+
+    # ------------------------------------------------------------------
+    # Schedule Overlap Prevention (Phương án A — Layer 1, Reschedule & Layer 2)
+    # ------------------------------------------------------------------
+    def test_overlap_layer1_registration_rules(self):
+        from app.services.event_helpers import format_overlap_time_range
+
+        now = vn_now().replace(minute=0, second=0, microsecond=0)
+        stu_headers = _auth_header(self.student_user)
+
+        def _make_ev(title: str, start_h: float, end_h: float) -> Event:
+            ev = self._create_temp_event(status_val="upcoming", start_offset_hours=4)
+            ev.title = title
+            ev.start_time = now + timedelta(hours=start_h)
+            ev.end_time = now + timedelta(hours=end_h)
+            ev.registration_deadline = ev.start_time - timedelta(minutes=30)
+            ev.registration_open = True
+            self.db.commit()
+            return ev
+
+        ev_a = _make_ev(f"Sự kiện A Trùng Giờ {self.tag}", 4.0, 6.0)
+        ev_b = _make_ev(f"Sự kiện B Chồng Lịch {self.tag}", 5.0, 7.0)
+        ev_c = _make_ev(f"Sự kiện C Nối Tiếp {self.tag}", 6.0, 8.0)
+        ev_d = _make_ev(f"Sự kiện D Trong Khung A {self.tag}", 4.5, 5.5)
+        ev_e = _make_ev(f"Sự kiện E Trong Khung D {self.tag}", 4.75, 5.25)
+
+        # Format helper sanity check (same day vs multi-day)
+        self.assertIn("-", format_overlap_time_range(ev_a))
+
+        # 1. Register Event A -> 200
+        r_a = self.client.post(f"/api/events/{ev_a.id}/register", headers=stu_headers)
+        self.assertEqual(r_a.status_code, 200, r_a.text)
+
+        # 2. Overlapping Event B -> 400 naming Event A
+        r_b = self.client.post(f"/api/events/{ev_b.id}/register", headers=stu_headers)
+        self.assertEqual(r_b.status_code, 400, r_b.text)
+        self.assertIn(ev_a.title, r_b.json()["detail"])
+
+        # 3. Back-to-back Event C (A.end == C.start) -> 200 (NOT an overlap)
+        r_c = self.client.post(f"/api/events/{ev_c.id}/register", headers=stu_headers)
+        self.assertEqual(r_c.status_code, 200, r_c.text)
+
+        # 4. Cancelled Event A does NOT block overlapping Event D
+        ev_a.status = "cancelled"
+        self.db.commit()
+        r_d = self.client.post(f"/api/events/{ev_d.id}/register", headers=stu_headers)
+        self.assertEqual(r_d.status_code, 200, r_d.text)
+
+        # 5. Admin-locked Event D does NOT block overlapping Event E
+        ev_d.moderation_status = "locked"
+        self.db.commit()
+        r_e = self.client.post(f"/api/events/{ev_e.id}/register", headers=stu_headers)
+        self.assertEqual(r_e.status_code, 200, r_e.text)
+
+    def test_overlap_btc_reschedule_creates_warning_notification(self):
+        now = vn_now().replace(minute=0, second=0, microsecond=0)
+        stu_headers = _auth_header(self.student_user)
+        btc_headers = _auth_header(self.btc_user)
+
+        ev_a = self._create_temp_event(status_val="upcoming", start_offset_hours=4)
+        ev_a.title = f"Hội thảo Sáng {self.tag}"
+        ev_a.start_time = now + timedelta(hours=4)
+        ev_a.end_time = now + timedelta(hours=6)
+        ev_a.registration_deadline = now + timedelta(hours=3)
+
+        ev_b = self._create_temp_event(status_val="upcoming", start_offset_hours=10)
+        ev_b.title = f"Workshop Chiều {self.tag}"
+        ev_b.start_time = now + timedelta(hours=10)
+        ev_b.end_time = now + timedelta(hours=12)
+        ev_b.registration_deadline = now + timedelta(hours=9)
+        self.db.commit()
+
+        # Student registers both non-overlapping events
+        self.assertEqual(self.client.post(f"/api/events/{ev_a.id}/register", headers=stu_headers).status_code, 200)
+        self.assertEqual(self.client.post(f"/api/events/{ev_b.id}/register", headers=stu_headers).status_code, 200)
+
+        # BTC reschedules Event B to overlap Event A ([+5h, +7h])
+        new_start = now + timedelta(hours=5)
+        new_end = now + timedelta(hours=7)
+        new_deadline = now + timedelta(hours=4)
+        r_upd = self.client.put(
+            f"/api/btc/events/{ev_b.id}",
+            headers=btc_headers,
+            json={
+                "start_time": new_start.isoformat(),
+                "end_time": new_end.isoformat(),
+                "registration_deadline": new_deadline.isoformat(),
+            },
+        )
+        self.assertEqual(r_upd.status_code, 200, r_upd.text)
+
+        self.db.rollback()
+        warn_notif = (
+            self.db.query(Notification)
+            .filter(
+                Notification.user_id == self.student_user.id,
+                Notification.event_id == ev_b.id,
+                Notification.type == "warning",
+                Notification.link == "/student/my-events",
+            )
+            .order_by(Notification.id.desc())
+            .first()
+        )
+        self.assertIsNotNone(warn_notif, "Expected reschedule overlap warning notification for affected student")
+        self.assertEqual(warn_notif.title, "Cảnh báo trùng lịch sự kiện sau khi đổi giờ")
+        self.assertIn(ev_b.title, warn_notif.content)
+        self.assertIn(ev_a.title, warn_notif.content)
+
+    def test_overlap_layer2_attendance_session_makeup_and_btc_reviews(self):
+        from app.models.models import MakeupEvidence
+
+        now = vn_now()
+        stu_headers = _auth_header(self.student_user)
+        mobile_headers = {
+            **stu_headers,
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148",
+        }
+        btc_headers = _auth_header(self.btc_user)
+
+        # ---- Part A: /api/attendance/session Layer-2 guard ----
+        ev_live_a = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev_live_a.title = f"Live Overlap A {self.tag}"
+        ev_live_a.start_time = now - timedelta(minutes=5)
+        ev_live_a.end_time = now + timedelta(minutes=115)
+        ev_live_a.registration_deadline = now - timedelta(minutes=30)
+        ev_live_a.attendance_mode = "gps_only"
+
+        ev_live_b = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev_live_b.title = f"Live Overlap B {self.tag}"
+        ev_live_b.start_time = now - timedelta(minutes=2)
+        ev_live_b.end_time = now + timedelta(minutes=118)
+        ev_live_b.registration_deadline = now - timedelta(minutes=30)
+        ev_live_b.attendance_mode = "gps_only"
+
+        self.db.add_all([
+            EventRegistration(event_id=ev_live_a.id, user_id=self.student_user.id, status="registered"),
+            EventRegistration(event_id=ev_live_b.id, user_id=self.student_user.id, status="registered"),
+        ])
+        att_live_a = Attendance(
+            event_id=ev_live_a.id,
+            user_id=self.student_user.id,
+            check_type="CHECKIN",
+            checked_at=now,
+            gps_valid=True,
+            face_valid=True,
+            liveness_passed=True,
+            is_valid=True,
+            validation_status="VALID",
+        )
+        self.db.add(att_live_a)
+        self.db.commit()
+
+        # VALID attendance on A blocks /session on overlapping B
+        r_sess_valid = self.client.post(
+            "/api/attendance/session",
+            headers=mobile_headers,
+            json={"event_id": ev_live_b.id, "check_type": "CHECKIN"},
+        )
+        self.assertEqual(r_sess_valid.status_code, 400, r_sess_valid.text)
+        self.assertIn(ev_live_a.title, r_sess_valid.json()["detail"])
+
+        # PENDING_REVIEW attendance on A ALSO blocks /session on B
+        att_live_a.is_valid = False
+        att_live_a.validation_status = "PENDING_REVIEW"
+        self.db.commit()
+        r_sess_pending = self.client.post(
+            "/api/attendance/session",
+            headers=mobile_headers,
+            json={"event_id": ev_live_b.id, "check_type": "CHECKIN"},
+        )
+        self.assertEqual(r_sess_pending.status_code, 400, r_sess_pending.text)
+
+        # REJECTED attendance on A does NOT block /session on B
+        att_live_a.is_valid = False
+        att_live_a.validation_status = "REJECTED"
+        self.db.commit()
+        r_sess_rejected = self.client.post(
+            "/api/attendance/session",
+            headers=mobile_headers,
+            json={"event_id": ev_live_b.id, "check_type": "CHECKIN"},
+        )
+        self.assertEqual(r_sess_rejected.status_code, 200, r_sess_rejected.text)
+
+        # INVALID attendance on A also does NOT block /session on B
+        att_live_a.is_valid = False
+        att_live_a.validation_status = "INVALID"
+        self.db.commit()
+        r_sess_invalid = self.client.post(
+            "/api/attendance/session",
+            headers=mobile_headers,
+            json={"event_id": ev_live_b.id, "check_type": "CHECKIN"},
+        )
+        self.assertEqual(r_sess_invalid.status_code, 200, r_sess_invalid.text)
+
+        # ---- Part B: /api/makeup/submit Layer-2 guard ----
+        ev_mk_a = self._create_temp_event(status_val="ended", start_offset_hours=-4)
+        ev_mk_a.title = f"Makeup Overlap A {self.tag}"
+        ev_mk_a.start_time = now - timedelta(hours=4)
+        ev_mk_a.end_time = now - timedelta(hours=2)
+        ev_mk_a.registration_deadline = now - timedelta(hours=5)
+
+        ev_mk_b = self._create_temp_event(status_val="ended", start_offset_hours=-4)
+        ev_mk_b.title = f"Makeup Overlap B {self.tag}"
+        ev_mk_b.start_time = now - timedelta(hours=3, minutes=30)
+        ev_mk_b.end_time = now - timedelta(hours=1, minutes=30)
+        ev_mk_b.registration_deadline = now - timedelta(hours=5)
+
+        self.db.add_all([
+            EventRegistration(event_id=ev_mk_a.id, user_id=self.student_user.id, status="registered"),
+            EventRegistration(event_id=ev_mk_b.id, user_id=self.student_user.id, status="registered"),
+        ])
+        mk_a = MakeupRequest(
+            event_id=ev_mk_a.id,
+            user_id=self.student_user.id,
+            check_type="CHECKIN",
+            reason="Bị lỗi mạng khi điểm danh.",
+            status="PENDING_REVIEW",
+            submitted_at=now,
+        )
+        self.db.add(mk_a)
+        self.db.commit()
+
+        img_bytes = _make_jpeg_with_exif_and_trailing_bytes()
+        # PENDING_REVIEW makeup on A blocks /makeup/submit on overlapping B
+        r_mk_blocked = self.client.post(
+            "/api/makeup/submit",
+            headers=stu_headers,
+            data={"event_id": ev_mk_b.id, "check_type": "CHECKIN", "reason": "Xin điểm danh bù sự kiện B hợp lệ."},
+            files=[("evidences", ("proof.jpg", img_bytes, "image/jpeg"))],
+        )
+        self.assertEqual(r_mk_blocked.status_code, 400, r_mk_blocked.text)
+        self.assertIn(ev_mk_a.title, r_mk_blocked.json()["detail"])
+
+        # REJECTED makeup on A does NOT block /makeup/submit on B
+        mk_a.status = "REJECTED"
+        self.db.commit()
+        r_mk_ok = self.client.post(
+            "/api/makeup/submit",
+            headers=stu_headers,
+            data={"event_id": ev_mk_b.id, "check_type": "CHECKIN", "reason": "Xin điểm danh bù sự kiện B sau khi A bị từ chối."},
+            files=[("evidences", ("proof2.jpg", img_bytes, "image/jpeg"))],
+        )
+        self.assertEqual(r_mk_ok.status_code, 200, r_mk_ok.text)
+        self.db.rollback()
+        for ev_row in (
+            self.db.query(MakeupEvidence.image_url)
+            .join(MakeupRequest, MakeupRequest.id == MakeupEvidence.makeup_request_id)
+            .filter(MakeupRequest.event_id == ev_mk_b.id)
+            .all()
+        ):
+            if ev_row[0]:
+                self.created_upload_urls.append(ev_row[0])
+
+        # ---- Part C: BTC approve_attendance / bulk_review_attendance / review_makeup_request / bulk_review_makeup_requests ----
+        stu2 = self._create_temp_user(
+            "student",
+            f"sv_ov_{self.tag}",
+            get_password_hash(self.pw_plain),
+            student_code=f"OV{self.tag.upper()[:6]}",
+        )
+        ev_rev_a = self._create_temp_event(status_val="ended", start_offset_hours=-3)
+        ev_rev_a.title = f"Review Overlap A {self.tag}"
+        ev_rev_a.start_time = now - timedelta(hours=3)
+        ev_rev_a.end_time = now - timedelta(hours=1)
+        ev_rev_a.registration_deadline = now - timedelta(hours=4)
+
+        ev_rev_b = self._create_temp_event(status_val="ended", start_offset_hours=-3)
+        ev_rev_b.title = f"Review Overlap B {self.tag}"
+        ev_rev_b.start_time = now - timedelta(hours=2, minutes=30)
+        ev_rev_b.end_time = now - timedelta(minutes=30)
+        ev_rev_b.registration_deadline = now - timedelta(hours=4)
+
+        self.db.add_all([
+            EventRegistration(event_id=ev_rev_a.id, user_id=stu2.id, status="registered"),
+            EventRegistration(event_id=ev_rev_b.id, user_id=stu2.id, status="registered"),
+        ])
+        att_rev_a = Attendance(
+            event_id=ev_rev_a.id,
+            user_id=stu2.id,
+            check_type="CHECKIN",
+            checked_at=now - timedelta(hours=2),
+            gps_valid=True,
+            face_valid=True,
+            liveness_passed=True,
+            is_valid=True,
+            validation_status="VALID",
+        )
+        att_rev_b = Attendance(
+            event_id=ev_rev_b.id,
+            user_id=stu2.id,
+            check_type="CHECKIN",
+            checked_at=now - timedelta(hours=2),
+            gps_valid=True,
+            face_valid=False,
+            liveness_passed=True,
+            is_valid=False,
+            validation_status="PENDING_REVIEW",
+        )
+        mk_rev_b = MakeupRequest(
+            event_id=ev_rev_b.id,
+            user_id=stu2.id,
+            check_type="CHECKOUT",
+            reason="Lỗi mạng lúc check-out.",
+            status="PENDING_REVIEW",
+            submitted_at=now,
+        )
+        self.db.add_all([att_rev_a, att_rev_b, mk_rev_b])
+        self.db.commit()
+
+        # 1. Single approve_attendance on B blocked by VALID on A -> 400
+        r_app_blk = self.client.post(f"/api/btc/attendance/{att_rev_b.id}/approve", headers=btc_headers)
+        self.assertEqual(r_app_blk.status_code, 400, r_app_blk.text)
+        self.assertIn(ev_rev_a.title, r_app_blk.json()["detail"])
+
+        # 2. Bulk approve_attendance on B skips cleanly with overlap reason
+        r_bulk_att = self.client.post(
+            "/api/btc/attendance/bulk-review",
+            headers=btc_headers,
+            json={"attendance_ids": [att_rev_b.id], "action": "approve"},
+        )
+        self.assertEqual(r_bulk_att.status_code, 200, r_bulk_att.text)
+        self.assertEqual(r_bulk_att.json()["succeeded_count"], 0)
+        self.assertEqual(r_bulk_att.json()["skipped_count"], 1)
+        self.assertIn(ev_rev_a.title, r_bulk_att.json()["skipped"][0]["reason"])
+
+        # 3. Single review_makeup_request (APPROVED) on B blocked by VALID on A -> 400
+        r_mk_rev_blk = self.client.post(
+            f"/api/btc/makeup/{mk_rev_b.id}/review",
+            headers=btc_headers,
+            json={"status": "APPROVED", "review_note": "Thử duyệt trùng giờ"},
+        )
+        self.assertEqual(r_mk_rev_blk.status_code, 400, r_mk_rev_blk.text)
+        self.assertIn(ev_rev_a.title, r_mk_rev_blk.json()["detail"])
+
+        # 4. Bulk review_makeup_requests (approve) on B skips cleanly
+        r_bulk_mk = self.client.post(
+            "/api/btc/makeup/bulk-review",
+            headers=btc_headers,
+            json={"makeup_ids": [mk_rev_b.id], "action": "approve"},
+        )
+        self.assertEqual(r_bulk_mk.status_code, 200, r_bulk_mk.text)
+        self.assertEqual(r_bulk_mk.json()["succeeded_count"], 0)
+        self.assertEqual(r_bulk_mk.json()["skipped_count"], 1)
+        self.assertIn(ev_rev_a.title, r_bulk_mk.json()["skipped"][0]["reason"])
+
+        # 5. Once A's attendance becomes INVALID, BTC approving B's attendance and makeup MUST succeed (200)
+        self.db.rollback()
+        att_rev_a_fresh = self.db.query(Attendance).filter(Attendance.id == att_rev_a.id).first()
+        att_rev_a_fresh.is_valid = False
+        att_rev_a_fresh.validation_status = "INVALID"
+        self.db.commit()
+
+        r_app_ok = self.client.post(f"/api/btc/attendance/{att_rev_b.id}/approve", headers=btc_headers)
+        self.assertEqual(r_app_ok.status_code, 200, r_app_ok.text)
+        r_mk_rev_ok = self.client.post(
+            f"/api/btc/makeup/{mk_rev_b.id}/review",
+            headers=btc_headers,
+            json={"status": "APPROVED", "review_note": "Duyệt sau khi A là INVALID"},
+        )
+        self.assertEqual(r_mk_rev_ok.status_code, 200, r_mk_rev_ok.text)
 
 
 if __name__ == "__main__":
