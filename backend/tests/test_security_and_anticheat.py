@@ -549,8 +549,11 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         self.assertEqual(r_bulk_mk2.json()["succeeded_count"], 0)
         self.assertEqual(r_bulk_mk2.json()["skipped_count"], 1)
 
-        # Student DRL summary report reflects earned 5 DRL
-        r_drl = self.client.get("/api/btc/reports/drl-summary", headers=btc_headers)
+        # Student DRL summary report (scoped to this temp student) reflects earned 5 DRL
+        r_drl = self.client.get(
+            f"/api/btc/reports/drl-summary?search={self.student_user.student_code}",
+            headers=btc_headers,
+        )
         self.assertEqual(r_drl.status_code, 200)
         drl_body = r_drl.json()
         self.assertEqual(drl_body["total_students"], 1)
@@ -1412,19 +1415,11 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         ):
             self.assertNotIn(removed_idx, sql_text, f"Redundant index {removed_idx} should be removed")
 
-    def test_r4_admin_update_user_blocks_demoting_btc_with_owned_events(self):
+    def test_r4_admin_update_user_reattributes_events_on_btc_demote_and_syncs_name(self):
         ev = self._create_temp_event()
         admin_headers = _auth_header(self.admin_user)
 
-        # 1. Demoting BTC who owns an event to student must be rejected (HTTP 400)
-        r_demote = self.client.put(
-            f"/api/admin/users/{self.btc_user.id}",
-            headers=admin_headers,
-            json={"role": "student"},
-        )
-        self.assertEqual(r_demote.status_code, 400, r_demote.text)
-
-        # 2. Updating BTC full_name must sync Event.organizer_name
+        # 1. Updating BTC full_name must sync Event.organizer_name
         new_btc_name = f"CLB Security Updated {self.tag}"
         r_rename = self.client.put(
             f"/api/admin/users/{self.btc_user.id}",
@@ -1436,6 +1431,18 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         ev_refreshed = self.db.query(Event).filter(Event.id == ev.id).first()
         self.assertEqual(ev_refreshed.organizer_name, new_btc_name)
 
+        # 2. Demoting BTC who created events succeeds (Shared BTC Workspace), re-attributing organizer_id to acting Admin while preserving organizer_name
+        r_demote = self.client.put(
+            f"/api/admin/users/{self.btc_user.id}",
+            headers=admin_headers,
+            json={"role": "student"},
+        )
+        self.assertEqual(r_demote.status_code, 200, r_demote.text)
+        self.db.rollback()
+        ev_after_demote = self.db.query(Event).filter(Event.id == ev.id).first()
+        self.assertEqual(ev_after_demote.organizer_id, self.admin_user.id)
+        self.assertEqual(ev_after_demote.organizer_name, new_btc_name)
+
         # 3. Promoting a student with active registration to BTC clears registration, syncs seats, and clears academic fields
         stu_row = self.db.query(User).filter(User.id == self.student_user.id).first()
         stu_row.class_name = "AT20A"
@@ -1443,7 +1450,7 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         stu_row.faculty = "An toàn thông tin"
         reg = EventRegistration(event_id=ev.id, user_id=stu_row.id, status="registered")
         self.db.add(reg)
-        ev_refreshed.current_seats = 1
+        ev_after_demote.current_seats = 1
         self.db.commit()
 
         r_promote = self.client.put(
@@ -1905,18 +1912,19 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         for (img_url,) in ev_rows:
             self.created_upload_urls.append(img_url)
 
-        # Verify direct organizer notification uses target_role='all'
+        # Verify makeup notification is broadcast to shared BTC+Admin workspace (user_id=None, target_role='btc')
         org_notif = (
             self.db.query(Notification)
             .filter(
-                Notification.user_id == self.admin_user.id,
+                Notification.user_id.is_(None),
+                Notification.event_id == ev.id,
                 Notification.link == f"/btc/attendance?eventId={ev.id}",
             )
             .order_by(Notification.id.desc())
             .first()
         )
         self.assertIsNotNone(org_notif)
-        self.assertEqual(org_notif.target_role, "all")
+        self.assertEqual(org_notif.target_role, "btc")
 
         # Also verify legacy direct 'btc' organizer notifications are visible to Admin
         legacy_btc_notif = Notification(
@@ -2138,6 +2146,19 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         )
         self.db.commit()
 
+        # Shared BTC Workspace: another BTC CAN update unlocked events
+        r_ok = self.client.put(
+            f"/api/btc/events/{ev.id}",
+            headers=_auth_header(other_btc),
+            json={"title": f"Shared BTC Update {self.tag}"},
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+
+        # When Admin locks the event, any BTC MUST still be rejected with 403 BEFORE FOR UPDATE lock
+        ev_row = self.db.query(Event).filter(Event.id == ev.id).first()
+        ev_row.moderation_status = "locked"
+        self.db.commit()
+
         executed_sql: list[str] = []
 
         def _capture_sql(conn, cursor, statement, parameters, context, executemany):
@@ -2148,7 +2169,7 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
             r_upd = self.client.put(
                 f"/api/btc/events/{ev.id}",
                 headers=_auth_header(other_btc),
-                json={"title": "Unauthorized Update Attempt"},
+                json={"title": "Locked Update Attempt"},
             )
             self.assertEqual(r_upd.status_code, 403, r_upd.text)
         finally:
@@ -2158,7 +2179,7 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         self.assertEqual(
             for_update_sqls,
             [],
-            f"Non-owner BTC update_event must reject with 403 BEFORE acquiring FOR UPDATE: {for_update_sqls}",
+            f"Locked event update_event must reject with 403 BEFORE acquiring FOR UPDATE: {for_update_sqls}",
         )
 
     # ------------------------------------------------------------------
@@ -2233,6 +2254,11 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
 
     def test_log03_btc_dashboard_total_registrants_excludes_locked_and_cancelled(self):
         iso_btc = self._create_temp_user("btc", f"btc_dash_{self.tag}", get_password_hash(self.pw_plain))
+        self.db.commit()
+        before_resp = self.client.get("/api/btc/dashboard", headers=_auth_header(iso_btc))
+        self.assertEqual(before_resp.status_code, 200, before_resp.text)
+        before_total = int(before_resp.json()["total_registrants"])
+
         ev_ok = self._create_temp_event(status_val="upcoming", start_offset_hours=3)
         ev_locked = self._create_temp_event(status_val="upcoming", start_offset_hours=4)
         ev_locked.moderation_status = "locked"
@@ -2245,7 +2271,7 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
 
         resp = self.client.get("/api/btc/dashboard", headers=_auth_header(iso_btc))
         self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertEqual(resp.json()["total_registrants"], 1)
+        self.assertEqual(int(resp.json()["total_registrants"]) - before_total, 1)
 
     def test_log09_makeup_approval_sets_verification_mode_makeup(self):
         ev = self._create_temp_event(status_val="upcoming", start_offset_hours=3)
@@ -3799,7 +3825,7 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         self.db.commit()
         stu_headers = _auth_header(stu)
 
-        # 1. SYS-02: Admin transfers event ownership to btc2
+        # 1. Shared BTC Workspace: redundant transfer-organizer route was removed (404)
         ev_tr = self._create_temp_event(status_val="upcoming", start_offset_hours=96)
         ev_tr.title = f"TransferEv {self.tag}"
         self.db.commit()
@@ -3808,10 +3834,7 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
             headers=admin_headers,
             json={"new_organizer_id": btc2.id, "reason": "Bàn giao phụ trách"},
         )
-        self.assertEqual(r_tr.status_code, 200, r_tr.text)
-        self.db.rollback()
-        ev_tr_db = self.db.query(Event).filter(Event.id == ev_tr.id).first()
-        self.assertEqual(ev_tr_db.organizer_id, btc2.id)
+        self.assertEqual(r_tr.status_code, 404, r_tr.text)
 
         # 2. SYS-03: Locking student releases upcoming registration seat & decrements current_seats
         r_reg = self.client.post(f"/api/events/{ev_tr.id}/register", headers=stu_headers)
@@ -3913,6 +3936,235 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         )
         self.assertEqual(r_mk4.status_code, 400, r_mk4.text)
         self.assertIn("3 lần", r_mk4.json()["detail"])
+
+    # ------------------------------------------------------------------
+    # Shared BTC Workspace, FIFO Waitlist & Deep Analytics Regressions
+    # ------------------------------------------------------------------
+    def test_shared_btc_workspace_cross_btc_operations_and_broadcast_sync(self):
+        now = vn_now()
+        btc2 = self._create_temp_user("btc", f"btc_shared_{self.tag}", self.btc_user.password_hash)
+        ev = self._create_temp_event(status_val="ongoing", start_offset_hours=0)
+        ev.start_time = now - timedelta(minutes=15)
+        ev.end_time = now + timedelta(hours=2)
+        ev.organizer_id = self.btc_user.id
+        ev.organizer_name = "CLB An toàn thông tin KMA"
+        self.db.add(EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"))
+        mk = MakeupRequest(
+            event_id=ev.id,
+            user_id=self.student_user.id,
+            check_type="CHECKIN",
+            reason="Minh chứng đồng bộ BTC",
+            status="PENDING_REVIEW",
+        )
+        self.db.add(mk)
+        self.db.commit()
+        self.db.refresh(mk)
+
+        btc2_hdrs = _auth_header(btc2)
+        admin_hdrs = _auth_header(self.admin_user)
+
+        # btc2 sees self.btc_user's event in /btc/events, can fetch kiosk token, registrants, and approve makeup
+        r_list = self.client.get("/api/btc/events", headers=btc2_hdrs)
+        self.assertEqual(r_list.status_code, 200)
+        self.assertTrue(any(item["id"] == ev.id for item in r_list.json()))
+
+        r_kiosk = self.client.get(f"/api/btc/events/{ev.id}/kiosk-token", headers=btc2_hdrs)
+        self.assertEqual(r_kiosk.status_code, 200, r_kiosk.text)
+
+        r_regs = self.client.get(f"/api/btc/events/{ev.id}/registrants", headers=btc2_hdrs)
+        self.assertEqual(r_regs.status_code, 200, r_regs.text)
+        self.assertEqual(len(r_regs.json()), 1)
+
+        r_app = self.client.post(
+            f"/api/btc/makeup/{mk.id}/review",
+            headers=btc2_hdrs,
+            json={"status": "APPROVED", "review_note": "BTC khác duyệt đồng bộ"},
+        )
+        self.assertEqual(r_app.status_code, 200, r_app.text)
+
+        # Admin locks event -> shared broadcast notification visible to both BTCs and Admin; btc2 blocked from editing
+        r_lock = self.client.patch(
+            f"/api/admin/events/{ev.id}/moderation",
+            headers=admin_hdrs,
+            json={"moderation_status": "locked", "reason": "Kiểm tra vi phạm nội dung"},
+        )
+        self.assertEqual(r_lock.status_code, 200, r_lock.text)
+
+        r_notifs_btc2 = self.client.get("/api/notifications", headers=btc2_hdrs)
+        self.assertEqual(r_notifs_btc2.status_code, 200)
+        self.assertTrue(any(ev.title in (n.get("content") or "") for n in r_notifs_btc2.json()))
+
+        r_notifs_admin = self.client.get("/api/notifications", headers=admin_hdrs)
+        self.assertEqual(r_notifs_admin.status_code, 200)
+        self.assertTrue(any(ev.title in (n.get("content") or "") for n in r_notifs_admin.json()))
+
+        # Deleting a BTC who created events succeeds and re-attributes Event.organizer_id cleanly
+        ev_del_btc = self._create_temp_event(status_val="upcoming", start_offset_hours=48)
+        ev_del_btc.organizer_id = btc2.id
+        ev_del_btc.organizer_name = "Đoàn Thanh niên KMA"
+        self.db.commit()
+
+        r_del_user = self.client.delete(f"/api/admin/users/{btc2.id}", headers=admin_hdrs)
+        self.assertEqual(r_del_user.status_code, 200, r_del_user.text)
+        self.db.rollback()
+        ev_after = self.db.query(Event).filter(Event.id == ev_del_btc.id).first()
+        self.assertIsNotNone(ev_after)
+        self.assertEqual(ev_after.organizer_id, self.admin_user.id)
+        self.assertEqual(ev_after.organizer_name, "Đoàn Thanh niên KMA")
+
+    def test_waitlist_fifo_auto_promote_overlap_guard_and_manual_btc_actions(self):
+        stu1 = self._create_temp_user("student", f"sv_wl1_{self.tag}", self.student_user.password_hash, student_code=f"WL1{self.tag[:5].upper()}")
+        stu2 = self._create_temp_user("student", f"sv_wl2_{self.tag}", self.student_user.password_hash, student_code=f"WL2{self.tag[:5].upper()}")
+        stu3 = self._create_temp_user("student", f"sv_wl3_{self.tag}", self.student_user.password_hash, student_code=f"WL3{self.tag[:5].upper()}")
+        stu4 = self._create_temp_user("student", f"sv_wl4_{self.tag}", self.student_user.password_hash, student_code=f"WL4{self.tag[:5].upper()}")
+        stu5 = self._create_temp_user("student", f"sv_wl5_{self.tag}", self.student_user.password_hash, student_code=f"WL5{self.tag[:5].upper()}")
+
+        ev = self._create_temp_event(status_val="upcoming", start_offset_hours=60)
+        ev.max_seats = 1
+        ev_conflict = self._create_temp_event(status_val="upcoming", start_offset_hours=60)
+        ev_conflict.max_seats = 10
+        self.db.commit()
+
+        h1, h2, h3, h4, h5 = (
+            _auth_header(stu1),
+            _auth_header(stu2),
+            _auth_header(stu3),
+            _auth_header(stu4),
+            _auth_header(stu5),
+        )
+        btc_hdrs = _auth_header(self.btc_user)
+
+        # 1. Joining waitlist while seat is still free must be rejected (400)
+        r_early = self.client.post(f"/api/events/{ev.id}/waitlist", headers=h1)
+        self.assertEqual(r_early.status_code, 400, r_early.text)
+
+        # 2. stu1 registers officially -> event is full (1/1)
+        r_reg1 = self.client.post(f"/api/events/{ev.id}/register", headers=h1)
+        self.assertEqual(r_reg1.status_code, 200, r_reg1.text)
+
+        # 3. stu2 already registered for overlapping ev_conflict -> blocked from joining waitlist (400)
+        self.assertEqual(self.client.post(f"/api/events/{ev_conflict.id}/register", headers=h2).status_code, 200)
+        r_wl2 = self.client.post(f"/api/events/{ev.id}/waitlist", headers=h2)
+        self.assertEqual(r_wl2.status_code, 400, r_wl2.text)
+
+        # 4. stu3 (#1) and stu4 (#2) join FIFO waitlist cleanly
+        r_wl3 = self.client.post(f"/api/events/{ev.id}/waitlist", headers=h3)
+        self.assertEqual(r_wl3.status_code, 200, r_wl3.text)
+        self.assertEqual(r_wl3.json()["data"]["waitlist_position"], 1)
+
+        r_wl4 = self.client.post(f"/api/events/{ev.id}/waitlist", headers=h4)
+        self.assertEqual(r_wl4.status_code, 200, r_wl4.text)
+        self.assertEqual(r_wl4.json()["data"]["waitlist_position"], 2)
+
+        # include_waitlisted=true returns ev for stu3 with is_waitlisted=True
+        r_my = self.client.get("/api/events?registered_only=true&include_waitlisted=true", headers=h3)
+        self.assertEqual(r_my.status_code, 200)
+        mine = [item for item in r_my.json() if item["id"] == ev.id]
+        self.assertEqual(len(mine), 1)
+        self.assertTrue(mine[0]["is_waitlisted"])
+        self.assertEqual(mine[0]["waitlist_position"], 1)
+
+        # 5. stu1 cancels registration -> stu3 (#1) is AUTO-PROMOTED to registered; stu4 shifts to #1
+        r_cancel1 = self.client.delete(f"/api/events/{ev.id}/register", headers=h1)
+        self.assertEqual(r_cancel1.status_code, 200, r_cancel1.text)
+
+        r_det3 = self.client.get(f"/api/events/{ev.id}", headers=h3)
+        self.assertEqual(r_det3.status_code, 200)
+        self.assertTrue(r_det3.json()["is_registered"])
+        self.assertFalse(r_det3.json()["is_waitlisted"])
+        self.assertEqual(r_det3.json()["current_seats"], 1)
+        self.assertEqual(r_det3.json()["waitlist_count"], 1)
+
+        # 6. stu4 registers for overlapping ev_conflict; stu5 joins ev waitlist (#2).
+        #    When BTC increases max_seats 1 -> 2, stu4 is skipped due to conflict and stu5 is AUTO-PROMOTED!
+        self.assertEqual(self.client.post(f"/api/events/{ev_conflict.id}/register", headers=h4).status_code, 200)
+        r_wl5 = self.client.post(f"/api/events/{ev.id}/waitlist", headers=h5)
+        self.assertEqual(r_wl5.status_code, 200, r_wl5.text)
+
+        r_inc = self.client.put(f"/api/btc/events/{ev.id}", headers=btc_hdrs, json={"max_seats": 2})
+        self.assertEqual(r_inc.status_code, 200, r_inc.text)
+
+        r_det5 = self.client.get(f"/api/events/{ev.id}", headers=h5)
+        self.assertTrue(r_det5.json()["is_registered"])
+        self.assertEqual(r_det5.json()["current_seats"], 2)
+
+        # 7. BTC waitlist table lists stu4 with has_conflict=True; manual promote blocked (400); remove succeeds (200)
+        r_wl_btc = self.client.get(f"/api/btc/events/{ev.id}/waitlist", headers=btc_hdrs)
+        self.assertEqual(r_wl_btc.status_code, 200, r_wl_btc.text)
+        wl_rows = r_wl_btc.json()
+        self.assertEqual(len(wl_rows), 1)
+        self.assertEqual(wl_rows[0]["user_id"], stu4.id)
+        self.assertTrue(wl_rows[0]["has_conflict"])
+
+        # Increase seats to 3 and try manual promote on conflicting stu4 -> 400
+        self.assertEqual(self.client.put(f"/api/btc/events/{ev.id}", headers=btc_hdrs, json={"max_seats": 3}).status_code, 200)
+        r_man_bad = self.client.post(f"/api/btc/events/{ev.id}/waitlist/{stu4.id}/promote", headers=btc_hdrs)
+        self.assertEqual(r_man_bad.status_code, 400, r_man_bad.text)
+
+        r_man_rm = self.client.delete(f"/api/btc/events/{ev.id}/waitlist/{stu4.id}", headers=btc_hdrs)
+        self.assertEqual(r_man_rm.status_code, 200, r_man_rm.text)
+
+        # 8. Fill seat 3 with stu1, then stu2 leaves waitlist cleanly via student endpoint
+        self.assertEqual(self.client.post(f"/api/events/{ev.id}/register", headers=h1).status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/events/{ev_conflict.id}/register", headers=h2).status_code, 200)
+        self.assertEqual(self.client.post(f"/api/events/{ev.id}/waitlist", headers=h2).status_code, 200)
+        r_leave = self.client.delete(f"/api/events/{ev.id}/waitlist", headers=h2)
+        self.assertEqual(r_leave.status_code, 200, r_leave.text)
+        self.assertFalse(r_leave.json()["data"]["is_waitlisted"])
+
+    def test_deep_analytics_api_and_4sheet_excel_export(self):
+        ev = self._create_temp_event(status_val="ended", start_offset_hours=-6)
+        self.student_user.faculty = "An toàn thông tin"
+        self.student_user.cohort = "AT20"
+        self.student_user.class_name = "AT20A"
+        self.db.add(EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"))
+        self.db.add_all([
+            Attendance(event_id=ev.id, user_id=self.student_user.id, check_type="CHECKIN", is_valid=True),
+            Attendance(event_id=ev.id, user_id=self.student_user.id, check_type="CHECKOUT", is_valid=True),
+        ])
+        self.db.commit()
+
+        # Student forbidden (403)
+        self.assertEqual(
+            self.client.get("/api/btc/reports/analytics", headers=_auth_header(self.student_user)).status_code,
+            403,
+        )
+
+        # BTC & Admin receive complete analytics JSON scoped by category_id
+        for hdrs in (_auth_header(self.btc_user), _auth_header(self.admin_user)):
+            r_an = self.client.get(f"/api/btc/reports/analytics?category_id={ev.category_id}", headers=hdrs)
+            self.assertEqual(r_an.status_code, 200, r_an.text)
+            body = r_an.json()
+            for key in (
+                "overview",
+                "monthly_trend",
+                "by_faculty",
+                "by_cohort",
+                "by_class",
+                "by_category",
+                "top_events",
+                "high_noshow_events",
+            ):
+                self.assertIn(key, body)
+            self.assertEqual(body["overview"]["total_events"], 1)
+            self.assertEqual(body["overview"]["total_registrations"], 1)
+            self.assertEqual(body["overview"]["total_attended"], 1)
+            self.assertEqual(body["overview"]["completion_rate"], 100.0)
+            self.assertEqual(body["overview"]["no_show_rate"], 0.0)
+
+        # Excel export returns valid 4-sheet .xlsx
+        r_xlsx = self.client.get(
+            f"/api/btc/reports/analytics/export?category_id={ev.category_id}",
+            headers=_auth_header(self.btc_user),
+        )
+        self.assertEqual(r_xlsx.status_code, 200, r_xlsx.text)
+        self.assertTrue(r_xlsx.content.startswith(b"PK\x03\x04"))
+        wb = load_workbook(io.BytesIO(r_xlsx.content))
+        self.assertEqual(
+            wb.sheetnames,
+            ["TongQuanVaXuHuong", "XuHuongTheoThang", "TheoKhoaKhoaHocLop", "DanhMucVaSuKien"],
+        )
+        wb.close()
 
 
 if __name__ == "__main__":

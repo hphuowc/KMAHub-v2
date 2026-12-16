@@ -95,7 +95,6 @@ def get_protected_media(
                     .filter(
                         EventRegistration.user_id == fp.user_id,
                         EventRegistration.status == "registered",
-                        Event.organizer_id == current_user.id,
                         active_event_cond,
                     )
                     .first()
@@ -105,7 +104,6 @@ def get_protected_media(
                     .join(Event, Attendance.event_id == Event.id)
                     .filter(
                         Attendance.user_id == fp.user_id,
-                        Event.organizer_id == current_user.id,
                         non_blocked_event_cond,
                         or_(
                             Attendance.validation_status == "PENDING_REVIEW",
@@ -119,7 +117,6 @@ def get_protected_media(
                     .join(Event, MakeupRequest.event_id == Event.id)
                     .filter(
                         MakeupRequest.user_id == fp.user_id,
-                        Event.organizer_id == current_user.id,
                         non_blocked_event_cond,
                         or_(
                             MakeupRequest.status == "PENDING_REVIEW",
@@ -144,7 +141,6 @@ def get_protected_media(
             elif (
                 current_user.role == "btc"
                 and att.event
-                and att.event.organizer_id == current_user.id
                 and att.event.moderation_status != "locked"
             ):
                 authorized = True
@@ -161,7 +157,6 @@ def get_protected_media(
             elif (
                 current_user.role == "btc"
                 and mk.event
-                and mk.event.organizer_id == current_user.id
                 and mk.event.moderation_status != "locked"
             ):
                 authorized = True

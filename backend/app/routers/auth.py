@@ -855,22 +855,13 @@ def get_my_audit_logs(
     """
     query = db.query(AuditLog)
     if current_user.role == "btc":
-        owned_ids = [
-            r[0]
-            for r in db.query(Event.id)
-            .filter(Event.organizer_id == current_user.id)
-            .all()
-            if r[0]
-        ]
-        if owned_ids:
-            query = query.filter(
-                or_(
-                    AuditLog.actor_id == current_user.id,
-                    AuditLog.event_id.in_(owned_ids),
-                )
+        # Shared BTC workspace: BTC sees own actions plus all event-related audit history
+        query = query.filter(
+            or_(
+                AuditLog.actor_id == current_user.id,
+                AuditLog.event_id.isnot(None),
             )
-        else:
-            query = query.filter(AuditLog.actor_id == current_user.id)
+        )
     else:
         query = query.filter(AuditLog.actor_id == current_user.id)
 

@@ -1109,6 +1109,20 @@ def _verify_phase3_commit(
                 created_at=now,
             )
         )
+        if validation_status == "PENDING_REVIEW":
+            stu_label = f"{current_user.student_code or current_user.username} — {current_user.full_name}"
+            db.add(
+                Notification(
+                    user_id=None,
+                    event_id=event_id,
+                    target_role="btc",
+                    title="Điểm danh ngoại lệ cần duyệt",
+                    content=f"Sinh viên {stu_label} có lượt {phase_vn} cần kiểm tra tại \"{event_title}\".",
+                    type="warning",
+                    link=f"/btc/attendance?eventId={event_id}",
+                    created_at=now,
+                )
+            )
         record_audit_log(
             db,
             current_user,

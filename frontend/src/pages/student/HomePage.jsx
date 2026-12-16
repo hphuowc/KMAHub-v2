@@ -17,6 +17,7 @@ import {
 } from '../../core/listUtils.js';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
+import { useLiveSync } from '../../hooks/useLiveSync.js';
 import Modal from '../../components/Modal.jsx';
 import LiquidTabIndicator from '../../components/LiquidTabIndicator.jsx';
 import LoadErrorState from '../../components/LoadErrorState.jsx';
@@ -134,6 +135,10 @@ export default function HomePage() {
     loadData(false);
     return subscribeEventsChanged(() => loadData(true));
   }, [loadData]);
+
+  useLiveSync(() => loadData(true), {
+    enabled: !modalOpen && busyEventIds.size === 0,
+  });
 
   const filterTabs = useMemo(() => {
     const base = [{ key: 'all', label: 'Tất cả danh mục' }];
@@ -290,6 +295,84 @@ export default function HomePage() {
       if (err?.status === 400 || err?.status === 409) {
         loadData(true);
       }
+    } finally {
+      setBusyEventIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ev.id);
+        return next;
+      });
+    }
+  };
+
+  const handleJoinWaitlist = async (ev) => {
+    if (busyEventIds.has(ev.id)) return;
+    setBusyEventIds((prev) => new Set(prev).add(ev.id));
+    try {
+      const res = await KmaApi.post(`/events/${encodeURIComponent(ev.id)}/waitlist`);
+      const pos = res?.data?.waitlist_position;
+      const wlCount = res?.data?.waitlist_count;
+      setEvents((prev) =>
+        prev.map((item) =>
+          item.id === ev.id
+            ? {
+                ...item,
+                is_waitlisted: true,
+                waitlist_position: typeof pos === 'number' ? pos : (item.waitlist_count || 0) + 1,
+                waitlist_count: typeof wlCount === 'number' ? wlCount : (item.waitlist_count || 0) + 1,
+              }
+            : item
+        )
+      );
+      toast.success(res?.message || `Đã vào danh sách chờ "${ev.title}".`);
+      broadcastEventsChanged();
+      refreshNotifications();
+    } catch (err) {
+      toast.error(err.message || 'Không thể vào danh sách chờ.');
+      if (err?.status === 400 || err?.status === 409) {
+        loadData(true);
+      }
+    } finally {
+      setBusyEventIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ev.id);
+        return next;
+      });
+    }
+  };
+
+  const handleLeaveWaitlist = async (ev) => {
+    if (busyEventIds.has(ev.id)) return;
+    const ok = await confirm({
+      title: 'Rời khỏi danh sách chờ',
+      message: `Bạn có chắc muốn rời khỏi danh sách chờ sự kiện "${ev.title}"?`,
+      confirmText: 'Rời danh sách chờ',
+      cancelText: 'Đóng',
+      danger: true,
+    });
+    if (!ok) return;
+
+    setBusyEventIds((prev) => new Set(prev).add(ev.id));
+    try {
+      const res = await KmaApi.del(`/events/${encodeURIComponent(ev.id)}/waitlist`);
+      const wlCount = res?.data?.waitlist_count;
+      setEvents((prev) =>
+        prev.map((item) =>
+          item.id === ev.id
+            ? {
+                ...item,
+                is_waitlisted: false,
+                waitlist_position: null,
+                waitlist_count:
+                  typeof wlCount === 'number' ? wlCount : Math.max(0, (item.waitlist_count || 0) - 1),
+              }
+            : item
+        )
+      );
+      toast.info(res?.message || `Đã rời khỏi danh sách chờ "${ev.title}".`);
+      broadcastEventsChanged();
+    } catch (err) {
+      toast.error(err.message || 'Không thể rời khỏi danh sách chờ.');
+      loadData(true);
     } finally {
       setBusyEventIds((prev) => {
         const next = new Set(prev);
@@ -462,6 +545,9 @@ export default function HomePage() {
           <div className="student-events-grid" id="eventsGrid">
             {pagedEvents.map((ev) => {
               const isRegistered = Boolean(ev.is_registered);
+              const isWaitlisted = Boolean(ev.is_waitlisted);
+              const waitlistCount = Number(ev.waitlist_count) || 0;
+              const waitlistPos = ev.waitlist_position;
               const busy = busyEventIds.has(ev.id);
               const safeBanner = resolvePublicBannerSrc(ev.banner_url);
               const curSeats = Number(ev.current_seats) || 0;
@@ -469,6 +555,11 @@ export default function HomePage() {
               const fillPct = maxSeats > 0 ? Math.min(100, Math.round((curSeats / maxSeats) * 100)) : 0;
               const isFull = maxSeats > 0 && curSeats >= maxSeats;
               const isAlmostFull = !isFull && maxSeats > 0 && fillPct >= 85;
+              const deadlineMs = ev.registration_deadline
+                ? new Date(normalizeVietnamIso(ev.registration_deadline)).getTime()
+                : Number.NaN;
+              const isPastRegDeadline =
+                Boolean(ev.registration_deadline) && !Number.isNaN(deadlineMs) && Date.now() > deadlineMs;
               const isRegistrableStatus =
                 ev.status !== 'ended' &&
                 ev.status !== 'cancelled' &&
@@ -514,6 +605,18 @@ export default function HomePage() {
                             }}
                           >
                             Đã đăng ký
+                          </span>
+                        )}
+                        {isWaitlisted && ev.status === 'upcoming' && (
+                          <span
+                            className="badge"
+                            style={{
+                              background: '#FEF3C7',
+                              color: '#92400E',
+                              fontWeight: 700,
+                            }}
+                          >
+                            Đang chờ{waitlistPos ? ` #${waitlistPos}` : ''}
                           </span>
                         )}
                         {conflictEv && (
@@ -594,7 +697,9 @@ export default function HomePage() {
                           {curSeats} / {maxSeats} chỗ
                         </span>
                         {isFull ? (
-                          <span style={{ color: 'var(--color-error)', fontWeight: 600 }}>Đã đủ chỗ</span>
+                          <span style={{ color: 'var(--color-error)', fontWeight: 600 }}>
+                            Đã đủ chỗ{waitlistCount > 0 ? ` · ${waitlistCount} chờ` : ''}
+                          </span>
                         ) : isAlmostFull ? (
                           <span style={{ color: 'var(--color-warning)', fontWeight: 600 }}>Sắp hết chỗ</span>
                         ) : (
@@ -688,11 +793,38 @@ export default function HomePage() {
                         ) : (
                           <span className="badge badge-success">Đã đăng ký</span>
                         )
+                      ) : isWaitlisted ? (
+                        <button
+                          type="button"
+                          className="btn btn-outline btn-sm"
+                          disabled={busy}
+                          onClick={() => handleLeaveWaitlist(ev)}
+                        >
+                          {busy ? 'Đang xử lý...' : `Hủy chờ${waitlistPos ? ` (#${waitlistPos})` : ''}`}
+                        </button>
+                      ) : isFull && ev.registration_open && !isPastRegDeadline && ev.status === 'upcoming' ? (
+                        <button
+                          type="button"
+                          className="btn btn-outline btn-sm"
+                          disabled={busy || Boolean(conflictEv)}
+                          title={
+                            conflictEv
+                              ? `Trùng giờ với "${conflictEv.title}". Hủy sự kiện cũ nếu muốn đổi.`
+                              : 'Vào danh sách chờ — tự động đôn khi có người hủy'
+                          }
+                          onClick={() => handleJoinWaitlist(ev)}
+                        >
+                          {busy
+                            ? 'Đang xử lý...'
+                            : conflictEv
+                            ? 'Trùng lịch sự kiện'
+                            : 'Vào DS chờ'}
+                        </button>
                       ) : (
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          disabled={busy || !ev.registration_open || isFull || Boolean(conflictEv)}
+                          disabled={busy || !ev.registration_open || isFull || isPastRegDeadline || Boolean(conflictEv)}
                           title={
                             conflictEv
                               ? `Trùng giờ với "${conflictEv.title}". Hủy sự kiện cũ nếu muốn đổi.`
@@ -702,7 +834,7 @@ export default function HomePage() {
                         >
                           {busy
                             ? 'Đang xử lý...'
-                            : !ev.registration_open
+                            : !ev.registration_open || isPastRegDeadline
                             ? 'Đã đóng ĐK'
                             : isFull
                             ? 'Hết chỗ'

@@ -41,6 +41,7 @@ from ...services.event_helpers import (
     count_active_registrations,
     flush_post_commit_notifications,
     perform_event_deletion,
+    promote_waitlist_for_events,
     safe_delete_event_banner,
     serialize_event,
     serialize_events_batch,
@@ -497,6 +498,8 @@ def update_event(
     next_loc_id = update_data.get("location_id", ev.location_id)
     next_drl = update_data.get("drl_points", ev.drl_points)
     next_max_seats = update_data.get("max_seats", ev.max_seats)
+    old_max_seats = int(ev.max_seats or 0)
+    was_reg_open = bool(ev.registration_open)
 
     _validate_event_invariants(
         db=db,
@@ -634,6 +637,8 @@ def update_event(
             detail="Dữ liệu cập nhật sự kiện bị xung đột ràng buộc. Vui lòng thử lại.",
         )
     flush_post_commit_notifications(db, pending_notifs)
+    if int(ev.max_seats or 0) > old_max_seats or (bool(ev.registration_open) and not was_reg_open):
+        promote_waitlist_for_events(db, [ev.id])
     db.refresh(ev)
     if "banner_url" in update_data and old_banner_url and old_banner_url != ev.banner_url:
         safe_delete_event_banner(db, old_banner_url)
@@ -677,6 +682,8 @@ def toggle_event_registration(
         event_id=ev.id,
     )
     db.commit()
+    if ev.registration_open:
+        promote_waitlist_for_events(db, [ev.id])
     return MessageResponse(
         message=f"Đã {state_text} đăng ký cho '{ev.title}'.",
         data={"registration_open": bool(ev.registration_open)},
@@ -698,25 +705,13 @@ def bulk_action_btc_events(
     now = vn_now()
 
     for eid in unique_ids:
-        # LOW-01 / MED-01: Verify existence & ownership BEFORE acquiring FOR UPDATE or reading event title
-        meta = db.query(Event.id, Event.organizer_id).filter(Event.id == eid).first()
-        if not meta or (current_user.role == "btc" and meta.organizer_id != current_user.id):
-            skipped.append(
-                BulkActionSkippedItem(
-                    id=eid,
-                    label=str(eid),
-                    reason="Không tìm thấy sự kiện hoặc bạn không có quyền thao tác.",
-                )
-            )
-            continue
-
         ev = db.query(Event).filter(Event.id == eid).with_for_update().first()
-        if not ev or (current_user.role == "btc" and ev.organizer_id != current_user.id):
+        if not ev:
             skipped.append(
                 BulkActionSkippedItem(
                     id=eid,
                     label=str(eid),
-                    reason="Không tìm thấy sự kiện hoặc bạn không có quyền thao tác.",
+                    reason="Không tìm thấy sự kiện.",
                 )
             )
             continue

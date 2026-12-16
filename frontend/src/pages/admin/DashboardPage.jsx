@@ -4,6 +4,7 @@ import { KmaApi, isAbortError } from '../../core/api.js';
 import { formatDateTimeVN } from '../../core/dataStore.js';
 import { formatMetaSeparator } from '../../core/listUtils.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
+import { useLiveSync } from '../../hooks/useLiveSync.js';
 import LoadErrorState from '../../components/LoadErrorState.jsx';
 
 export default function DashboardPage() {
@@ -13,28 +14,36 @@ export default function DashboardPage() {
   const [loadError, setLoadError] = useState('');
   const reqSeqRef = useRef(0);
 
-  const loadDashboard = useCallback(async () => {
+  const loadDashboard = useCallback(async (silent = false) => {
+    const isSilent = silent === true;
     const reqId = ++reqSeqRef.current;
-    setLoading(true);
-    setLoadError('');
+    if (!isSilent) {
+      setLoading(true);
+      setLoadError('');
+    }
     try {
       const res = await KmaApi.get('/admin/dashboard');
       if (reqSeqRef.current !== reqId) return;
       setStats(res);
+      setLoadError('');
     } catch (err) {
       if (isAbortError(err) || reqSeqRef.current !== reqId) return;
-      const msg = err.message || 'Không thể tải dữ liệu tổng quan Quản trị.';
-      setLoadError(msg);
-      toast.error(msg);
+      if (!isSilent) {
+        const msg = err.message || 'Không thể tải dữ liệu tổng quan Quản trị.';
+        setLoadError(msg);
+        toast.error(msg);
+      }
     } finally {
-      if (reqSeqRef.current === reqId) setLoading(false);
+      if (!isSilent && reqSeqRef.current === reqId) setLoading(false);
     }
   }, [toast]);
 
   useEffect(() => {
     document.title = 'Tổng quan Quản trị viên — KMA Hub';
-    loadDashboard();
+    loadDashboard(false);
   }, [loadDashboard]);
+
+  useLiveSync(() => loadDashboard(true));
 
   const recentLogs = Array.isArray(stats?.recent_logs) ? stats.recent_logs : [];
 

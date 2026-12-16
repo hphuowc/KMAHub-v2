@@ -4,6 +4,7 @@ import { KmaApi, isAbortError } from '../../core/api.js';
 import { formatEventTimeRange } from '../../core/dataStore.js';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
+import { useLiveSync } from '../../hooks/useLiveSync.js';
 import LoadErrorState from '../../components/LoadErrorState.jsx';
 import EventStatusBadge from '../../components/EventStatusBadge.jsx';
 
@@ -16,21 +17,27 @@ export default function DashboardPage() {
   const [loadError, setLoadError] = useState('');
   const reqSeqRef = useRef(0);
 
-  const loadDashboard = useCallback(async () => {
+  const loadDashboard = useCallback(async (silent = false) => {
+    const isSilent = silent === true;
     const reqId = ++reqSeqRef.current;
-    setLoading(true);
-    setLoadError('');
+    if (!isSilent) {
+      setLoading(true);
+      setLoadError('');
+    }
     try {
       const res = await KmaApi.get('/btc/dashboard');
       if (reqSeqRef.current !== reqId) return;
       setData(res);
+      setLoadError('');
     } catch (err) {
       if (isAbortError(err) || reqSeqRef.current !== reqId) return;
-      const msg = err.message || 'Không thể tải dữ liệu tổng quan BTC.';
-      setLoadError(msg);
-      toast.error(msg);
+      if (!isSilent) {
+        const msg = err.message || 'Không thể tải dữ liệu tổng quan BTC.';
+        setLoadError(msg);
+        toast.error(msg);
+      }
     } finally {
-      if (reqSeqRef.current === reqId) {
+      if (!isSilent && reqSeqRef.current === reqId) {
         setLoading(false);
       }
     }
@@ -38,8 +45,10 @@ export default function DashboardPage() {
 
   useEffect(() => {
     document.title = 'Tổng quan Ban Tổ Chức — KMA Hub';
-    loadDashboard();
+    loadDashboard(false);
   }, [loadDashboard]);
+
+  useLiveSync(() => loadDashboard(true));
 
   const events = Array.isArray(data?.events) ? data.events : [];
   const activeEvent = events.find((e) => e.status === 'ongoing') || events[0] || null;

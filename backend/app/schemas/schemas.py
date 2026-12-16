@@ -432,11 +432,6 @@ class EventModerationRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=300)
 
 
-class EventTransferOrganizerRequest(BaseModel):
-    new_organizer_id: str = Field(..., min_length=1, max_length=36)
-    reason: Optional[str] = Field(default=None, max_length=300)
-
-
 class ActionReasonRequest(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=300)
 
@@ -461,6 +456,7 @@ class EventResponse(BaseModel):
     drl_points: int
     max_seats: int
     current_seats: int
+    waitlist_count: int = 0
     attended_count: int = 0
     description: Optional[str] = None
     banner_url: Optional[str] = None
@@ -472,12 +468,27 @@ class EventResponse(BaseModel):
     manual_phase: Optional[str] = None
     manual_phase_expires_at: Optional[datetime] = None
     is_registered: Optional[bool] = False
+    is_waitlisted: Optional[bool] = False
+    waitlist_position: Optional[int] = None
     can_delete: Optional[bool] = None
     delete_block_reason: Optional[str] = None
     locked_fields: List[str] = Field(default_factory=list)
     agendas: Optional[List[AgendaItemSchema]] = []
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class WaitlistEntryResponse(BaseModel):
+    registration_id: int
+    position: int
+    user_id: str
+    student_code: Optional[str] = None
+    full_name: str
+    class_name: Optional[str] = None
+    faculty: Optional[str] = None
+    waitlisted_at: Optional[datetime] = None
+    has_conflict: bool = False
+    conflict_event_title: Optional[str] = None
 
 
 class PublicEventResponse(BaseModel):

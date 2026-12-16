@@ -9,6 +9,7 @@ import {
 } from '../../core/listUtils.js';
 import { useBtcEventSelector } from '../../hooks/useBtcEventSelector.js';
 import { useTableSelection } from '../../hooks/useTableSelection.js';
+import { useLiveSync } from '../../hooks/useLiveSync.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
@@ -33,7 +34,7 @@ export default function RegistrantsPage() {
   const selectAllRef = useRef(null);
   const mobileSelectAllRef = useRef(null);
   const onUrlEventSyncRef = useRef(null);
-  const { toast } = useFeedback();
+  const { toast, confirm } = useFeedback();
 
   const {
     events,
@@ -49,6 +50,9 @@ export default function RegistrantsPage() {
   });
 
   const [students, setStudents] = useState([]);
+  const [waitlist, setWaitlist] = useState([]);
+  const [listTab, setListTab] = useState('registered');
+  const [busyWaitlistUserId, setBusyWaitlistUserId] = useState('');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
 
@@ -66,34 +70,55 @@ export default function RegistrantsPage() {
     document.title = 'Danh sách sinh viên đăng ký — KMA Hub';
   }, []);
 
-  const loadRegistrants = useCallback(async () => {
+  const loadRegistrants = useCallback(async (silent = false) => {
+    const isSilent = silent === true;
     if (eventsLoading) return;
     if (!selectedId || (eventsLoadError && events.length === 0)) {
       setStudents([]);
-      setLoading(false);
+      setWaitlist([]);
+      if (!isSilent) setLoading(false);
       return;
     }
     const reqId = ++reqSeqRef.current;
-    setLoading(true);
-    setLoadError('');
+    if (!isSilent) {
+      setLoading(true);
+      setLoadError('');
+    }
     try {
-      const res = await KmaApi.get(`/btc/events/${encodeURIComponent(selectedId)}/registrants`);
+      const [regRes, wlRes] = await Promise.all([
+        KmaApi.get(`/btc/events/${encodeURIComponent(selectedId)}/registrants`),
+        KmaApi.get(`/btc/events/${encodeURIComponent(selectedId)}/waitlist`).catch(() => []),
+      ]);
       if (reqSeqRef.current !== reqId) return;
-      setStudents(Array.isArray(res) ? res : []);
+      setStudents(Array.isArray(regRes) ? regRes : []);
+      setWaitlist(Array.isArray(wlRes) ? wlRes : []);
+      setLoadError('');
     } catch (err) {
       if (reqSeqRef.current !== reqId) return;
-      const msg = err.message || 'Không thể tải danh sách sinh viên đăng ký.';
-      setLoadError(msg);
-      toast.error(msg);
-      setStudents([]);
+      if (!isSilent) {
+        const msg = err.message || 'Không thể tải danh sách sinh viên đăng ký.';
+        setLoadError(msg);
+        toast.error(msg);
+        setStudents([]);
+        setWaitlist([]);
+      }
     } finally {
-      if (reqSeqRef.current === reqId) setLoading(false);
+      if (!isSilent && reqSeqRef.current === reqId) setLoading(false);
     }
   }, [eventsLoading, eventsLoadError, events.length, selectedId, toast]);
 
   useEffect(() => {
-    loadRegistrants();
+    loadRegistrants(false);
   }, [loadRegistrants]);
+
+  const handleLiveRefresh = useCallback(() => {
+    loadEvents(true);
+    loadRegistrants(true);
+  }, [loadEvents, loadRegistrants]);
+
+  useLiveSync(handleLiveRefresh, {
+    enabled: Boolean(selectedId) && !busyWaitlistUserId && !exportingExcel,
+  });
 
   const cohortOptions = useMemo(() => {
     const set = new Set();
@@ -240,6 +265,77 @@ export default function RegistrantsPage() {
     exportRowsToCsv(selectedRows, 'danh_sach_dang_ky_da_chon');
   };
 
+  const filteredWaitlist = useMemo(() => {
+    const q = deferredSearchTerm.trim().toLowerCase();
+    if (!q) return waitlist;
+    return waitlist.filter(
+      (w) =>
+        (w.student_code || '').toLowerCase().includes(q) ||
+        (w.full_name || '').toLowerCase().includes(q) ||
+        (w.class_name || '').toLowerCase().includes(q) ||
+        (w.faculty || '').toLowerCase().includes(q)
+    );
+  }, [waitlist, deferredSearchTerm]);
+
+  const eventCanManageWaitlist =
+    Boolean(currentEv) &&
+    currentEv.moderation_status !== 'locked' &&
+    currentEv.status !== 'ended' &&
+    currentEv.status !== 'cancelled';
+
+  const eventHasFreeSeat =
+    Boolean(currentEv) &&
+    Number(currentEv.current_seats || 0) < Number(currentEv.max_seats || 0);
+
+  const handlePromoteWaitlist = async (entry) => {
+    if (!selectedId || busyWaitlistUserId) return;
+    const ok = await confirm({
+      title: 'Đôn sinh viên vào danh sách chính thức',
+      message: `Xác nhận đôn ${entry.full_name} (${entry.student_code}) từ vị trí #${entry.position} sang danh sách tham gia chính thức?`,
+      confirmText: 'Đôn chính thức',
+      cancelText: 'Hủy',
+    });
+    if (!ok) return;
+    setBusyWaitlistUserId(entry.user_id);
+    try {
+      const res = await KmaApi.post(
+        `/btc/events/${encodeURIComponent(selectedId)}/waitlist/${encodeURIComponent(entry.user_id)}/promote`
+      );
+      toast.success(res?.message || `Đã đôn ${entry.full_name} vào danh sách chính thức.`);
+      await Promise.all([loadEvents(true), loadRegistrants(true)]);
+    } catch (err) {
+      toast.error(err.message || 'Không thể đôn sinh viên từ danh sách chờ.');
+      await Promise.all([loadEvents(true), loadRegistrants(true)]);
+    } finally {
+      setBusyWaitlistUserId('');
+    }
+  };
+
+  const handleRemoveWaitlist = async (entry) => {
+    if (!selectedId || busyWaitlistUserId) return;
+    const ok = await confirm({
+      title: 'Gỡ khỏi danh sách chờ',
+      message: `Bạn có chắc muốn gỡ ${entry.full_name} (${entry.student_code}) khỏi danh sách chờ sự kiện này?`,
+      confirmText: 'Gỡ khỏi chờ',
+      cancelText: 'Đóng',
+      danger: true,
+    });
+    if (!ok) return;
+    setBusyWaitlistUserId(entry.user_id);
+    try {
+      const res = await KmaApi.del(
+        `/btc/events/${encodeURIComponent(selectedId)}/waitlist/${encodeURIComponent(entry.user_id)}`
+      );
+      toast.info(res?.message || `Đã gỡ ${entry.full_name} khỏi danh sách chờ.`);
+      await Promise.all([loadEvents(true), loadRegistrants(true)]);
+    } catch (err) {
+      toast.error(err.message || 'Không thể gỡ sinh viên khỏi danh sách chờ.');
+      await Promise.all([loadEvents(true), loadRegistrants(true)]);
+    } finally {
+      setBusyWaitlistUserId('');
+    }
+  };
+
   const activeFilterCount = [
     cohortFilter !== 'all',
     classFilter !== 'all',
@@ -372,7 +468,8 @@ export default function RegistrantsPage() {
               ) : (
                 events.map((ev) => (
                   <option key={ev.id} value={ev.id}>
-                    {ev.title} ({ev.current_seats || 0}/{ev.max_seats || 100})
+                    {ev.title} ({ev.current_seats || 0}/{ev.max_seats || 100}
+                    {(ev.waitlist_count || 0) > 0 ? ` · +${ev.waitlist_count} chờ` : ''})
                   </option>
                 ))
               )}
@@ -391,6 +488,52 @@ export default function RegistrantsPage() {
             />
           </div>
 
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+              paddingTop: 4,
+              borderTop: '1px solid var(--color-border)',
+            }}
+          >
+            <div className="filter-tabs" role="tablist" aria-label="Loại danh sách đăng ký">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={listTab === 'registered'}
+                className={`filter-tab${listTab === 'registered' ? ' active' : ''}`}
+                onClick={() => {
+                  setListTab('registered');
+                  setPage(1);
+                }}
+              >
+                Đã đăng ký chính thức ({students.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={listTab === 'waitlist'}
+                className={`filter-tab${listTab === 'waitlist' ? ' active' : ''}`}
+                onClick={() => {
+                  setListTab('waitlist');
+                  clearSelection();
+                }}
+              >
+                Danh sách chờ ({waitlist.length})
+              </button>
+            </div>
+            {currentEv && (
+              <span style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
+                Chỗ chính thức: <strong>{currentEv.current_seats || 0}/{currentEv.max_seats || 0}</strong>
+                {waitlist.length > 0 ? ` · Hàng chờ: ${waitlist.length}` : ''}
+              </span>
+            )}
+          </div>
+
+          {listTab === 'registered' && (
           <div>
             <button
               type="button"
@@ -494,9 +637,11 @@ export default function RegistrantsPage() {
               </select>
             </div>
           </div>
+          )}
         </div>
       </div>
 
+      {listTab === 'registered' && (
       <BulkSelectionBar
         selectedCount={selectedRowIds.size}
         pageSelectableCount={paged.length}
@@ -515,12 +660,189 @@ export default function RegistrantsPage() {
           Xuất CSV danh sách đã chọn
         </button>
       </BulkSelectionBar>
+      )}
 
+      {listTab === 'waitlist' ? (
+        <div className="card">
+          <div
+            className="card-body"
+            style={{
+              paddingBottom: 12,
+              borderBottom: '1px solid var(--color-border)',
+              background: 'var(--color-bg-subtle, #FAFAFA)',
+            }}
+          >
+            <div style={{ fontSize: 13.5, color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
+              Hệ thống tự động đôn sinh viên theo thứ tự <strong>vào chờ trước — được đôn trước (FIFO)</strong>{' '}
+              khi có người hủy đăng ký hoặc khi BTC tăng số chỗ tối đa (bỏ qua các sinh viên đang bị trùng khung giờ).
+              {!eventHasFreeSeat && waitlist.length > 0 && eventCanManageWaitlist && (
+                <>
+                  {' '}
+                  Sự kiện hiện đang đủ chỗ — muốn đôn thủ công, hãy tăng số chỗ tối đa trong trang chỉnh sửa sự kiện.
+                </>
+              )}
+            </div>
+          </div>
+
+          {loading ? (
+            <div className="kma-table-empty">Đang tải danh sách chờ...</div>
+          ) : filteredWaitlist.length === 0 ? (
+            <div className="kma-table-empty">
+              {waitlist.length === 0
+                ? 'Hiện chưa có sinh viên nào trong danh sách chờ của sự kiện này.'
+                : 'Không tìm thấy sinh viên nào trong danh sách chờ khớp từ khóa.'}
+            </div>
+          ) : (
+            <>
+              <div className="table-wrapper kma-desktop-table" style={{ border: 'none', borderRadius: 0 }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th style={{ width: 64 }}>Thứ tự</th>
+                      <th>MSSV</th>
+                      <th>Họ và tên</th>
+                      <th>Lớp / Khoa</th>
+                      <th>Vào chờ lúc</th>
+                      <th>Trạng thái lịch</th>
+                      <th style={{ textAlign: 'right' }}>Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredWaitlist.map((w) => {
+                      const isBusy = busyWaitlistUserId === w.user_id;
+                      const promoteDisabled =
+                        isBusy || !eventCanManageWaitlist || !eventHasFreeSeat || w.has_conflict;
+                      const promoteTitle = !eventCanManageWaitlist
+                        ? 'Sự kiện đã kết thúc, bị hủy hoặc bị khóa kiểm duyệt.'
+                        : w.has_conflict
+                        ? `Đang trùng khung giờ với "${w.conflict_event_title || 'sự kiện khác'}".`
+                        : !eventHasFreeSeat
+                        ? 'Sự kiện đã đủ chỗ tối đa. Tăng giới hạn chỗ để đôn thêm.'
+                        : 'Đôn sinh viên vào danh sách tham gia chính thức';
+                      return (
+                        <tr key={w.registration_id}>
+                          <td>
+                            <span className="badge badge-warning">#{w.position}</span>
+                          </td>
+                          <td style={{ fontWeight: 700, color: 'var(--color-primary)' }}>
+                            {w.student_code}
+                          </td>
+                          <td style={{ fontWeight: 600 }}>{w.full_name}</td>
+                          <td>
+                            <div>{w.class_name || '—'}</div>
+                            {w.faculty && (
+                              <div style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>
+                                {w.faculty}
+                              </div>
+                            )}
+                          </td>
+                          <td style={{ whiteSpace: 'nowrap' }}>{formatDateTimeVN(w.waitlisted_at)}</td>
+                          <td>
+                            {w.has_conflict ? (
+                              <span
+                                className="badge badge-warning"
+                                title={`Trùng giờ với "${w.conflict_event_title || 'sự kiện khác'}"`}
+                              >
+                                Trùng lịch: {w.conflict_event_title || 'Sự kiện khác'}
+                              </span>
+                            ) : (
+                              <span className="badge badge-success">Sẵn sàng</span>
+                            )}
+                          </td>
+                          <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                            <div style={{ display: 'inline-flex', gap: 6 }}>
+                              <button
+                                type="button"
+                                className="btn btn-primary btn-sm"
+                                disabled={promoteDisabled}
+                                title={promoteTitle}
+                                onClick={() => handlePromoteWaitlist(w)}
+                              >
+                                {isBusy ? 'Đang xử lý...' : 'Đôn chính thức'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                disabled={isBusy || !eventCanManageWaitlist}
+                                onClick={() => handleRemoveWaitlist(w)}
+                              >
+                                Gỡ khỏi chờ
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="kma-mobile-card-list">
+                {filteredWaitlist.map((w) => {
+                  const isBusy = busyWaitlistUserId === w.user_id;
+                  const promoteDisabled =
+                    isBusy || !eventCanManageWaitlist || !eventHasFreeSeat || w.has_conflict;
+                  return (
+                    <article key={w.registration_id} className="kma-mobile-card">
+                      <div className="kma-mobile-card-head">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="kma-mobile-card-title">
+                            #{w.position} · {w.full_name}
+                          </div>
+                          <div className="kma-mobile-card-sub">
+                            <strong style={{ color: 'var(--color-primary)' }}>{w.student_code}</strong>
+                            {' · '}
+                            {w.class_name || '—'}
+                            {w.faculty ? ` · ${w.faculty}` : ''}
+                          </div>
+                        </div>
+                        {w.has_conflict ? (
+                          <span className="badge badge-warning">Trùng lịch</span>
+                        ) : (
+                          <span className="badge badge-success">Sẵn sàng</span>
+                        )}
+                      </div>
+
+                      <div className="kma-mobile-card-meta">
+                        <div>Vào chờ lúc: {formatDateTimeVN(w.waitlisted_at)}</div>
+                        {w.has_conflict && w.conflict_event_title && (
+                          <div style={{ color: 'var(--color-warning)' }}>
+                            Trùng khung giờ với &ldquo;{w.conflict_event_title}&rdquo;
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="kma-mobile-card-actions">
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={promoteDisabled}
+                          onClick={() => handlePromoteWaitlist(w)}
+                        >
+                          {isBusy ? 'Đang xử lý...' : 'Đôn chính thức'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={isBusy || !eventCanManageWaitlist}
+                          onClick={() => handleRemoveWaitlist(w)}
+                        >
+                          Gỡ khỏi chờ
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      ) : (
       <div className="card">
         {loading ? (
           <div className="kma-table-empty">Đang tải danh sách sinh viên...</div>
         ) : loadError && students.length === 0 ? (
-          <LoadErrorState message={loadError} onRetry={loadRegistrants} />
+          <LoadErrorState message={loadError} onRetry={() => loadRegistrants(false)} />
         ) : paged.length === 0 ? (
           <div className="kma-table-empty">
             {students.length === 0
@@ -701,6 +1023,7 @@ export default function RegistrantsPage() {
           itemLabel="sinh viên"
         />
       </div>
+      )}
         </>
       )}
     </>

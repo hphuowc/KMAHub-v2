@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom';
 import { KmaApi, isAbortError } from '../../core/api.js';
 import { extractCohort, compareVietnameseNames, copyTextToClipboard } from '../../core/listUtils.js';
 import { useTableSelection } from '../../hooks/useTableSelection.js';
+import { useLiveSync } from '../../hooks/useLiveSync.js';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
@@ -105,30 +106,47 @@ export default function UsersPage() {
   const initialUrlPageRef = useRef(Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1));
   const urlPageAppliedRef = useRef(false);
 
-  const loadUsersFromBackend = useCallback(async () => {
+  const loadUsersFromBackend = useCallback(async (silent = false) => {
+    const isSilent = silent === true;
     const reqId = ++reqSeqRef.current;
-    setLoading(true);
-    setLoadError('');
+    if (!isSilent) {
+      setLoading(true);
+      setLoadError('');
+    }
     try {
       const res = await KmaApi.get('/admin/users');
       if (reqSeqRef.current !== reqId) return;
       if (Array.isArray(res)) {
         setUsers(res.map(mapApiUser));
       }
+      setLoadError('');
     } catch (err) {
       if (isAbortError(err) || reqSeqRef.current !== reqId) return;
-      const msg = err.message || 'Không thể tải danh sách tài khoản từ hệ thống.';
-      setLoadError(msg);
-      toast.error(msg);
+      if (!isSilent) {
+        const msg = err.message || 'Không thể tải danh sách tài khoản từ hệ thống.';
+        setLoadError(msg);
+        toast.error(msg);
+      }
     } finally {
-      if (reqSeqRef.current === reqId) setLoading(false);
+      if (!isSilent && reqSeqRef.current === reqId) setLoading(false);
     }
   }, [toast]);
 
   useEffect(() => {
     document.title = 'Quản lý tài khoản & Phân quyền — KMA Hub';
-    loadUsersFromBackend();
+    loadUsersFromBackend(false);
   }, [loadUsersFromBackend]);
+
+  useLiveSync(() => loadUsersFromBackend(true), {
+    enabled:
+      !userModalOpen &&
+      !importModalOpen &&
+      !credentialModal &&
+      !faceUser &&
+      !faceUploadTarget &&
+      !bulkBusy &&
+      busyUserIds.size === 0,
+  });
 
   const isSelfUser = useCallback(
     (u) =>

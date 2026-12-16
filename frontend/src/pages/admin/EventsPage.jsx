@@ -8,6 +8,7 @@ import {
   formatMetaSeparator,
 } from '../../core/listUtils.js';
 import { useTableSelection } from '../../hooks/useTableSelection.js';
+import { useLiveSync } from '../../hooks/useLiveSync.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Modal from '../../components/Modal.jsx';
 import Pagination from '../../components/Pagination.jsx';
@@ -68,14 +69,6 @@ export default function EventsPage() {
   const [reasonError, setReasonError] = useState('');
   const [reasonSubmitting, setReasonSubmitting] = useState(false);
 
-  const [btcOptions, setBtcOptions] = useState([]);
-  const [btcOptionsLoading, setBtcOptionsLoading] = useState(false);
-  const [transferModalEvent, setTransferModalEvent] = useState(null);
-  const [transferTargetId, setTransferTargetId] = useState('');
-  const [transferReason, setTransferReason] = useState('');
-  const [transferError, setTransferError] = useState('');
-  const [transferSubmitting, setTransferSubmitting] = useState(false);
-
   const loadEvents = useCallback(async (silent = false) => {
     const reqId = ++reqSeqRef.current;
     if (!silent) {
@@ -104,6 +97,11 @@ export default function EventsPage() {
     loadEvents(false);
     return subscribeEventsChanged(() => loadEvents(true));
   }, [loadEvents]);
+
+  useLiveSync(() => loadEvents(true), {
+    intervalMs: 30000,
+    enabled: !reasonModal && !bulkBusy,
+  });
 
   const filtered = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -253,70 +251,6 @@ export default function EventsPage() {
       return false;
     } finally {
       setBulkBusy(false);
-    }
-  };
-
-  const openTransferModal = async (ev) => {
-    setTransferModalEvent(ev);
-    setTransferTargetId('');
-    setTransferReason('');
-    setTransferError('');
-    setBtcOptionsLoading(true);
-    try {
-      const res = await KmaApi.get('/admin/users?role=btc&status=active');
-      const items = Array.isArray(res) ? res : Array.isArray(res?.items) ? res.items : [];
-      const activeBtcs = items.filter(
-        (u) => u && u.role === 'btc' && u.is_active !== false && String(u.id) !== String(ev.organizer_id)
-      );
-      setBtcOptions(activeBtcs);
-    } catch (err) {
-      setBtcOptions([]);
-      setTransferError(err.message || 'Không thể tải danh sách tài khoản BTC đang hoạt động.');
-    } finally {
-      setBtcOptionsLoading(false);
-    }
-  };
-
-  const closeTransferModal = () => {
-    if (transferSubmitting) return;
-    setTransferModalEvent(null);
-    setTransferTargetId('');
-    setTransferReason('');
-    setTransferError('');
-  };
-
-  const handleTransferSubmit = async (e) => {
-    e.preventDefault();
-    if (!transferModalEvent || transferSubmitting) return;
-    if (!transferTargetId) {
-      setTransferError('Vui lòng chọn Ban Tổ Chức nhận bàn giao.');
-      return;
-    }
-    setTransferError('');
-    setTransferSubmitting(true);
-    try {
-      const updated = await KmaApi.patch(
-        `/admin/events/${encodeURIComponent(transferModalEvent.id)}/transfer-organizer`,
-        {
-          new_organizer_id: transferTargetId,
-          reason: transferReason.trim() || undefined,
-        }
-      );
-      setEvents((prev) => prev.map((item) => (item.id === transferModalEvent.id ? updated : item)));
-      if (detailEvent?.id === transferModalEvent.id) {
-        setDetailEvent(updated);
-      }
-      broadcastEventsChanged();
-      toast.success(`Đã chuyển quyền phụ trách sự kiện "${transferModalEvent.title}" thành công.`);
-      setTransferModalEvent(null);
-      setTransferTargetId('');
-      setTransferReason('');
-    } catch (err) {
-      const msg = err.message || 'Không thể chuyển quyền phụ trách sự kiện.';
-      setTransferError(msg);
-      toast.error(msg);
-    } finally {
-      setTransferSubmitting(false);
     }
   };
 
@@ -761,6 +695,11 @@ export default function EventsPage() {
                       <td style={{ whiteSpace: 'nowrap', fontSize: 12 }}>
                         <div>
                           ĐK: <strong>{ev.current_seats ?? 0}</strong>/{ev.max_seats ?? 0}
+                          {(ev.waitlist_count ?? 0) > 0 && (
+                            <span style={{ color: 'var(--color-warning)', fontWeight: 600, marginLeft: 4 }}>
+                              (+{ev.waitlist_count} chờ)
+                            </span>
+                          )}
                         </div>
                         <div style={{ fontSize: 11.5, color: 'var(--color-success)' }}>
                           Hợp lệ: {ev.attended_count ?? 0} SV
@@ -984,16 +923,6 @@ export default function EventsPage() {
             {detailEvent && (
               <button
                 type="button"
-                className="btn btn-outline btn-sm"
-                disabled={busyEventIds.has(detailEvent.id)}
-                onClick={() => openTransferModal(detailEvent)}
-              >
-                Chuyển BTC
-              </button>
-            )}
-            {detailEvent && (
-              <button
-                type="button"
                 className="btn btn-danger btn-sm"
                 disabled={busyEventIds.has(detailEvent.id)}
                 onClick={() => handleDeleteEvent(detailEvent)}
@@ -1153,99 +1082,6 @@ export default function EventsPage() {
                 }}
               >
                 {reasonError}
-              </div>
-            )}
-          </form>
-        )}
-      </Modal>
-
-      <Modal
-        open={Boolean(transferModalEvent)}
-        onClose={closeTransferModal}
-        title="Chuyển quyền phụ trách sự kiện (BTC)"
-        subtitle={transferModalEvent?.title}
-        maxWidth={480}
-        footer={
-          <>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              disabled={transferSubmitting}
-              onClick={closeTransferModal}
-            >
-              Hủy
-            </button>
-            <button
-              type="submit"
-              form="adminTransferOrganizerForm"
-              className="btn btn-primary btn-sm"
-              disabled={transferSubmitting || btcOptionsLoading || !transferTargetId}
-            >
-              {transferSubmitting ? 'Đang chuyển...' : 'Xác nhận chuyển BTC'}
-            </button>
-          </>
-        }
-      >
-        {transferModalEvent && (
-          <form id="adminTransferOrganizerForm" noValidate onSubmit={handleTransferSubmit}>
-            <div style={{ fontSize: 13.5, color: 'var(--color-text-secondary)', marginBottom: 12, lineHeight: 1.5 }}>
-              Đơn vị hiện phụ trách: <strong>{transferModalEvent.organizer_name || 'Chưa rõ'}</strong>.
-              Sau khi bàn giao, BTC mới sẽ toàn quyền quản lý điểm danh, đơn bù và báo cáo của sự kiện này.
-            </div>
-            <div className="form-group" style={{ marginBottom: 12 }}>
-              <label className="form-label" htmlFor="transferBtcSelect">
-                Chọn tài khoản BTC mới (đang hoạt động)
-              </label>
-              <select
-                id="transferBtcSelect"
-                className="form-select"
-                value={transferTargetId}
-                disabled={btcOptionsLoading || transferSubmitting}
-                onChange={(e) => {
-                  setTransferTargetId(e.target.value);
-                  if (transferError) setTransferError('');
-                }}
-              >
-                <option value="">
-                  {btcOptionsLoading
-                    ? 'Đang tải danh sách BTC...'
-                    : btcOptions.length === 0
-                    ? 'Không có tài khoản BTC khả dụng khác'
-                    : '-- Chọn tài khoản BTC nhận bàn giao --'}
-                </option>
-                {btcOptions.map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.full_name} ({u.username}{u.management_scope ? ` · ${u.management_scope}` : ''})
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="form-group" style={{ marginBottom: 0 }}>
-              <label className="form-label" htmlFor="transferBtcReason">
-                Lý do bàn giao (tùy chọn)
-              </label>
-              <input
-                id="transferBtcReason"
-                type="text"
-                className="form-input"
-                maxLength={300}
-                placeholder="VD: Cán bộ cũ chuyển công tác / bàn giao CLB..."
-                value={transferReason}
-                disabled={transferSubmitting}
-                onChange={(e) => setTransferReason(e.target.value)}
-              />
-            </div>
-            {transferError && (
-              <div
-                role="alert"
-                style={{
-                  marginTop: 8,
-                  fontSize: 12.5,
-                  fontWeight: 600,
-                  color: 'var(--color-error)',
-                }}
-              >
-                {transferError}
               </div>
             )}
           </form>

@@ -175,11 +175,6 @@ def _apply_attendance_review(
 
     if ev is None:
         ev = _assert_event_access(db, att.event_id, current_user)
-    elif current_user.role == "btc" and ev.organizer_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
-        )
 
     if user_info_map is not None and att.user_id in user_info_map:
         student_code, student_name = user_info_map[att.user_id]
@@ -331,12 +326,12 @@ def bulk_review_attendance(
     authorized_targets = []
     for aid in unique_ids:
         meta = meta_by_id.get(aid)
-        if not meta or meta.organizer_id is None or (current_user.role == "btc" and meta.organizer_id != current_user.id):
+        if not meta or meta.organizer_id is None:
             skipped.append(
                 BulkActionSkippedItem(
                     id=aid,
                     label=f"#{aid}",
-                    reason="Không tìm thấy bản ghi hoặc không thuộc sự kiện bạn quản lý.",
+                    reason="Không tìm thấy bản ghi điểm danh hoặc sự kiện liên quan.",
                 )
             )
             continue
@@ -477,11 +472,6 @@ def approve_attendance(
         raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi điểm danh.")
     if meta.organizer_id is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
-    if current_user.role == "btc" and meta.organizer_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
-        )
 
     actor_id = current_user.id
     ev_id = meta.event_id
@@ -570,11 +560,6 @@ def reject_attendance(
         raise HTTPException(status_code=404, detail="Không tìm thấy bản ghi điểm danh.")
     if meta.organizer_id is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
-    if current_user.role == "btc" and meta.organizer_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
-        )
 
     actor_id = current_user.id
     ev_id = meta.event_id
@@ -750,7 +735,7 @@ def _apply_makeup_review(
 
     if ev is None:
         ev = db.query(Event).filter(Event.id == makeup.event_id).first()
-    if not ev or (current_user.role != "admin" and ev.organizer_id != current_user.id):
+    if not ev:
         raise HTTPException(status_code=404, detail="Không tìm thấy đơn điểm danh bù.")
 
     if user_info_map is not None and makeup.user_id in user_info_map:
@@ -900,12 +885,12 @@ def bulk_review_makeup_requests(
     authorized_targets = []
     for mid in unique_ids:
         meta = meta_by_id.get(mid)
-        if not meta or meta.organizer_id is None or (current_user.role == "btc" and meta.organizer_id != current_user.id):
+        if not meta or meta.organizer_id is None:
             skipped.append(
                 BulkActionSkippedItem(
                     id=mid,
                     label=f"#{mid}",
-                    reason="Không tìm thấy đơn điểm danh bù hoặc không thuộc sự kiện bạn quản lý.",
+                    reason="Không tìm thấy đơn điểm danh bù hoặc sự kiện liên quan.",
                 )
             )
             continue
@@ -1037,9 +1022,7 @@ def review_makeup_request(
     )
     if not precheck:
         raise HTTPException(status_code=404, detail="Không tìm thấy đơn điểm danh bù.")
-    ev_id, stu_id, organizer_id, stu_code, stu_name = precheck
-    if current_user.role != "admin" and organizer_id != current_user.id:
-        raise HTTPException(status_code=404, detail="Không tìm thấy đơn điểm danh bù.")
+    ev_id, stu_id, _, stu_code, stu_name = precheck
 
     actor_id = current_user.id
     clean_note = (payload.review_note or "").strip() or None

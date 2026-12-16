@@ -16,12 +16,16 @@ from ...core.config import settings
 from ...core.database import get_db
 from ...core.dependencies import require_role
 from ...core.time_utils import vn_now
-from ...models.models import Attendance, Event, EventRegistration, MakeupRequest, User
-from ...schemas.schemas import KioskTokenResponse, MessageResponse, PhaseControlRequest
+from ...models.models import Attendance, Event, EventRegistration, MakeupRequest, Notification, User
+from ...schemas.schemas import KioskTokenResponse, MessageResponse, PhaseControlRequest, WaitlistEntryResponse
 from ...services.event_helpers import (
     compute_effective_status,
     count_active_registrations,
     evaluate_student_event_drl,
+    find_overlapping_registered_event,
+    flush_post_commit_notifications,
+    format_overlap_time_range,
+    sync_event_seats,
 )
 from ...services.excel_report_service import build_event_registrants_workbook
 from ...services.kiosk_qr import (
@@ -395,3 +399,214 @@ def export_event_registrants_excel(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="danh_sach_tham_gia_{safe_eid}.xlsx"'},
     )
+
+
+@router.get("/events/{event_id}/waitlist", response_model=List[WaitlistEntryResponse])
+def get_event_waitlist(
+    event_id: str,
+    search: Optional[str] = Query(None),
+    current_user: User = Depends(require_role(["btc", "admin"])),
+    db: Session = Depends(get_db),
+):
+    """Lists waitlisted students for an event in FIFO order with live overlap conflict indicators."""
+    ev = _assert_event_access(db, event_id, current_user)
+    rows = (
+        db.query(EventRegistration)
+        .join(EventRegistration.user)
+        .options(contains_eager(EventRegistration.user))
+        .filter(
+            EventRegistration.event_id == ev.id,
+            EventRegistration.status == "waitlisted",
+        )
+        .order_by(EventRegistration.waitlisted_at.asc(), EventRegistration.id.asc())
+        .all()
+    )
+    q_norm = (search or "").strip().lower()
+    results: List[WaitlistEntryResponse] = []
+    for idx, reg in enumerate(rows, start=1):
+        u = reg.user
+        if not u:
+            continue
+        if q_norm:
+            haystack = " ".join(
+                [u.student_code or "", u.username or "", u.full_name or "", u.class_name or ""]
+            ).lower()
+            if q_norm not in haystack:
+                continue
+        conflict_ev = find_overlapping_registered_event(db, u.id, ev)
+        results.append(
+            WaitlistEntryResponse(
+                registration_id=reg.id,
+                position=idx,
+                user_id=u.id,
+                student_code=u.student_code or u.username,
+                full_name=u.full_name,
+                class_name=u.class_name or "—",
+                faculty=u.faculty or "",
+                waitlisted_at=reg.waitlisted_at or reg.registered_at,
+                has_conflict=conflict_ev is not None,
+                conflict_event_title=conflict_ev.title if conflict_ev is not None else None,
+            )
+        )
+    return results
+
+
+@router.post("/events/{event_id}/waitlist/{user_id}/promote", response_model=MessageResponse)
+def promote_waitlist_student_manual(
+    event_id: str,
+    user_id: str,
+    current_user: User = Depends(require_role(["btc", "admin"])),
+    db: Session = Depends(get_db),
+):
+    """Manually promotes a waitlisted student to official `registered` status when seats are available."""
+    actor_id = current_user.id
+    db.rollback()
+    # Global lock order: User (target) -> Event -> EventRegistration
+    target_user = (
+        db.query(User)
+        .filter(User.id == user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not target_user or not bool(target_user.is_active) or target_user.role != "student":
+        raise HTTPException(status_code=400, detail="Tài khoản sinh viên không tồn tại hoặc đã bị khóa.")
+
+    actor = db.query(User).filter(User.id == actor_id).first()
+    if not actor or not bool(actor.is_active) or actor.role not in ("btc", "admin"):
+        raise HTTPException(status_code=403, detail="Tài khoản không còn quyền thực hiện thao tác này.")
+
+    ev = db.query(Event).filter(Event.id == event_id).populate_existing().with_for_update().first()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+    _assert_event_mutable(ev, actor)
+
+    now = vn_now()
+    eff_status = compute_effective_status(ev, now)
+    if eff_status in ("ended", "cancelled"):
+        raise HTTPException(status_code=400, detail="Sự kiện đã kết thúc hoặc bị hủy, không thể đôn danh sách chờ.")
+
+    reg = (
+        db.query(EventRegistration)
+        .filter(
+            EventRegistration.event_id == event_id,
+            EventRegistration.user_id == user_id,
+            EventRegistration.status == "waitlisted",
+        )
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not reg:
+        raise HTTPException(status_code=404, detail="Sinh viên không còn nằm trong danh sách chờ của sự kiện này.")
+
+    live_count = count_active_registrations(db, event_id, for_update=True)
+    if live_count >= int(ev.max_seats or 0):
+        raise HTTPException(
+            status_code=400,
+            detail="Sự kiện đã đủ chỗ tối đa. Hãy tăng số lượng chỗ tối đa trước khi đôn thêm sinh viên.",
+        )
+
+    conflict_ev = find_overlapping_registered_event(db, user_id, ev)
+    if conflict_ev is not None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f'Sinh viên đã đăng ký sự kiện "{conflict_ev.title}" '
+                f"({format_overlap_time_range(conflict_ev)}) bị trùng khung giờ nên không thể đôn."
+            ),
+        )
+
+    reg.status = "registered"
+    reg.registered_at = now
+    reg.waitlisted_at = None
+    db.flush()
+    live_seats = sync_event_seats(db, ev, for_update=True)
+    stu_label = f"{target_user.student_code or target_user.username} — {target_user.full_name}"
+    ev_title = ev.title
+    ev_loc = ev.location_name
+    record_audit_log(
+        db,
+        actor,
+        action="Đôn sinh viên từ danh sách chờ",
+        target=f"{stu_label} | {ev_title}",
+        detail=f"Mã SK: {ev.id} | Đã chuyển sang danh sách tham gia chính thức ({live_seats}/{ev.max_seats}).",
+        event_id=ev.id,
+    )
+    db.commit()
+
+    flush_post_commit_notifications(
+        db,
+        [
+            {
+                "user_id": user_id,
+                "event_id": event_id,
+                "target_role": "student",
+                "title": "Bạn đã được BTC đôn vào danh sách chính thức",
+                "content": f"Ban Tổ Chức đã xác nhận suất tham gia chính thức cho bạn tại sự kiện \"{ev_title}\" ({ev_loc}).",
+                "type": "success",
+                "link": f"/student/events/{event_id}",
+                "created_at": now,
+            }
+        ],
+    )
+    return MessageResponse(
+        message=f"Đã đôn sinh viên {target_user.full_name} vào danh sách chính thức.",
+        data={"current_seats": live_seats},
+    )
+
+
+@router.delete("/events/{event_id}/waitlist/{user_id}", response_model=MessageResponse)
+def remove_waitlist_student_manual(
+    event_id: str,
+    user_id: str,
+    current_user: User = Depends(require_role(["btc", "admin"])),
+    db: Session = Depends(get_db),
+):
+    """Removes a student from an event's waitlist."""
+    ev = _assert_event_access(db, event_id, current_user)
+    _assert_event_mutable(ev, current_user)
+
+    reg = (
+        db.query(EventRegistration)
+        .filter(
+            EventRegistration.event_id == event_id,
+            EventRegistration.user_id == user_id,
+            EventRegistration.status == "waitlisted",
+        )
+        .with_for_update()
+        .first()
+    )
+    if not reg:
+        raise HTTPException(status_code=404, detail="Sinh viên không nằm trong danh sách chờ.")
+
+    u = db.query(User).filter(User.id == user_id).first()
+    stu_label = f"{(u.student_code or u.username)} — {u.full_name}" if u else user_id
+    now = vn_now()
+    reg.status = "cancelled"
+    reg.waitlisted_at = None
+    record_audit_log(
+        db,
+        current_user,
+        action="Gỡ sinh viên khỏi danh sách chờ",
+        target=f"{stu_label} | {ev.title}",
+        detail=f"Mã SK: {ev.id}",
+        event_id=ev.id,
+    )
+    db.commit()
+    flush_post_commit_notifications(
+        db,
+        [
+            {
+                "user_id": user_id,
+                "event_id": event_id,
+                "target_role": "student",
+                "title": "Cập nhật danh sách chờ sự kiện",
+                "content": f"Ban Tổ Chức đã gỡ tên bạn khỏi danh sách chờ sự kiện \"{ev.title}\".",
+                "type": "warning",
+                "link": f"/student/events/{event_id}",
+                "created_at": now,
+            }
+        ],
+    )
+    return MessageResponse(message=f"Đã gỡ {u.full_name if u else user_id} khỏi danh sách chờ.")

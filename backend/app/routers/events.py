@@ -29,6 +29,7 @@ from ..services.event_helpers import (
     count_active_registrations,
     find_overlapping_registered_event,
     format_overlap_time_range,
+    promote_waitlist_for_events,
 )
 from ..services.system_config_service import get_runtime_config, record_audit_log
 
@@ -85,6 +86,7 @@ def get_events(
     category_slug: Optional[str] = Query(None),
     status_filter: Optional[str] = Query(None, alias="status"),
     registered_only: bool = Query(False),
+    include_waitlisted: bool = Query(False),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -94,15 +96,8 @@ def get_events(
     - SEC-13: BTC sees public events OR their own locked/cancelled events (never another BTC's locked/cancelled events).
     """
     query = db.query(Event)
-    if current_user.role == "admin":
+    if current_user.role in ("admin", "btc"):
         pass
-    elif current_user.role == "btc":
-        query = query.filter(
-            or_(
-                and_(Event.moderation_status != "locked", Event.status != "cancelled"),
-                Event.organizer_id == current_user.id,
-            )
-        )
     else:
         query = query.filter(Event.moderation_status != "locked", Event.status != "cancelled")
 
@@ -117,8 +112,12 @@ def get_events(
     for item in serialized:
         if status_filter and status_filter != "all" and item.status != status_filter:
             continue
-        if registered_only and not item.is_registered:
-            continue
+        if registered_only:
+            if include_waitlisted:
+                if not item.is_registered and not item.is_waitlisted:
+                    continue
+            elif not item.is_registered:
+                continue
         results.append(item)
     return results
 
@@ -197,15 +196,14 @@ def get_event_detail(
             detail="Không tìm thấy sự kiện yêu cầu.",
         )
 
-    is_admin = current_user.role == "admin"
-    is_owner_btc = current_user.role == "btc" and ev.organizer_id == current_user.id
+    is_staff = current_user.role in ("admin", "btc")
 
-    if ev.moderation_status == "locked" and not (is_admin or is_owner_btc):
+    if ev.moderation_status == "locked" and not is_staff:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Sự kiện này hiện đang bị tạm khóa bởi Quản trị viên.",
         )
-    if ev.status == "cancelled" and not (is_admin or is_owner_btc):
+    if ev.status == "cancelled" and not is_staff:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Sự kiện này đã bị hủy.",
@@ -304,6 +302,7 @@ def register_event(
     if existing:
         existing.status = "registered"
         existing.registered_at = now
+        existing.waitlisted_at = None
     else:
         db.add(
             EventRegistration(
@@ -311,6 +310,7 @@ def register_event(
                 user_id=current_user.id,
                 status="registered",
                 registered_at=now,
+                waitlisted_at=None,
             )
         )
 
@@ -464,19 +464,244 @@ def cancel_event_registration(
         )
 
     existing.status = "cancelled"
+    existing.waitlisted_at = None
     db.flush()
     live_seats = sync_event_seats(db, ev)
+    ev_title = ev.title
     record_audit_log(
         db,
         current_user,
         action="Hủy đăng ký sự kiện",
-        target=ev.title,
+        target=ev_title,
         detail=f"Mã SK: {ev.id} | Sinh viên tự hủy trước hạn đăng ký.",
         event_id=ev.id,
     )
     db.commit()
 
+    # Auto-promote FIFO waitlisted student(s) in a clean post-commit transaction (zero AB-BA deadlock)
+    promoted = promote_waitlist_for_events(db, [event_id])
+    if promoted:
+        live_seats = count_active_registrations(db, event_id)
+
     return MessageResponse(
-        message=f"Đã hủy đăng ký tham gia '{ev.title}'.",
+        message=f"Đã hủy đăng ký tham gia '{ev_title}'.",
         data={"is_registered": False, "current_seats": live_seats},
+    )
+
+
+@router.post("/{event_id}/waitlist", response_model=MessageResponse)
+def join_event_waitlist(
+    event_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Allows a student to join the FIFO waitlist when an open upcoming event is full (blocks schedule overlap)."""
+    if current_user.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ tài khoản Sinh viên mới có thể vào danh sách chờ.",
+        )
+
+    student_id = current_user.id
+    db.rollback()
+    locked_user = (
+        db.query(User)
+        .filter(User.id == student_id, User.is_active == True)  # noqa: E712
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not locked_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+        )
+    if locked_user.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ tài khoản Sinh viên mới có thể vào danh sách chờ.",
+        )
+    current_user = locked_user
+
+    ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
+    if not ev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sự kiện không tồn tại.")
+
+    now = vn_now()
+    eff_status = compute_effective_status(ev, now)
+    if ev.moderation_status == "locked" or eff_status != "upcoming":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Chỉ có thể vào danh sách chờ cho sự kiện sắp diễn ra đang mở công khai.",
+        )
+    if not ev.registration_open:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Sự kiện này đã đóng đăng ký.")
+    if ev.registration_deadline and now > ev.registration_deadline:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Đã hết hạn đăng ký tham gia sự kiện này.")
+
+    existing = (
+        db.query(EventRegistration)
+        .filter(
+            EventRegistration.event_id == event_id,
+            EventRegistration.user_id == current_user.id,
+        )
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if existing and existing.status == "registered":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bạn đã đăng ký chính thức sự kiện này rồi.")
+
+    if existing and existing.status == "waitlisted":
+        wl_ids = [
+            r[0]
+            for r in db.query(EventRegistration.user_id)
+            .filter(EventRegistration.event_id == event_id, EventRegistration.status == "waitlisted")
+            .order_by(EventRegistration.waitlisted_at.asc(), EventRegistration.id.asc())
+            .all()
+        ]
+        pos = wl_ids.index(current_user.id) + 1 if current_user.id in wl_ids else len(wl_ids)
+        db.commit()
+        return MessageResponse(
+            message=f"Bạn đang ở vị trí #{pos} trong danh sách chờ của sự kiện này.",
+            data={"is_waitlisted": True, "waitlist_position": pos, "waitlist_count": len(wl_ids)},
+        )
+
+    # Q4: Block joining waitlist if the student already has a conflicting REGISTERED event
+    conflict_ev = find_overlapping_registered_event(db, current_user.id, ev)
+    if conflict_ev is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f'Bạn đã đăng ký chính thức sự kiện "{conflict_ev.title}" '
+                f"({format_overlap_time_range(conflict_ev)}) bị trùng khung giờ với sự kiện này nên không thể vào danh sách chờ."
+            ),
+        )
+
+    live_count = count_active_registrations(db, ev.id, for_update=True)
+    if live_count < ev.max_seats:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sự kiện hiện vẫn còn chỗ trống — vui lòng bấm Đăng ký trực tiếp.",
+        )
+
+    if existing:
+        existing.status = "waitlisted"
+        existing.waitlisted_at = now
+    else:
+        db.add(
+            EventRegistration(
+                event_id=event_id,
+                user_id=current_user.id,
+                status="waitlisted",
+                registered_at=now,
+                waitlisted_at=now,
+            )
+        )
+
+    try:
+        db.flush()
+        wl_ids = [
+            r[0]
+            for r in db.query(EventRegistration.user_id)
+            .filter(EventRegistration.event_id == event_id, EventRegistration.status == "waitlisted")
+            .order_by(EventRegistration.waitlisted_at.asc(), EventRegistration.id.asc())
+            .all()
+        ]
+        pos = wl_ids.index(current_user.id) + 1 if current_user.id in wl_ids else len(wl_ids)
+        db.add(
+            Notification(
+                user_id=current_user.id,
+                event_id=ev.id,
+                target_role="student",
+                title="Đã vào danh sách chờ sự kiện",
+                content=f"Bạn đang xếp thứ #{pos} trong danh sách chờ của \"{ev.title}\". Hệ thống sẽ tự động đôn khi có chỗ trống.",
+                type="info",
+                link=f"/student/events/{ev.id}",
+                created_at=now,
+            )
+        )
+        record_audit_log(
+            db,
+            current_user,
+            action="Tham gia danh sách chờ",
+            target=ev.title,
+            detail=f"Mã SK: {ev.id} | Vị trí hàng chờ: #{pos}",
+            event_id=ev.id,
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Yêu cầu vào danh sách chờ bị trùng lặp.")
+
+    return MessageResponse(
+        message=f"Đã vào danh sách chờ '{ev.title}' ở vị trí #{pos}.",
+        data={"is_waitlisted": True, "waitlist_position": pos, "waitlist_count": len(wl_ids)},
+    )
+
+
+@router.delete("/{event_id}/waitlist", response_model=MessageResponse)
+def leave_event_waitlist(
+    event_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Allows a student to leave an event's waitlist at any time."""
+    if current_user.role != "student":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Chỉ tài khoản Sinh viên mới có thể hủy danh sách chờ.",
+        )
+
+    student_id = current_user.id
+    db.rollback()
+    locked_user = (
+        db.query(User)
+        .filter(User.id == student_id, User.is_active == True)  # noqa: E712
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not locked_user or locked_user.role != "student":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tài khoản không hợp lệ.")
+    current_user = locked_user
+
+    ev = db.query(Event).filter(Event.id == event_id).with_for_update(read=True).first()
+    if not ev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sự kiện không tồn tại.")
+
+    existing = (
+        db.query(EventRegistration)
+        .filter(
+            EventRegistration.event_id == event_id,
+            EventRegistration.user_id == current_user.id,
+            EventRegistration.status == "waitlisted",
+        )
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Bạn không nằm trong danh sách chờ của sự kiện này.")
+
+    existing.status = "cancelled"
+    existing.waitlisted_at = None
+    db.flush()
+    wl_count = (
+        db.query(EventRegistration.id)
+        .filter(EventRegistration.event_id == event_id, EventRegistration.status == "waitlisted")
+        .count()
+    )
+    record_audit_log(
+        db,
+        current_user,
+        action="Rời khỏi danh sách chờ",
+        target=ev.title,
+        detail=f"Mã SK: {ev.id} | Sinh viên tự hủy vị trí chờ.",
+        event_id=ev.id,
+    )
+    db.commit()
+    return MessageResponse(
+        message=f"Đã rời khỏi danh sách chờ sự kiện '{ev.title}'.",
+        data={"is_waitlisted": False, "waitlist_count": wl_count},
     )

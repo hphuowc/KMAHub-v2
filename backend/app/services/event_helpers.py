@@ -323,11 +323,11 @@ def perform_event_deletion(
             }
         )
 
-    if actor.role == "admin" and organizer_id:
+    if actor.role == "admin":
         pending_notifications.append(
             {
-                "user_id": organizer_id,
-                "target_role": "all",
+                "user_id": None,
+                "target_role": "btc",
                 "title": "Sự kiện đã bị Quản trị viên xóa",
                 "content": f"Sự kiện \"{title}\" đã được Quản trị viên xóa khỏi hệ thống.{reason_suffix}",
                 "type": "danger",
@@ -336,27 +336,20 @@ def perform_event_deletion(
             }
         )
     elif actor.role == "btc":
-        active_admin_ids = [
-            r[0]
-            for r in db.query(User.id)
-            .filter(User.role == "admin", User.is_active == True)  # noqa: E712
-            .all()
-        ]
-        for admin_id in active_admin_ids:
-            pending_notifications.append(
-                {
-                    "user_id": admin_id,
-                    "target_role": "admin",
-                    "title": "BTC đã xóa sự kiện",
-                    "content": (
-                        f"BTC {actor.full_name} đã xóa sự kiện \"{title}\" "
-                        f"(Mã SK: {ev_id} | {len(registered_user_ids)} SV đăng ký).{reason_suffix}"
-                    ),
-                    "type": "warning",
-                    "link": "/admin/events",
-                    "created_at": now,
-                }
-            )
+        pending_notifications.append(
+            {
+                "user_id": None,
+                "target_role": "admin",
+                "title": "BTC đã xóa sự kiện",
+                "content": (
+                    f"BTC {actor.full_name} đã xóa sự kiện \"{title}\" "
+                    f"(Mã SK: {ev_id} | {len(registered_user_ids)} SV đăng ký).{reason_suffix}"
+                ),
+                "type": "warning",
+                "link": "/admin/events",
+                "created_at": now,
+            }
+        )
 
     db.query(AttendanceChallenge).filter(
         AttendanceChallenge.event_id == ev_id
@@ -786,8 +779,19 @@ def serialize_events_batch(
         ):
             attended_map[eid] = int(cnt or 0)
 
-    # 4. Batch current user registration membership
+    # 4. Batch current user registration & waitlist membership + total waitlist counts
+    waitlist_map: dict[str, int] = {
+        eid: int(cnt or 0)
+        for eid, cnt in db.query(EventRegistration.event_id, func.count(EventRegistration.id))
+        .filter(
+            EventRegistration.event_id.in_(event_ids),
+            EventRegistration.status == "waitlisted",
+        )
+        .group_by(EventRegistration.event_id)
+        .all()
+    }
     user_reg_eids: set[str] = set()
+    user_waitlist_pos_map: dict[str, int] = {}
     if current_user_id:
         user_reg_eids = {
             row[0]
@@ -799,6 +803,36 @@ def serialize_events_batch(
             )
             .all()
         }
+        user_wl_eids = {
+            row[0]
+            for row in db.query(EventRegistration.event_id)
+            .filter(
+                EventRegistration.event_id.in_(event_ids),
+                EventRegistration.user_id == current_user_id,
+                EventRegistration.status == "waitlisted",
+            )
+            .all()
+        }
+        if user_wl_eids:
+            # Compute exact 1-based FIFO position for each waitlisted event the user is in
+            wl_rows = (
+                db.query(EventRegistration.event_id, EventRegistration.user_id)
+                .filter(
+                    EventRegistration.event_id.in_(list(user_wl_eids)),
+                    EventRegistration.status == "waitlisted",
+                )
+                .order_by(
+                    EventRegistration.event_id.asc(),
+                    EventRegistration.waitlisted_at.asc(),
+                    EventRegistration.id.asc(),
+                )
+                .all()
+            )
+            pos_counter: dict[str, int] = defaultdict(int)
+            for eid, uid in wl_rows:
+                pos_counter[eid] += 1
+                if uid == current_user_id:
+                    user_waitlist_pos_map[eid] = pos_counter[eid]
 
     # 5. Batch agendas
     agendas_by_event: dict[str, List[AgendaItemSchema]] = defaultdict(list)
@@ -905,6 +939,7 @@ def serialize_events_batch(
                 drl_points=ev.drl_points,
                 max_seats=ev.max_seats,
                 current_seats=live_seats,
+                waitlist_count=waitlist_map.get(ev.id, 0),
                 attended_count=attended,
                 description=ev.description,
                 banner_url=ev.banner_url,
@@ -916,6 +951,8 @@ def serialize_events_batch(
                 manual_phase=raw_manual,
                 manual_phase_expires_at=raw_manual_exp,
                 is_registered=(ev.id in user_reg_eids),
+                is_waitlisted=(ev.id in user_waitlist_pos_map),
+                waitlist_position=user_waitlist_pos_map.get(ev.id),
                 can_delete=can_delete_val,
                 delete_block_reason=delete_block_reason_val,
                 locked_fields=locked_fields,
@@ -951,3 +988,154 @@ def serialize_user(u: User) -> UserResponse:
         must_change_password=bool(u.must_change_password),
         created_at=u.created_at,
     )
+
+
+def promote_waitlist_for_events(
+    db: Session,
+    event_ids: List[str],
+) -> List[tuple[str, str]]:
+    """
+    Post-commit FIFO auto-promotion for waitlisted students when seats open up
+    (cancellation, student lock/delete, or max_seats increase).
+    Strictly follows global InnoDB lock order `User (FOR UPDATE) -> Event (FOR UPDATE) -> EventRegistration (FOR UPDATE)`
+    in independent short transactions per promotion so it NEVER deadlocks AB-BA with concurrent flows.
+    Stops automatically once an event is no longer upcoming, locked/cancelled, closed, past deadline, or full.
+    """
+    promoted_pairs: List[tuple[str, str]] = []
+    unique_eids = sorted({eid for eid in (event_ids or []) if eid})
+    if not unique_eids:
+        return promoted_pairs
+
+    pending_notifs: List[Dict[str, Any]] = []
+    for eid in unique_eids:
+        try:
+            ev_meta = db.query(Event).filter(Event.id == eid).first()
+            if not ev_meta:
+                continue
+            now = vn_now()
+            eff_status = compute_effective_status(ev_meta, now)
+            if (
+                ev_meta.moderation_status == "locked"
+                or eff_status != "upcoming"
+                or not bool(ev_meta.registration_open)
+                or (ev_meta.registration_deadline and now > ev_meta.registration_deadline)
+            ):
+                continue
+
+            live_seats_snap = count_active_registrations(db, eid)
+            if live_seats_snap >= int(ev_meta.max_seats or 0):
+                continue
+
+            candidates = (
+                db.query(EventRegistration.id, EventRegistration.user_id)
+                .filter(
+                    EventRegistration.event_id == eid,
+                    EventRegistration.status == "waitlisted",
+                )
+                .order_by(EventRegistration.waitlisted_at.asc(), EventRegistration.id.asc())
+                .all()
+            )
+            if not candidates:
+                continue
+
+            for reg_id, cand_uid in candidates:
+                db.rollback()
+                now = vn_now()
+                # Global lock order: User -> Event -> EventRegistration
+                cand_user = (
+                    db.query(User)
+                    .filter(User.id == cand_uid)
+                    .populate_existing()
+                    .with_for_update()
+                    .first()
+                )
+                if not cand_user or not bool(cand_user.is_active) or cand_user.role != "student":
+                    db.rollback()
+                    continue
+
+                locked_ev = (
+                    db.query(Event)
+                    .filter(Event.id == eid)
+                    .populate_existing()
+                    .with_for_update()
+                    .first()
+                )
+                if not locked_ev:
+                    db.rollback()
+                    break
+
+                eff_now = compute_effective_status(locked_ev, now)
+                if (
+                    locked_ev.moderation_status == "locked"
+                    or eff_now != "upcoming"
+                    or not bool(locked_ev.registration_open)
+                    or (locked_ev.registration_deadline and now > locked_ev.registration_deadline)
+                ):
+                    db.rollback()
+                    break
+
+                live_count = count_active_registrations(db, eid, for_update=True)
+                if live_count >= int(locked_ev.max_seats or 0):
+                    db.rollback()
+                    break
+
+                locked_reg = (
+                    db.query(EventRegistration)
+                    .filter(
+                        EventRegistration.id == reg_id,
+                        EventRegistration.event_id == eid,
+                        EventRegistration.user_id == cand_uid,
+                        EventRegistration.status == "waitlisted",
+                    )
+                    .populate_existing()
+                    .with_for_update()
+                    .first()
+                )
+                if not locked_reg:
+                    db.rollback()
+                    continue
+
+                # Skip waitlisted student if they now have a conflicting registered event
+                if find_overlapping_registered_event(db, cand_uid, locked_ev) is not None:
+                    db.rollback()
+                    continue
+
+                locked_reg.status = "registered"
+                locked_reg.registered_at = now
+                locked_reg.waitlisted_at = None
+                db.flush()
+                sync_event_seats(db, locked_ev, for_update=True)
+                record_audit_log(
+                    db,
+                    cand_user,
+                    action="Tự động đôn từ danh sách chờ",
+                    target=locked_ev.title,
+                    detail=f"Mã SK: {locked_ev.id} | Tự động chuyển từ hàng chờ sang đăng ký chính thức khi có chỗ trống.",
+                    event_id=locked_ev.id,
+                )
+                ev_title = locked_ev.title
+                ev_loc = locked_ev.location_name
+                db.commit()
+                promoted_pairs.append((eid, cand_uid))
+                pending_notifs.append(
+                    {
+                        "user_id": cand_uid,
+                        "event_id": eid,
+                        "target_role": "student",
+                        "title": "Bạn đã được đôn vào danh sách chính thức",
+                        "content": f"Có chỗ trống tại sự kiện \"{ev_title}\" ({ev_loc}). Hệ thống đã tự động xác nhận đăng ký chính thức cho bạn!",
+                        "type": "success",
+                        "link": f"/student/events/{eid}",
+                        "created_at": now,
+                    }
+                )
+        except Exception as exc:
+            logger.warning("Waitlist auto-promotion skipped for event %s: %s", eid, exc)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+
+    if pending_notifs:
+        flush_post_commit_notifications(db, pending_notifs)
+    return promoted_pairs

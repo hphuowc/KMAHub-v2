@@ -337,3 +337,93 @@ def build_event_registrants_workbook(
         return _workbook_to_bytes(wb)
     finally:
         _close_write_only_workbook(wb)
+
+
+def build_analytics_workbook(
+    analytics: Dict[str, Any],
+    meta: Optional[Dict[str, Any]] = None,
+) -> io.BytesIO:
+    """Builds a multi-sheet Deep Analytics Excel workbook (.xlsx) for Admin & BTC."""
+    wb = Workbook(write_only=True)
+    try:
+        ov = analytics.get("overview") or {}
+        ws_ov = wb.create_sheet(title="TongQuanVaXuHuong")
+        ov_rows: List[List[Any]] = [
+            ["Tổng số sự kiện hợp lệ", int(ov.get("total_events", 0) or 0)],
+            ["Tổng lượt đăng ký chính thức", int(ov.get("total_registrations", 0) or 0)],
+            ["Tổng lượt hoàn thành điểm danh", int(ov.get("total_attended", 0) or 0)],
+            ["Tỷ lệ hoàn thành (%)", f"{float(ov.get('completion_rate', 0) or 0):.1f}%"],
+            ["Tỷ lệ vắng mặt / No-show (%)", f"{float(ov.get('no_show_rate', 0) or 0):.1f}%"],
+            ["Sinh viên tham gia (duy nhất)", int(ov.get("unique_students", 0) or 0)],
+            ["Tổng ĐRL đã trao", int(ov.get("total_drl_awarded", 0) or 0)],
+            ["ĐRL trung bình / SV tham gia", round(float(ov.get("avg_drl_per_student", 0) or 0), 2)],
+            ["Tổng sinh viên đang trong danh sách chờ", int(ov.get("total_waitlisted", 0) or 0)],
+        ]
+        if meta:
+            for k, v in meta.items():
+                ov_rows.append([str(k), str(v) if v is not None else ""])
+        _style_and_autosize_sheet(ws_ov, ["Chỉ số", "Giá trị"], ov_rows)
+
+        ws_trend = wb.create_sheet(title="XuHuongTheoThang")
+        trend_rows = [
+            [
+                item.get("label", ""),
+                int(item.get("events_count", 0) or 0),
+                int(item.get("registrations", 0) or 0),
+                int(item.get("attended", 0) or 0),
+                f"{float(item.get('completion_rate', 0) or 0):.1f}%",
+                int(item.get("drl_awarded", 0) or 0),
+            ]
+            for item in (analytics.get("monthly_trend") or [])
+        ]
+        _style_and_autosize_sheet(
+            ws_trend,
+            ["Tháng", "Số sự kiện", "Lượt đăng ký", "Hoàn thành điểm danh", "Tỷ lệ hoàn thành", "Tổng ĐRL"],
+            trend_rows,
+            center_cols={1, 2, 3, 4, 5, 6},
+        )
+
+        ws_org = wb.create_sheet(title="TheoKhoaKhoaHocLop")
+        org_rows: List[List[Any]] = []
+        for group_label, key in [("Khoa", "by_faculty"), ("Khóa", "by_cohort"), ("Lớp", "by_class")]:
+            for item in (analytics.get(key) or []):
+                org_rows.append(
+                    [
+                        group_label,
+                        item.get("name", ""),
+                        int(item.get("unique_students", 0) or 0),
+                        int(item.get("registrations", 0) or 0),
+                        int(item.get("attended", 0) or 0),
+                        f"{float(item.get('completion_rate', 0) or 0):.1f}%",
+                        int(item.get("total_drl", 0) or 0),
+                        round(float(item.get("avg_drl", 0) or 0), 2),
+                    ]
+                )
+        _style_and_autosize_sheet(
+            ws_org,
+            ["Phân nhóm", "Tên đơn vị / Lớp", "Số SV", "Lượt ĐK", "Hoàn thành", "Tỷ lệ (%)", "Tổng ĐRL", "ĐRL TB/SV"],
+            org_rows,
+            center_cols={1, 3, 4, 5, 6, 7, 8},
+        )
+
+        ws_cat = wb.create_sheet(title="DanhMucVaSuKien")
+        cat_rows = [
+            [
+                item.get("category_name", ""),
+                int(item.get("events_count", 0) or 0),
+                int(item.get("registrations", 0) or 0),
+                int(item.get("attended", 0) or 0),
+                f"{float(item.get('completion_rate', 0) or 0):.1f}%",
+                int(item.get("total_drl", 0) or 0),
+            ]
+            for item in (analytics.get("by_category") or [])
+        ]
+        _style_and_autosize_sheet(
+            ws_cat,
+            ["Danh mục sự kiện", "Số sự kiện", "Lượt đăng ký", "Hoàn thành điểm danh", "Tỷ lệ (%)", "Tổng ĐRL"],
+            cat_rows,
+            center_cols={2, 3, 4, 5, 6},
+        )
+        return _workbook_to_bytes(wb)
+    finally:
+        _close_write_only_workbook(wb)

@@ -68,58 +68,42 @@ def _assert_banner_ownership(
 
     if not normalized_url.startswith("/uploads/banners/"):
         return
-
-    q = db.query(Event.id).filter(
-        Event.banner_url == normalized_url,
-        Event.organizer_id != current_user.id,
-    )
-    if exclude_event_id:
-        q = q.filter(Event.id != exclude_event_id)
-    if q.first() is not None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Không được sử dụng đường dẫn ảnh bìa thuộc sự kiện của đơn vị khác.",
-        )
+    # Shared BTC workspace: all active BTC & Admin accounts share access to event banners
+    _ = exclude_event_id
 
 
 def _owned_events_query(db: Session, current_user: User):
-    query = db.query(Event)
-    if current_user.role == "btc":
-        query = query.filter(Event.organizer_id == current_user.id)
-    return query
+    """Shared BTC & Admin workspace: all BTC and Admin accounts manage the full event catalog."""
+    _ = current_user
+    return db.query(Event)
 
 
 def _assert_event_access(db: Session, event_id: str, current_user: User) -> Event:
+    _ = current_user
     ev = db.query(Event).filter(Event.id == event_id).first()
     if not ev:
         raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
-    if current_user.role == "btc" and ev.organizer_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
-        )
     return ev
 
 
 def _lock_owned_event_for_update(db: Session, event_id: str, current_user: User) -> Event:
-    """CLN-03: Non-locking ownership pre-check followed by `FOR UPDATE` row lock + re-verification."""
-    meta = db.query(Event.id, Event.organizer_id).filter(Event.id == event_id).first()
-    if not meta:
-        raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
-    if current_user.role == "btc" and meta.organizer_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
+    """Locks an Event row FOR UPDATE for shared BTC/Admin management, failing fast on Admin-locked events before locking."""
+    if current_user.role == "btc":
+        meta = (
+            db.query(Event.id, Event.moderation_status)
+            .filter(Event.id == event_id)
+            .first()
         )
-
+        if not meta:
+            raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
+        if meta.moderation_status == "locked":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Sự kiện đang bị Quản trị viên tạm khóa kiểm duyệt, BTC không thể chỉnh sửa hoặc xóa.",
+            )
     ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
     if not ev:
         raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
-    if current_user.role == "btc" and ev.organizer_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn chỉ có quyền quản lý các sự kiện do đơn vị của mình tạo.",
-        )
     return ev
 
 

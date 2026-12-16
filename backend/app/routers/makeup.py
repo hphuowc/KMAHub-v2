@@ -477,9 +477,9 @@ def _makeup_save_and_commit_sync(
 
         db.add(
             Notification(
-                user_id=ev_organizer_id,
+                user_id=None,
                 event_id=event_id,
-                target_role="all",
+                target_role="btc",
                 title="Yêu cầu điểm danh bù mới",
                 content=f"Sinh viên {actor_label} gửi đơn xin bù cho \"{ev_title}\".",
                 type="warning",

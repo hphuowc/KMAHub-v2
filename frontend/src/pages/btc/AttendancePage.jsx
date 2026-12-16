@@ -10,6 +10,7 @@ import {
 } from '../../core/listUtils.js';
 import { useBtcEventSelector } from '../../hooks/useBtcEventSelector.js';
 import { useTableSelection } from '../../hooks/useTableSelection.js';
+import { useLiveSync } from '../../hooks/useLiveSync.js';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
@@ -78,17 +79,20 @@ export default function AttendancePage() {
     }
   }, [queryTab]);
 
-  const loadRecords = useCallback(async () => {
+  const loadRecords = useCallback(async (silent = false) => {
+    const isSilent = silent === true;
     if (eventsLoading) return;
     if (!selectedEventId || (eventsLoadError && events.length === 0)) {
       setLogs([]);
       setMakeups([]);
-      setLoading(false);
+      if (!isSilent) setLoading(false);
       return;
     }
     const reqId = ++reqSeqRef.current;
-    setLoading(true);
-    setLoadError('');
+    if (!isSilent) {
+      setLoading(true);
+      setLoadError('');
+    }
     try {
       const [attRes, mkRes] = await Promise.all([
         KmaApi.get(`/btc/attendance?event_id=${encodeURIComponent(selectedEventId)}`),
@@ -97,21 +101,33 @@ export default function AttendancePage() {
       if (reqSeqRef.current !== reqId) return;
       setLogs(Array.isArray(attRes) ? attRes : []);
       setMakeups(Array.isArray(mkRes) ? mkRes : []);
+      setLoadError('');
     } catch (err) {
       if (reqSeqRef.current !== reqId) return;
-      setLogs([]);
-      setMakeups([]);
-      const msg = err.message || 'Không thể tải dữ liệu điểm danh & đơn xin bù.';
-      setLoadError(msg);
-      toast.error(msg);
+      if (!isSilent) {
+        setLogs([]);
+        setMakeups([]);
+        const msg = err.message || 'Không thể tải dữ liệu điểm danh & đơn xin bù.';
+        setLoadError(msg);
+        toast.error(msg);
+      }
     } finally {
-      if (reqSeqRef.current === reqId) setLoading(false);
+      if (!isSilent && reqSeqRef.current === reqId) setLoading(false);
     }
   }, [eventsLoading, eventsLoadError, events.length, selectedEventId, toast]);
 
   useEffect(() => {
-    loadRecords();
+    loadRecords(false);
   }, [loadRecords]);
+
+  const handleLiveSyncRecords = useCallback(() => {
+    loadEvents(true);
+    loadRecords(true);
+  }, [loadEvents, loadRecords]);
+
+  useLiveSync(handleLiveSyncRecords, {
+    enabled: Boolean(selectedEventId) && !modalItem && !bulkBusy && !reviewBusy && !controllingPhase,
+  });
 
   const canOpenKiosk = Boolean(
     selectedEventId &&

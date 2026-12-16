@@ -8,6 +8,7 @@ import {
   extractBulkCounts,
 } from '../../core/listUtils.js';
 import { useTableSelection } from '../../hooks/useTableSelection.js';
+import { useLiveSync } from '../../hooks/useLiveSync.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
@@ -69,6 +70,10 @@ export default function EventsPage() {
     loadEvents(false);
     return subscribeEventsChanged(() => loadEvents(true));
   }, [loadEvents]);
+
+  useLiveSync(() => loadEvents(true), {
+    enabled: !bulkBusy && busyEventIds.size === 0,
+  });
 
   const statusCounts = useMemo(
     () => ({
@@ -509,6 +514,11 @@ export default function EventsPage() {
                       </td>
                       <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>
                         <strong>{ev.current_seats ?? 0}</strong>/{ev.max_seats ?? 0}
+                        {(ev.waitlist_count ?? 0) > 0 && (
+                          <div style={{ fontSize: 11.5, color: 'var(--color-warning)', fontWeight: 600 }}>
+                            +{ev.waitlist_count} chờ
+                          </div>
+                        )}
                         {ev.registration_open === false && ev.status !== 'ended' && (
                           <div style={{ fontSize: 11.5, color: 'var(--color-warning)' }}>Đã đóng ĐK</div>
                         )}

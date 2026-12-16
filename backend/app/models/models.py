@@ -215,8 +215,9 @@ class EventRegistration(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     event_id = Column(String(50), ForeignKey("events.id", ondelete="CASCADE"), nullable=False, index=True)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    status = Column(Enum("registered", "cancelled", name="reg_status_enum"), default="registered", nullable=False)
+    status = Column(Enum("registered", "waitlisted", "cancelled", name="reg_status_enum"), default="registered", nullable=False)
     registered_at = Column(DateTime, default=vn_now, nullable=False)
+    waitlisted_at = Column(DateTime, nullable=True)
 
     event = relationship("Event", back_populates="registrations")
     user = relationship("User", back_populates="registrations")

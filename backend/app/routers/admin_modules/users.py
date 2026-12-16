@@ -44,7 +44,12 @@ from ...schemas.schemas import (
     UserResponse,
     UserUpdate,
 )
-from ...services.event_helpers import compute_effective_status, serialize_user, sync_event_seats
+from ...services.event_helpers import (
+    compute_effective_status,
+    promote_waitlist_for_events,
+    serialize_user,
+    sync_event_seats,
+)
 from ...services.face_ai import invalidate_embedding_cache
 from ...services.system_config_service import escape_like, record_audit_log
 from ...services.uploads import delete_uploaded_file
@@ -186,15 +191,22 @@ def _normalize_bulk_role(raw_role: Optional[str]) -> str:
     return ""
 
 
-def _release_upcoming_student_seats(db: Session, student_ids: Iterable[str], now_vn: datetime) -> None:
+def _release_upcoming_student_seats(db: Session, student_ids: Iterable[str], now_vn: datetime) -> List[str]:
     """
     SYS-03: When locking student accounts, releases seats on upcoming-only events
     (`start_time > now_vn` with zero attendance/makeup rows) while preserving all historical DRL records.
-    Follows global lock order: Event (ORDER BY id) -> EventRegistration -> Attendance -> MakeupRequest.
+    Also cancels any pending waitlist rows for locked students and returns freed event IDs.
     """
     uid_list = sorted(set(student_ids))
     if not uid_list:
-        return
+        return []
+    db.query(EventRegistration).filter(
+        EventRegistration.user_id.in_(uid_list),
+        EventRegistration.status == "waitlisted",
+    ).update(
+        {EventRegistration.status: "cancelled", EventRegistration.waitlisted_at: None},
+        synchronize_session=False,
+    )
     affected_event_ids = sorted(
         {
             row[0]
@@ -210,7 +222,7 @@ def _release_upcoming_student_seats(db: Session, student_ids: Iterable[str], now
         }
     )
     if not affected_event_ids:
-        return
+        return []
 
     locked_events = _lock_affected_events(db, affected_event_ids)
     event_by_id = {ev.id: ev for ev in locked_events}
@@ -226,7 +238,7 @@ def _release_upcoming_student_seats(db: Session, student_ids: Iterable[str], now
         .all()
     )
     if not active_regs:
-        return
+        return []
 
     reg_eids = sorted({r.event_id for r in active_regs})
     att_pairs = {
@@ -260,6 +272,7 @@ def _release_upcoming_student_seats(db: Session, student_ids: Iterable[str], now
     if touched_events:
         db.flush()
         _sync_locked_events(db, touched_events)
+    return sorted(touched_ids)
 
 
 def _assert_locked_admin_actor(actor: Optional[User]) -> User:
@@ -851,19 +864,11 @@ def bulk_action_users(
         users_map = {uid: locked_by_id[uid] for uid in unique_ids if uid in locked_by_id}
 
     fp_map: dict[str, StudentFaceProfile] = {}
-    organizer_ids_with_events: set[str] = set()
     if payload.action == "delete" and unique_ids:
         fp_map = {
             fp.user_id: fp
             for fp in db.query(StudentFaceProfile)
             .filter(StudentFaceProfile.user_id.in_(unique_ids))
-            .all()
-        }
-        organizer_ids_with_events = {
-            row[0]
-            for row in db.query(Event.organizer_id)
-            .filter(Event.organizer_id.in_(unique_ids))
-            .distinct()
             .all()
         }
 
@@ -910,16 +915,6 @@ def bulk_action_users(
                 )
                 continue
 
-            if user.id in organizer_ids_with_events:
-                skipped.append(
-                    BulkActionSkippedItem(
-                        id=user.id,
-                        label=label,
-                        reason="Tài khoản này đang quản lý sự kiện, không thể xóa trực tiếp. Hãy khóa tài khoản hoặc gỡ sự kiện liên quan trước.",
-                    )
-                )
-                continue
-
             active_admin_ids.discard(user.id)
             deletable_users.append(user)
         elif payload.action == "lock":
@@ -958,6 +953,7 @@ def bulk_action_users(
             user.is_active = True
             succeeded_ids.append(user.id)
 
+    freed_waitlist_event_ids: List[str] = []
     if payload.action == "lock" and succeeded_ids:
         now_utc_lock = datetime.now(timezone.utc).replace(tzinfo=None)
         db.query(RefreshToken).filter(
@@ -968,10 +964,15 @@ def bulk_action_users(
             uid for uid in succeeded_ids if uid in users_map and users_map[uid].role == "student"
         ]
         if locked_student_ids:
-            _release_upcoming_student_seats(db, locked_student_ids, vn_now())
+            freed_waitlist_event_ids.extend(_release_upcoming_student_seats(db, locked_student_ids, vn_now()))
 
     if payload.action == "delete" and deletable_users:
         deletable_ids = [u.id for u in deletable_users]
+        # Shared BTC workspace: preserve events by re-attributing FK organizer_id to acting admin (keeping organizer_name label)
+        db.query(Event).filter(Event.organizer_id.in_(deletable_ids)).update(
+            {Event.organizer_id: current_user.id},
+            synchronize_session=False,
+        )
         # Query affected events non-locking, then acquire Event (ORDER BY id) FOR UPDATE
         # BEFORE touching Attendance/MakeupRequest/EventRegistration or deleting User rows.
         affected_event_ids = sorted(
@@ -1028,6 +1029,10 @@ def bulk_action_users(
             invalidate_embedding_cache(uid)
         for url in files_to_cleanup:
             delete_uploaded_file(url)
+        if affected_event_ids:
+            promote_waitlist_for_events(db, affected_event_ids)
+    elif freed_waitlist_event_ids:
+        promote_waitlist_for_events(db, freed_waitlist_event_ids)
 
     return BulkActionResponse(
         message=f"Đã {verb} {len(succeeded_ids)} tài khoản"
@@ -1147,6 +1152,7 @@ def update_user(
     old_full_name = user.full_name
     revoke_sessions = False
     removed_face_url: Optional[str] = None
+    freed_seat_event_ids: List[str] = []
     if new_password:
         user.password_hash = get_password_hash(new_password)
         user.must_change_password = True
@@ -1154,26 +1160,15 @@ def update_user(
     if update_data.get("is_active") is False and user.is_active:
         revoke_sessions = True
         if user.role == "student" and update_data.get("role", user.role) == "student":
-            _release_upcoming_student_seats(db, [user.id], vn_now())
+            freed_seat_event_ids.extend(_release_upcoming_student_seats(db, [user.id], vn_now()))
     if "role" in update_data and update_data["role"] != user.role:
         new_role = update_data["role"]
-        # Prevent demoting BTC/Admin to student while they still own events
+        # Shared BTC workspace: when demoting BTC/Admin to student, preserve events by re-attributing organizer_id FK
         if new_role == "student":
-            owned_event_rows = (
-                db.query(Event.id)
-                .filter(Event.organizer_id == user.id)
-                .with_for_update(read=True)
-                .all()
+            db.query(Event).filter(Event.organizer_id == user.id).update(
+                {Event.organizer_id: current_user.id},
+                synchronize_session=False,
             )
-            owned_events_count = len(owned_event_rows)
-            if owned_events_count > 0:
-                raise HTTPException(
-                    status_code=400,
-                    detail=(
-                        f"Không thể chuyển tài khoản sang vai trò Sinh viên vì đang quản lý {owned_events_count} sự kiện. "
-                        "Vui lòng chuyển quyền hoặc xóa sự kiện liên quan trước."
-                    ),
-                )
 
         revoke_sessions = True
         if new_role != "student":
@@ -1233,6 +1228,7 @@ def update_user(
                         if touched_events:
                             db.flush()
                             _sync_locked_events(db, touched_events)
+                            freed_seat_event_ids.extend([ev.id for ev in touched_events])
 
                 # Close any pending attendance rows so BTC queues never retain face-less items after role change
                 pending_atts = (
@@ -1344,6 +1340,8 @@ def update_user(
             status_code=409,
             detail="Dữ liệu cập nhật bị trùng lặp (Email hoặc Mã sinh viên đã tồn tại).",
         )
+    if freed_seat_event_ids:
+        promote_waitlist_for_events(db, freed_seat_event_ids)
     db.refresh(user)
     if removed_face_url:
         invalidate_embedding_cache(user.id)
@@ -1426,12 +1424,11 @@ def delete_user(
     if not user:
         raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
 
-    owned_events = db.query(Event).filter(Event.organizer_id == user.id).count()
-    if owned_events > 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Tài khoản này đang quản lý sự kiện, không thể xóa trực tiếp. Hãy khóa tài khoản hoặc gỡ sự kiện liên quan trước.",
-        )
+    # Shared BTC workspace: preserve events by re-attributing organizer_id FK to acting admin (keeping organizer_name label)
+    db.query(Event).filter(Event.organizer_id == user.id).update(
+        {Event.organizer_id: current_user.id},
+        synchronize_session=False,
+    )
 
     # Global lock order Step 2: query affected_event_ids non-locking, then lock Event (ORDER BY id)
     # BEFORE clearing reviewer refs or deleting User (which cascades into EventRegistration/Attendance).
@@ -1479,6 +1476,8 @@ def delete_user(
             detail="Không thể xóa tài khoản vì còn dữ liệu liên quan đang tham chiếu.",
         )
     invalidate_embedding_cache(user_id)
+    if affected_event_ids:
+        promote_waitlist_for_events(db, affected_event_ids)
 
     for url in files_to_cleanup:
         delete_uploaded_file(url)

@@ -13,6 +13,7 @@ import {
   findConflictingPeerEvent,
 } from '../../core/listUtils.js';
 import { useClientPagination } from '../../hooks/useClientPagination.js';
+import { useLiveSync } from '../../hooks/useLiveSync.js';
 import Pagination from '../../components/Pagination.jsx';
 import LoadErrorState from '../../components/LoadErrorState.jsx';
 import EventStatusBadge from '../../components/EventStatusBadge.jsx';
@@ -28,7 +29,7 @@ export default function MyEventsPage() {
   const [busyEventIds, setBusyEventIds] = useState(() => new Set());
   const [statusFilter, setStatusFilter] = useState(() => {
     const raw = searchParams.get('status') || 'all';
-    return ['all', 'ongoing', 'upcoming', 'ended'].includes(raw) ? raw : 'all';
+    return ['all', 'ongoing', 'upcoming', 'waitlisted', 'ended'].includes(raw) ? raw : 'all';
   });
   const [searchTerm, setSearchTerm] = useState(() => searchParams.get('q') || '');
   const reqSeqRef = useRef(0);
@@ -39,7 +40,7 @@ export default function MyEventsPage() {
     if (current === lastSyncedSearchRef.current) return;
     lastSyncedSearchRef.current = current;
     const raw = searchParams.get('status') || 'all';
-    setStatusFilter(['all', 'ongoing', 'upcoming', 'ended'].includes(raw) ? raw : 'all');
+    setStatusFilter(['all', 'ongoing', 'upcoming', 'waitlisted', 'ended'].includes(raw) ? raw : 'all');
     setSearchTerm(searchParams.get('q') || '');
   }, [searchParams]);
 
@@ -64,7 +65,7 @@ export default function MyEventsPage() {
         setLoadError('');
       }
       try {
-        const res = await KmaApi.get('/events?registered_only=true');
+        const res = await KmaApi.get('/events?registered_only=true&include_waitlisted=true');
         if (reqSeqRef.current !== reqId) return;
         if (Array.isArray(res)) {
           setMyEvents(res);
@@ -90,12 +91,17 @@ export default function MyEventsPage() {
     return subscribeEventsChanged(() => loadMyEvents(true));
   }, [loadMyEvents]);
 
+  useLiveSync(() => loadMyEvents(true), {
+    enabled: busyEventIds.size === 0,
+  });
+
   const counts = useMemo(
     () => ({
       all: myEvents.length,
-      ongoing: myEvents.filter((e) => e.status === 'ongoing').length,
-      upcoming: myEvents.filter((e) => e.status === 'upcoming').length,
-      ended: myEvents.filter((e) => e.status === 'ended').length,
+      ongoing: myEvents.filter((e) => !e.is_waitlisted && e.status === 'ongoing').length,
+      upcoming: myEvents.filter((e) => !e.is_waitlisted && e.status === 'upcoming').length,
+      waitlisted: myEvents.filter((e) => Boolean(e.is_waitlisted)).length,
+      ended: myEvents.filter((e) => !e.is_waitlisted && e.status === 'ended').length,
     }),
     [myEvents]
   );
@@ -104,6 +110,7 @@ export default function MyEventsPage() {
     () =>
       myEvents.filter(
         (e) =>
+          Boolean(e.is_registered) &&
           e.status !== 'cancelled' &&
           e.moderation_status !== 'locked'
       ),
@@ -113,7 +120,12 @@ export default function MyEventsPage() {
   const filtered = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
     return myEvents.filter((ev) => {
-      const matchStatus = statusFilter === 'all' || ev.status === statusFilter;
+      const matchStatus =
+        statusFilter === 'all'
+          ? true
+          : statusFilter === 'waitlisted'
+          ? Boolean(ev.is_waitlisted)
+          : !ev.is_waitlisted && ev.status === statusFilter;
       const matchSearch =
         !q ||
         (ev.title || '').toLowerCase().includes(q) ||
@@ -158,6 +170,34 @@ export default function MyEventsPage() {
     }
   };
 
+  const handleLeaveWaitlist = async (ev) => {
+    if (busyEventIds.has(ev.id)) return;
+    const ok = await confirm({
+      title: 'Rời khỏi danh sách chờ',
+      message: `Bạn có chắc muốn rời khỏi danh sách chờ sự kiện "${ev.title}"?`,
+      confirmText: 'Rời danh sách chờ',
+      cancelText: 'Đóng',
+      danger: true,
+    });
+    if (!ok) return;
+
+    setBusyEventIds((prev) => new Set(prev).add(ev.id));
+    try {
+      const res = await KmaApi.del(`/events/${encodeURIComponent(ev.id)}/waitlist`);
+      setMyEvents((prev) => prev.filter((item) => item.id !== ev.id));
+      toast.info(res?.message || `Đã rời khỏi danh sách chờ "${ev.title}".`);
+      broadcastEventsChanged();
+    } catch (err) {
+      toast.error(err.message || 'Không thể rời khỏi danh sách chờ.');
+    } finally {
+      setBusyEventIds((prev) => {
+        const next = new Set(prev);
+        next.delete(ev.id);
+        return next;
+      });
+    }
+  };
+
   const handleAddToCalendar = (ev) => {
     if (downloadEventIcs(ev)) {
       toast.success(`Đã tải tệp lịch (.ics) cho "${ev.title}".`);
@@ -193,6 +233,7 @@ export default function MyEventsPage() {
               { key: 'all', label: `Tất cả (${counts.all})` },
               { key: 'ongoing', label: `Đang diễn ra (${counts.ongoing})` },
               { key: 'upcoming', label: `Sắp diễn ra (${counts.upcoming})` },
+              { key: 'waitlisted', label: `Đang chờ (${counts.waitlisted})` },
               { key: 'ended', label: `Đã kết thúc (${counts.ended})` },
             ].map((t) => (
               <button
@@ -255,14 +296,17 @@ export default function MyEventsPage() {
                 </thead>
                 <tbody>
                   {paged.map((ev) => {
+                    const isWaitlisted = Boolean(ev.is_waitlisted);
                     const isActiveRegistered =
+                      !isWaitlisted &&
                       ev.status !== 'cancelled' &&
                       ev.moderation_status !== 'locked' &&
                       ev.status !== 'ended';
                     const conflictEv = isActiveRegistered
                       ? findConflictingPeerEvent(ev, activeRegisteredEvents)
                       : null;
-                    const canCancel = canCancelRegistration(ev, { hasConflict: Boolean(conflictEv) });
+                    const canCancel =
+                      !isWaitlisted && canCancelRegistration(ev, { hasConflict: Boolean(conflictEv) });
                     const deadlineMs = ev.registration_deadline
                       ? new Date(normalizeVietnamIso(ev.registration_deadline)).getTime()
                       : Number.NaN;
@@ -321,6 +365,11 @@ export default function MyEventsPage() {
                         <td>
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                             <EventStatusBadge status={ev.status} />
+                            {isWaitlisted && (
+                              <span className="badge badge-warning">
+                                Đang chờ{ev.waitlist_position ? ` #${ev.waitlist_position}` : ''}
+                              </span>
+                            )}
                             {conflictEv && <span className="badge badge-warning">Trùng lịch</span>}
                           </div>
                         </td>
@@ -333,7 +382,7 @@ export default function MyEventsPage() {
                             >
                               Chi tiết
                             </Link>
-                            {ev.status === 'upcoming' && (
+                            {!isWaitlisted && ev.status === 'upcoming' && (
                               <button
                                 type="button"
                                 className="btn btn-outline btn-sm"
@@ -343,7 +392,7 @@ export default function MyEventsPage() {
                                 Thêm vào lịch
                               </button>
                             )}
-                            {(ev.status === 'ongoing' || isManualPhaseActive(ev)) && (
+                            {!isWaitlisted && (ev.status === 'ongoing' || isManualPhaseActive(ev)) && (
                               <button
                                 type="button"
                                 className="btn btn-primary btn-sm"
@@ -354,6 +403,16 @@ export default function MyEventsPage() {
                                 }
                               >
                                 Điểm danh
+                              </button>
+                            )}
+                            {isWaitlisted && (
+                              <button
+                                type="button"
+                                className="btn btn-danger btn-sm"
+                                disabled={busyEventIds.has(ev.id)}
+                                onClick={() => handleLeaveWaitlist(ev)}
+                              >
+                                {busyEventIds.has(ev.id) ? 'Đang xử lý...' : 'Hủy chờ'}
                               </button>
                             )}
                             {canCancel && (
@@ -377,14 +436,17 @@ export default function MyEventsPage() {
 
             <div className="kma-mobile-card-list">
               {paged.map((ev) => {
+                const isWaitlisted = Boolean(ev.is_waitlisted);
                 const isActiveRegistered =
+                  !isWaitlisted &&
                   ev.status !== 'cancelled' &&
                   ev.moderation_status !== 'locked' &&
                   ev.status !== 'ended';
                 const conflictEv = isActiveRegistered
                   ? findConflictingPeerEvent(ev, activeRegisteredEvents)
                   : null;
-                const canCancel = canCancelRegistration(ev, { hasConflict: Boolean(conflictEv) });
+                const canCancel =
+                  !isWaitlisted && canCancelRegistration(ev, { hasConflict: Boolean(conflictEv) });
                 const deadlineMs = ev.registration_deadline
                   ? new Date(normalizeVietnamIso(ev.registration_deadline)).getTime()
                   : Number.NaN;
@@ -430,6 +492,11 @@ export default function MyEventsPage() {
 
                     <div className="kma-mobile-card-badges">
                       <span className="badge badge-warning">+{ev.drl_points} ĐRL</span>
+                      {isWaitlisted && (
+                        <span className="badge badge-warning">
+                          Đang chờ{ev.waitlist_position ? ` #${ev.waitlist_position}` : ''}
+                        </span>
+                      )}
                       {conflictEv && <span className="badge badge-warning">Trùng lịch</span>}
                     </div>
 
@@ -448,7 +515,7 @@ export default function MyEventsPage() {
                       >
                         Chi tiết
                       </Link>
-                      {ev.status === 'upcoming' && (
+                      {!isWaitlisted && ev.status === 'upcoming' && (
                         <button
                           type="button"
                           className="btn btn-outline btn-sm"
@@ -457,7 +524,7 @@ export default function MyEventsPage() {
                           Thêm vào lịch
                         </button>
                       )}
-                      {(ev.status === 'ongoing' || isManualPhaseActive(ev)) && (
+                      {!isWaitlisted && (ev.status === 'ongoing' || isManualPhaseActive(ev)) && (
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
@@ -466,6 +533,16 @@ export default function MyEventsPage() {
                           }
                         >
                           Điểm danh
+                        </button>
+                      )}
+                      {isWaitlisted && (
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          disabled={busyEventIds.has(ev.id)}
+                          onClick={() => handleLeaveWaitlist(ev)}
+                        >
+                          {busyEventIds.has(ev.id) ? 'Đang xử lý...' : 'Hủy chờ'}
                         </button>
                       )}
                       {canCancel && (

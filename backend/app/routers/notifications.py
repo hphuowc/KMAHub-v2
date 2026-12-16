@@ -29,6 +29,8 @@ def _direct_allowed_roles(current_user: User) -> List[str]:
 
 def _user_notif_scope(current_user: User):
     broadcast_roles = [current_user.role, "all"]
+    if current_user.role == "admin":
+        broadcast_roles.append("btc")
     direct_roles = _direct_allowed_roles(current_user)
     broadcast_base = Notification.user_id.is_(None)
     if current_user.created_at is not None:
@@ -47,9 +49,12 @@ def _user_notif_scope(current_user: User):
 
 def _visible_broadcast_ids(db: Session, current_user: User) -> List[int]:
     """Returns IDs of all broadcast notifications visible to `current_user` (matching `_user_notif_scope`)."""
+    broadcast_roles = [current_user.role, "all"]
+    if current_user.role == "admin":
+        broadcast_roles.append("btc")
     broadcast_q = db.query(Notification.id).filter(
         Notification.user_id.is_(None),
-        Notification.target_role.in_([current_user.role, "all"]),
+        Notification.target_role.in_(broadcast_roles),
     )
     if current_user.created_at is not None:
         broadcast_q = broadcast_q.filter(Notification.created_at >= current_user.created_at)

@@ -201,15 +201,17 @@ CREATE TABLE `event_registrations` (
   `id` INT AUTO_INCREMENT PRIMARY KEY,
   `event_id` VARCHAR(50) NOT NULL,
   `user_id` VARCHAR(36) NOT NULL,
-  `status` ENUM('registered', 'cancelled') NOT NULL DEFAULT 'registered',
+  `status` ENUM('registered', 'waitlisted', 'cancelled') NOT NULL DEFAULT 'registered',
   `registered_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  `waitlisted_at` DATETIME DEFAULT NULL COMMENT 'Thời điểm vào hàng chờ (FIFO)',
 
   UNIQUE KEY `uk_event_user` (`event_id`, `user_id`),
   CONSTRAINT `fk_reg_event` FOREIGN KEY (`event_id`) REFERENCES `events` (`id`) ON DELETE CASCADE,
   CONSTRAINT `fk_reg_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
   INDEX `idx_reg_event_status` (`event_id`, `status`),
+  INDEX `idx_reg_event_waitlist` (`event_id`, `status`, `waitlisted_at`, `id`),
   INDEX `idx_reg_user_event_status` (`user_id`, `event_id`, `status`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Danh sách đăng ký tham gia của sinh viên';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Danh sách đăng ký và hàng chờ tham gia của sinh viên';
 
 
 -- ----------------------------------------------------------------------------

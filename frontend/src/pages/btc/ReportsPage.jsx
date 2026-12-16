@@ -12,6 +12,8 @@ import MonthYearFilter, {
   extractAvailableYears,
   matchesMonthYear,
 } from '../../components/MonthYearFilter.jsx';
+import AnalyticsTab from './AnalyticsTab.jsx';
+import { useLiveSync } from '../../hooks/useLiveSync.js';
 
 function compareSemestersDesc(a, b) {
   const parse = (s) => {
@@ -40,10 +42,19 @@ export default function ReportsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const isAdmin = user?.role === 'admin';
 
-  const [activeTab, setActiveTab] = useState(() =>
-    searchParams.get('tab') === 'drl' ? 'drl' : 'events'
-  ); // events | drl
+  const [activeTab, setActiveTab] = useState(() => {
+    const t = searchParams.get('tab');
+    if (t === 'drl' || t === 'analytics') return t;
+    return 'events';
+  }); // events | drl | analytics
   const [exportingXlsx, setExportingXlsx] = useState(false);
+
+  // Tab 3: Deep Analytics state
+  const [analyticsData, setAnalyticsData] = useState(null);
+  const [loadingAnalytics, setLoadingAnalytics] = useState(false);
+  const [analyticsLoadError, setAnalyticsLoadError] = useState('');
+  const analyticsReqSeqRef = useRef(0);
+  const analyticsAbortRef = useRef(null);
 
   // Tab 1: Events overview state
   const [events, setEvents] = useState([]);
@@ -77,7 +88,8 @@ export default function ReportsPage() {
     const current = searchParams.toString();
     if (current === lastSyncedSearchRef.current) return;
     lastSyncedSearchRef.current = current;
-    setActiveTab(searchParams.get('tab') === 'drl' ? 'drl' : 'events');
+    const rawTab = searchParams.get('tab');
+    setActiveTab(rawTab === 'drl' || rawTab === 'analytics' ? rawTab : 'events');
     setEventSearch(searchParams.get('q') || '');
     setSemesterFilter(searchParams.get('semester') || 'all');
     setCategoryFilter(searchParams.get('category') || 'all');
@@ -96,7 +108,7 @@ export default function ReportsPage() {
 
   useEffect(() => {
     const next = new URLSearchParams(lastSyncedSearchRef.current);
-    if (activeTab === 'drl') next.set('tab', 'drl');
+    if (activeTab === 'drl' || activeTab === 'analytics') next.set('tab', activeTab);
     else next.delete('tab');
 
     if (eventSearch.trim()) next.set('q', eventSearch.trim());
@@ -247,6 +259,67 @@ export default function ReportsPage() {
       }
     }
   }, [buildDrlQueryString, toast]);
+
+  const buildAnalyticsQueryString = useCallback(() => {
+    const params = new URLSearchParams();
+    if (semesterFilter && semesterFilter !== 'all') params.set('semester', semesterFilter);
+    if (categoryFilter && categoryFilter !== 'all') params.set('category_id', categoryFilter);
+    if (eventMonth) params.set('month', eventMonth);
+    if (eventYear) params.set('year', eventYear);
+    return params.toString();
+  }, [semesterFilter, categoryFilter, eventMonth, eventYear]);
+
+  const loadAnalytics = useCallback(async () => {
+    if (analyticsAbortRef.current) {
+      analyticsAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    analyticsAbortRef.current = controller;
+    const reqId = ++analyticsReqSeqRef.current;
+
+    setLoadingAnalytics(true);
+    setAnalyticsLoadError('');
+    try {
+      const qs = buildAnalyticsQueryString();
+      const res = await KmaApi.get(`/btc/reports/analytics${qs ? `?${qs}` : ''}`, {
+        signal: controller.signal,
+      });
+      if (analyticsReqSeqRef.current !== reqId) return;
+      setAnalyticsData(res || null);
+      if (res?.semester_config?.hk1_start_month && res?.semester_config?.hk1_end_month) {
+        setSemesterBounds({
+          hk1Start: Number(res.semester_config.hk1_start_month),
+          hk1End: Number(res.semester_config.hk1_end_month),
+        });
+      }
+    } catch (err) {
+      if (isAbortError(err) || analyticsReqSeqRef.current !== reqId) return;
+      const msg = err.message || 'Không thể tải dữ liệu thống kê chuyên sâu.';
+      setAnalyticsLoadError(msg);
+      toast.error(msg);
+    } finally {
+      if (analyticsReqSeqRef.current === reqId) setLoadingAnalytics(false);
+      if (analyticsAbortRef.current === controller) analyticsAbortRef.current = null;
+    }
+  }, [buildAnalyticsQueryString, toast]);
+
+  useEffect(() => {
+    if (activeTab === 'analytics') {
+      loadAnalytics();
+    }
+    return () => {
+      if (analyticsAbortRef.current) {
+        analyticsAbortRef.current.abort();
+        analyticsAbortRef.current = null;
+      }
+    };
+  }, [activeTab, loadAnalytics]);
+
+  useLiveSync(() => {
+    loadEventsData();
+    if (activeTab === 'drl') loadDrlSummary();
+    else if (activeTab === 'analytics') loadAnalytics();
+  }, { intervalMs: 30000 });
 
   useEffect(() => {
     if (activeTab === 'drl') {
@@ -460,6 +533,53 @@ export default function ReportsPage() {
     }
   };
 
+  const handleExportAnalyticsExcel = async () => {
+    if (exportingXlsx) return;
+    setExportingXlsx(true);
+    try {
+      const qs = buildAnalyticsQueryString();
+      const slug = semesterFilter !== 'all' ? semesterFilter.replace(/\s+/g, '_') : 'kma';
+      await KmaApi.downloadFile(
+        `/btc/reports/analytics/export${qs ? `?${qs}` : ''}`,
+        `thong_ke_chuyen_sau_${slug}.xlsx`
+      );
+      toast.success('Đã xuất file Excel (.xlsx) thống kê chuyên sâu thành công.');
+    } catch (err) {
+      toast.error(err.message || 'Không thể xuất file Excel thống kê chuyên sâu.');
+    } finally {
+      setExportingXlsx(false);
+    }
+  };
+
+  const handleExportAnalyticsCsv = () => {
+    if (!analyticsData) return;
+    const rows = [];
+    for (const [grp, list] of [
+      ['Khoa', analyticsData.by_faculty || []],
+      ['Khóa', analyticsData.by_cohort || []],
+      ['Lớp', analyticsData.by_class || []],
+    ]) {
+      for (const item of list) {
+        rows.push([
+          grp,
+          item.name,
+          item.unique_students,
+          item.registrations,
+          item.attended,
+          `${Number(item.completion_rate || 0).toFixed(1)}%`,
+          item.total_drl,
+          item.avg_drl,
+        ]);
+      }
+    }
+    downloadCsv(
+      `thong_ke_chuyen_sau_${semesterFilter.replace(/\s+/g, '_')}.csv`,
+      ['Phân nhóm', 'Đơn vị / Lớp', 'Số SV', 'Lượt ĐK', 'Hoàn thành', 'Tỷ lệ (%)', 'Tổng ĐRL', 'ĐRL TB/SV'],
+      rows
+    );
+    toast.success(`Đã xuất báo cáo CSV thống kê chuyên sâu (${rows.length} dòng).`);
+  };
+
   const activeEventFilterCount = [
     semesterFilter !== 'all',
     categoryFilter !== 'all',
@@ -511,7 +631,7 @@ export default function ReportsPage() {
                 {exportingXlsx ? 'Đang tạo Excel...' : 'Xuất Excel (.xlsx)'}
               </button>
             </>
-          ) : (
+          ) : activeTab === 'drl' ? (
             <button
               type="button"
               className="btn btn-primary btn-sm"
@@ -520,11 +640,11 @@ export default function ReportsPage() {
             >
               {exportingXlsx ? 'Đang tạo Excel...' : 'Xuất Excel ĐRL (.xlsx)'}
             </button>
-          )}
+          ) : null}
         </div>
       </div>
 
-      {/* Main 2-tab switch */}
+      {/* Main 3-tab switch */}
       <div className="filter-tabs" style={{ marginBottom: 20 }}>
         <button
           type="button"
@@ -541,9 +661,42 @@ export default function ReportsPage() {
           Tổng hợp ĐRL Sinh viên
           {drlData ? ` (${drlData.total_students ?? drlItems.length})` : ''}
         </button>
+        <button
+          type="button"
+          className={`filter-tab${activeTab === 'analytics' ? ' active' : ''}`}
+          onClick={() => setActiveTab('analytics')}
+        >
+          Thống kê
+        </button>
       </div>
 
-      {activeTab === 'events' ? (
+      {activeTab === 'analytics' ? (
+        <AnalyticsTab
+          data={analyticsData}
+          loading={loadingAnalytics}
+          loadError={analyticsLoadError}
+          onRetry={loadAnalytics}
+          categories={categories}
+          semesters={
+            Array.isArray(analyticsData?.semesters) && analyticsData.semesters.length > 0
+              ? analyticsData.semesters
+              : semesters
+          }
+          availableYears={availableYears}
+          semesterFilter={semesterFilter}
+          onSemesterChange={setSemesterFilter}
+          categoryFilter={categoryFilter}
+          onCategoryChange={setCategoryFilter}
+          monthFilter={eventMonth}
+          yearFilter={eventYear}
+          onMonthChange={setEventMonth}
+          onYearChange={setEventYear}
+          onExportExcel={handleExportAnalyticsExcel}
+          onExportCsv={handleExportAnalyticsCsv}
+          exportingXlsx={exportingXlsx}
+          MonthYearFilterComponent={MonthYearFilter}
+        />
+      ) : activeTab === 'events' ? (
         <>
           <div className="grid grid-cols-4 gap-6" style={{ marginBottom: 24 }}>
             <div className="stat-card">
