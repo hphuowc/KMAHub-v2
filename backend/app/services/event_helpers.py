@@ -5,10 +5,13 @@ File: backend/app/services/event_helpers.py
 
 from collections import defaultdict
 from datetime import timedelta
+import logging
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from fastapi import HTTPException
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
 
 from ..core.time_utils import vn_now
 from ..models.models import (
@@ -265,16 +268,17 @@ def perform_event_deletion(
                 if img_url:
                     media_files_to_delete.append(img_url)
 
-    registered_user_ids = [
-        r[0]
-        for r in db.query(EventRegistration.user_id)
+    reg_status_rows = (
+        db.query(EventRegistration.user_id, EventRegistration.status)
         .filter(
             EventRegistration.event_id == ev_id,
-            EventRegistration.status == "registered",
+            EventRegistration.status.in_(["registered", "waitlisted"]),
         )
         .with_for_update(read=True)
         .all()
-    ]
+    )
+    registered_user_ids = [uid for uid, st in reg_status_rows if st == "registered"]
+    waitlisted_user_ids = [uid for uid, st in reg_status_rows if st == "waitlisted"]
 
     # OPS-07 / DB-03: Locking read avoids missing notifications committed after snapshot S0
     old_notif_ids = [
@@ -317,6 +321,18 @@ def perform_event_deletion(
                 "target_role": "student",
                 "title": "Thông báo hủy sự kiện đã đăng ký",
                 "content": f"Sự kiện \"{title}\" bạn đăng ký đã được {actor_role_label} gỡ bỏ khỏi hệ thống.{reason_suffix}",
+                "type": "warning",
+                "link": "/student/my-events",
+                "created_at": now,
+            }
+        )
+    for uid in waitlisted_user_ids:
+        pending_notifications.append(
+            {
+                "user_id": uid,
+                "target_role": "student",
+                "title": "Thông báo hủy sự kiện trong danh sách chờ",
+                "content": f"Sự kiện \"{title}\" bạn đang xếp hàng chờ đã được {actor_role_label} gỡ bỏ khỏi hệ thống.{reason_suffix}",
                 "type": "warning",
                 "link": "/student/my-events",
                 "created_at": now,

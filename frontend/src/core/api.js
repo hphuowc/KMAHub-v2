@@ -88,6 +88,26 @@ export function clearLegacyAuthStorage() {
   }
 }
 
+export function clearUserDraftStorage() {
+  if (typeof window === 'undefined') return;
+  try {
+    const store = window.sessionStorage;
+    if (!store) return;
+    const draftKeys = [];
+    for (let i = 0; i < store.length; i += 1) {
+      const k = store.key(i);
+      if (k && k.startsWith('kma_draft_')) {
+        draftKeys.push(k);
+      }
+    }
+    for (const dk of draftKeys) {
+      store.removeItem(dk);
+    }
+  } catch {
+    // ignore restricted storage environments
+  }
+}
+
 function getBaseUrl() {
   return KMA_CONFIG.API_BASE_URL || '/api';
 }
@@ -163,7 +183,7 @@ const DEFAULT_JSON_TIMEOUT_MS = 20000;
 const DEFAULT_TRANSFER_TIMEOUT_MS = 120000;
 const DEFAULT_MEDIA_TIMEOUT_MS = 20000;
 const GATEWAY_TUNNEL_ERROR_MSG =
-  'Máy chủ đang khởi động lại hoặc kết nối đường hầm tạm gián đoạn. Vui lòng thử lại sau giây lát.';
+  'Máy chủ đang khởi động lại hoặc kết nối máy chủ tạm gián đoạn. Vui lòng thử lại sau giây lát.';
 
 function isJsonContentType(contentType) {
   const lower = String(contentType || '').toLowerCase();
@@ -530,9 +550,7 @@ async function request(endpoint, options = {}, _isRetry = false) {
     }
 
     if (!isJson) {
-      const err = new Error(
-        'Máy chủ trả về phản hồi không đúng định dạng JSON. Vui lòng kiểm tra kết nối mạng và thử lại.'
-      );
+      const err = new Error('Máy chủ trả về phản hồi không hợp lệ. Vui lòng thử lại.');
       err.status = response.status;
       throw err;
     }
@@ -544,7 +562,7 @@ async function request(endpoint, options = {}, _isRetry = false) {
       if (abortCtx.isExternalAborted() || abortCtx.isTimedOut()) {
         throw normalizeFetchError(parseErr, abortCtx);
       }
-      const err = new Error('Không thể đọc dữ liệu JSON từ máy chủ. Vui lòng thử lại.');
+      const err = new Error('Không thể đọc dữ liệu từ máy chủ. Vui lòng thử lại.');
       err.status = response.status;
       throw err;
     }
@@ -583,7 +601,14 @@ export const KmaApi = {
       body: formData,
     });
   },
-  async downloadFile(endpoint, fallbackFilename = 'download.xlsx', options = {}, _isRetry = false) {
+  async _downloadBinary(
+    method,
+    endpoint,
+    body,
+    fallbackFilename = 'download.xlsx',
+    options = {},
+    _isRetry = false
+  ) {
     const {
       signal,
       timeoutMs = DEFAULT_TRANSFER_TIMEOUT_MS,
@@ -591,12 +616,14 @@ export const KmaApi = {
       skipRefreshRetry = false,
     } = options;
     const abortCtx = createAbortContext(signal, timeoutMs);
+    const hasJsonBody = method !== 'GET' && body !== undefined && body !== null;
 
     try {
       const response = await fetch(`${getBaseUrl()}${endpoint}`, {
-        method: 'GET',
+        method,
         credentials: 'include',
-        headers: getAuthHeaders(),
+        headers: getAuthHeaders(hasJsonBody ? { 'Content-Type': 'application/json' } : {}),
+        body: hasJsonBody ? JSON.stringify(body) : undefined,
         signal: abortCtx.signal,
       });
       const contentType = String(response.headers.get('content-type') || '').toLowerCase();
@@ -613,7 +640,7 @@ export const KmaApi = {
           abortCtx.cleanup();
           const refreshed = await refreshAccessToken();
           if (refreshed?.access_token) {
-            return KmaApi.downloadFile(endpoint, fallbackFilename, options, true);
+            return KmaApi._downloadBinary(method, endpoint, body, fallbackFilename, options, true);
           }
           if (refreshed?.reason === 'transient_error') {
             const transientErr =
@@ -635,6 +662,7 @@ export const KmaApi = {
         dispatchAuthStatusEvents(response.status, endpoint, msg, skipAuthEvents);
         const err = new Error(msg);
         err.status = response.status;
+        err.data = data;
         throw err;
       }
       if (contentType.includes('text/html') || isJsonContentType(contentType)) {
@@ -676,6 +704,18 @@ export const KmaApi = {
     } finally {
       abortCtx.cleanup();
     }
+  },
+  downloadFile(endpoint, fallbackFilename = 'download.xlsx', options = {}, _isRetry = false) {
+    return KmaApi._downloadBinary('GET', endpoint, null, fallbackFilename, options, _isRetry);
+  },
+  downloadPostFile(
+    endpoint,
+    body = {},
+    fallbackFilename = 'download.xlsx',
+    options = {},
+    _isRetry = false
+  ) {
+    return KmaApi._downloadBinary('POST', endpoint, body, fallbackFilename, options, _isRetry);
   },
   async fetchProtectedBlob(rawUrl, signalOrOptions = null, thumbSizeArg = null, extraOptions = {}, _isRetry = false) {
     const norm = normalizeProtectedMediaUrl(rawUrl);

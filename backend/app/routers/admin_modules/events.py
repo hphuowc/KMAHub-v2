@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from ...core.database import get_db
 from ...core.dependencies import require_role
 from ...core.time_utils import vn_now
-from ...models.models import Event, Notification, User
+from ...models.models import Event, EventRegistration, Notification, User
 from ...schemas.schemas import (
     AdminEventsBulkActionRequest,
     BulkActionResponse,
@@ -27,6 +27,7 @@ from ...services.event_helpers import (
     count_active_registrations,
     flush_post_commit_notifications,
     perform_event_deletion,
+    promote_waitlist_for_events,
     safe_delete_event_banner,
     serialize_event,
     serialize_events_batch,
@@ -114,6 +115,29 @@ def bulk_action_events_admin(
                     "created_at": now,
                 }
             )
+            affected_student_ids = [
+                r[0]
+                for r in db.query(EventRegistration.user_id)
+                .filter(
+                    EventRegistration.event_id == ev.id,
+                    EventRegistration.status.in_(["registered", "waitlisted"]),
+                )
+                .distinct()
+                .all()
+            ]
+            for stu_uid in affected_student_ids:
+                pending_notifs.append(
+                    {
+                        "user_id": stu_uid,
+                        "event_id": ev.id,
+                        "target_role": "student",
+                        "title": "Sự kiện tạm khóa kiểm duyệt",
+                        "content": f"Sự kiện \"{ev.title}\" hiện đang bị Quản trị viên tạm khóa kiểm duyệt: {detail_msg}",
+                        "type": "warning",
+                        "link": "/student/my-events",
+                        "created_at": now,
+                    }
+                )
             succeeded_ids.append(ev.id)
         elif payload.action == "unlock":
             if ev.moderation_status == "approved":
@@ -175,6 +199,8 @@ def bulk_action_events_admin(
         )
     db.commit()
     flush_post_commit_notifications(db, pending_notifs)
+    if payload.action == "unlock" and succeeded_ids:
+        promote_waitlist_for_events(db, succeeded_ids)
 
     for b_url in banners_to_cleanup:
         safe_delete_event_banner(db, b_url)
@@ -231,7 +257,31 @@ def update_event_moderation(
             "created_at": now,
         }
     )
-    if payload.moderation_status == "approved":
+    if payload.moderation_status == "locked":
+        affected_student_ids = [
+            r[0]
+            for r in db.query(EventRegistration.user_id)
+            .filter(
+                EventRegistration.event_id == ev.id,
+                EventRegistration.status.in_(["registered", "waitlisted"]),
+            )
+            .distinct()
+            .all()
+        ]
+        for stu_uid in affected_student_ids:
+            pending_notifs.append(
+                {
+                    "user_id": stu_uid,
+                    "event_id": ev.id,
+                    "target_role": "student",
+                    "title": "Sự kiện tạm khóa kiểm duyệt",
+                    "content": f"Sự kiện \"{ev.title}\" hiện đang bị Quản trị viên tạm khóa kiểm duyệt: {detail}",
+                    "type": "warning",
+                    "link": "/student/my-events",
+                    "created_at": now,
+                }
+            )
+    else:
         pending_notifs.extend(
             build_overlap_conflict_notifications(
                 db,
@@ -241,8 +291,11 @@ def update_event_moderation(
                 reason_prefix="vừa được Quản trị viên mở khóa trở lại vào khung giờ",
             )
         )
+    ev_id = ev.id
     db.commit()
     flush_post_commit_notifications(db, pending_notifs)
+    if payload.moderation_status == "approved":
+        promote_waitlist_for_events(db, [ev_id])
     db.refresh(ev)
     return serialize_event(db, ev, include_delete_meta=True)
 

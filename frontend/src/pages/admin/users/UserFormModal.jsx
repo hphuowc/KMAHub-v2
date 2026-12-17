@@ -35,6 +35,7 @@ export default function UserFormModal({
   open,
   editingUser,
   isEditingSelf,
+  isLastActiveBtc = false,
   onClose,
   onSaved,
   onShowCredential,
@@ -98,7 +99,7 @@ export default function UserFormModal({
     }
 
     const emailVal = generatedEmail;
-    const effectiveRole = isEditingSelf ? editingUser.role : formState.role;
+    const effectiveRole = isEditingSelf || isLastActiveBtc ? editingUser.role : formState.role;
     const cohort = effectiveRole === 'student' ? extractCohort({ student_code: cleanId }) : '';
 
     if (!editingUser) {
@@ -212,17 +213,27 @@ export default function UserFormModal({
               id="uRole"
               className="form-select"
               value={formState.role}
-              disabled={isEditingSelf}
-              title={isEditingSelf ? 'Không thể tự thay đổi vai trò của tài khoản đang đăng nhập' : undefined}
+              disabled={isEditingSelf || isLastActiveBtc}
+              title={
+                isEditingSelf
+                  ? 'Không thể tự thay đổi vai trò của tài khoản đang đăng nhập'
+                  : isLastActiveBtc
+                  ? 'Đây là tài khoản BTC hoạt động cuối cùng, không thể đổi vai trò hoặc khóa.'
+                  : undefined
+              }
               onChange={(e) => setFormState((s) => ({ ...s, role: e.target.value }))}
             >
               <option value="student">Sinh viên</option>
               <option value="btc">Ban Tổ Chức</option>
               <option value="admin">Quản trị viên</option>
             </select>
-            {isEditingSelf && (
+            {isEditingSelf ? (
               <div className="form-hint">Không thể tự thay đổi vai trò tài khoản đang đăng nhập.</div>
-            )}
+            ) : isLastActiveBtc ? (
+              <div className="form-hint">
+                Đây là tài khoản BTC hoạt động cuối cùng, không thể đổi vai trò hoặc khóa.
+              </div>
+            ) : null}
           </div>
         </div>
 
@@ -311,13 +322,11 @@ export default function UserFormModal({
           <div className="form-hint" style={{ marginBottom: 4 }}>
             {formState.role === 'student' ? (
               <>
-                Chính sách mật khẩu Sinh viên: mặc định theo MSSV viết hoa (
-                <strong>{stripDomain(formState.id).toUpperCase() || 'MSSV viết hoa'}</strong>) — bắt buộc đổi ở lần đăng nhập đầu tiên.
+                Mật khẩu mặc định theo <strong>{stripDomain(formState.id).toUpperCase() || 'MSSV viết hoa'}</strong>, bắt buộc đổi ở lần đăng nhập đầu tiên.
               </>
             ) : (
               <>
-                Chính sách mật khẩu BTC / Admin:{' '}
-                <strong>hệ thống tự sinh mật khẩu ngẫu nhiên 1 lần</strong> và hiển thị sau khi tạo — bắt buộc đổi ở lần đăng nhập đầu tiên.
+                Hệ thống tự sinh mật khẩu tạm 1 lần, bắt buộc đổi ở lần đăng nhập đầu tiên.
               </>
             )}
           </div>

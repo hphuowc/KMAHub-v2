@@ -236,6 +236,8 @@ export default function HomePage() {
             ? {
                 ...item,
                 is_registered: true,
+                is_waitlisted: false,
+                waitlist_position: null,
                 current_seats:
                   typeof nextSeats === 'number' ? nextSeats : (item.current_seats ?? 0) + 1,
               }
@@ -247,7 +249,7 @@ export default function HomePage() {
       refreshNotifications();
     } catch (err) {
       toast.error(err.message || 'Không thể đăng ký sự kiện.');
-      if (err?.status === 400 || err?.status === 409) {
+      if (err?.status === 400 || err?.status === 404 || err?.status === 409) {
         loadData(true);
       }
     } finally {
@@ -292,7 +294,7 @@ export default function HomePage() {
       broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể hủy đăng ký sự kiện.');
-      if (err?.status === 400 || err?.status === 409) {
+      if (err?.status === 400 || err?.status === 404 || err?.status === 409) {
         loadData(true);
       }
     } finally {
@@ -328,7 +330,7 @@ export default function HomePage() {
       refreshNotifications();
     } catch (err) {
       toast.error(err.message || 'Không thể vào danh sách chờ.');
-      if (err?.status === 400 || err?.status === 409) {
+      if (err?.status === 400 || err?.status === 404 || err?.status === 409) {
         loadData(true);
       }
     } finally {

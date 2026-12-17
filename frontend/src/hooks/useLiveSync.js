@@ -29,7 +29,7 @@ export function useLiveSync(
       }
       lastRunRef.current = now;
       try {
-        onSyncRef.current?.();
+        Promise.resolve(onSyncRef.current?.()).catch(() => {});
       } catch {
         // ignore silent background refresh errors
       }

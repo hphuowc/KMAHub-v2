@@ -315,6 +315,7 @@ def export_btc_events_report_excel(
     search: Optional[str] = Query(None),
     semester: Optional[str] = Query(None),
     category_id: Optional[int] = Query(None),
+    organizer_id: Optional[str] = Query(None),
     month: Optional[int] = Query(None, ge=1, le=12),
     year: Optional[int] = Query(None, ge=2020, le=2100),
     current_user: User = Depends(require_role(["btc", "admin"])),
@@ -338,6 +339,8 @@ def export_btc_events_report_excel(
         query = query.filter(Event.start_time >= sem_start, Event.start_time < sem_end)
     if category_id:
         query = query.filter(Event.category_id == category_id)
+    if organizer_id and organizer_id.strip() and organizer_id.strip().lower() != "all":
+        query = query.filter(Event.organizer_id == organizer_id.strip())
     query = apply_year_month_filter(query, Event.start_time, year, month)
     if search and search.strip():
         s = f"%{escape_like(search.strip())}%"
@@ -374,6 +377,7 @@ def _compute_deep_analytics(
     current_user: User,
     semester: Optional[str] = None,
     category_id: Optional[int] = None,
+    organizer_id: Optional[str] = None,
     month: Optional[int] = None,
     year: Optional[int] = None,
 ) -> Dict[str, Any]:
@@ -410,6 +414,8 @@ def _compute_deep_analytics(
         ev_query = ev_query.filter(Event.start_time >= sem_start, Event.start_time < sem_end)
     if category_id:
         ev_query = ev_query.filter(Event.category_id == category_id)
+    if organizer_id and organizer_id.strip() and organizer_id.strip().lower() != "all":
+        ev_query = ev_query.filter(Event.organizer_id == organizer_id.strip())
     ev_query = apply_year_month_filter(ev_query, Event.start_time, year, month)
 
     events = ev_query.order_by(Event.start_time.asc()).all()
@@ -662,8 +668,14 @@ def _compute_deep_analytics(
     )[:8]
 
     completion_rate = round((total_attended / total_regs) * 100.0, 1) if total_regs > 0 else 0.0
-    no_show_rate = round(max(0.0, 100.0 - completion_rate), 1) if total_regs > 0 else 0.0
-    denom_students = len(unique_attended_students) or len(unique_registered_students)
+    started_regs = sum(
+        e["registrations"] for e in enriched_ev_list if e["status"] in ("ended", "ongoing")
+    )
+    started_noshow = sum(
+        e["no_show_count"] for e in enriched_ev_list if e["status"] in ("ended", "ongoing")
+    )
+    no_show_rate = round((started_noshow / started_regs) * 100.0, 1) if started_regs > 0 else 0.0
+    denom_students = len(unique_registered_students)
 
     return {
         "semesters": available_semesters,
@@ -693,6 +705,7 @@ def _compute_deep_analytics(
 def get_btc_deep_analytics(
     semester: Optional[str] = Query(None),
     category_id: Optional[int] = Query(None),
+    organizer_id: Optional[str] = Query(None),
     month: Optional[int] = Query(None, ge=1, le=12),
     year: Optional[int] = Query(None, ge=2020, le=2100),
     current_user: User = Depends(require_role(["btc", "admin"])),
@@ -704,6 +717,7 @@ def get_btc_deep_analytics(
         current_user=current_user,
         semester=semester,
         category_id=category_id,
+        organizer_id=organizer_id,
         month=month,
         year=year,
     )
@@ -713,6 +727,7 @@ def get_btc_deep_analytics(
 def export_btc_deep_analytics_excel(
     semester: Optional[str] = Query(None),
     category_id: Optional[int] = Query(None),
+    organizer_id: Optional[str] = Query(None),
     month: Optional[int] = Query(None, ge=1, le=12),
     year: Optional[int] = Query(None, ge=2020, le=2100),
     current_user: User = Depends(require_role(["btc", "admin"])),
@@ -725,6 +740,7 @@ def export_btc_deep_analytics_excel(
         current_user=current_user,
         semester=semester,
         category_id=category_id,
+        organizer_id=organizer_id,
         month=month,
         year=year,
     )

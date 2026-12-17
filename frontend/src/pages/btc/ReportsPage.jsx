@@ -164,10 +164,13 @@ export default function ReportsPage() {
   const drlReqSeqRef = useRef(0);
   const drlAbortRef = useRef(null);
 
-  const loadEventsData = useCallback(async () => {
+  const loadEventsData = useCallback(async (silent = false) => {
+    const isSilent = silent === true;
     const reqId = ++eventsReqSeqRef.current;
-    setLoadingEvents(true);
-    setEventsLoadError('');
+    if (!isSilent) {
+      setLoadingEvents(true);
+      setEventsLoadError('');
+    }
     try {
       const [evRes, catRes] = await Promise.all([
         KmaApi.get('/btc/events'),
@@ -182,13 +185,16 @@ export default function ReportsPage() {
           hk1End: Number(catRes.hk1_end_month),
         });
       }
+      setEventsLoadError('');
     } catch (err) {
       if (isAbortError(err) || eventsReqSeqRef.current !== reqId) return;
-      const msg = err.message || 'Không thể tải dữ liệu báo cáo sự kiện.';
-      setEventsLoadError(msg);
-      toast.error(msg);
+      if (!isSilent) {
+        const msg = err.message || 'Không thể tải dữ liệu báo cáo sự kiện.';
+        setEventsLoadError(msg);
+        toast.error(msg);
+      }
     } finally {
-      if (eventsReqSeqRef.current === reqId) {
+      if (!isSilent && eventsReqSeqRef.current === reqId) {
         setLoadingEvents(false);
       }
     }
@@ -222,7 +228,8 @@ export default function ReportsPage() {
     [debouncedDrlSearch, drlSemester, drlCohort, drlClass, drlMonth, drlYear]
   );
 
-  const loadDrlSummary = useCallback(async () => {
+  const loadDrlSummary = useCallback(async (silent = false) => {
+    const isSilent = silent === true;
     if (drlAbortRef.current) {
       drlAbortRef.current.abort();
     }
@@ -230,8 +237,10 @@ export default function ReportsPage() {
     drlAbortRef.current = controller;
     const reqId = ++drlReqSeqRef.current;
 
-    setLoadingDrl(true);
-    setDrlLoadError('');
+    if (!isSilent) {
+      setLoadingDrl(true);
+      setDrlLoadError('');
+    }
     try {
       const qs = buildDrlQueryString();
       const res = await KmaApi.get(`/btc/reports/drl-summary${qs ? `?${qs}` : ''}`, {
@@ -245,13 +254,16 @@ export default function ReportsPage() {
           hk1End: Number(res.semester_config.hk1_end_month),
         });
       }
+      setDrlLoadError('');
     } catch (err) {
       if (isAbortError(err) || drlReqSeqRef.current !== reqId) return;
-      const msg = err.message || 'Không thể tải báo cáo tổng hợp ĐRL sinh viên.';
-      setDrlLoadError(msg);
-      toast.error(msg);
+      if (!isSilent) {
+        const msg = err.message || 'Không thể tải báo cáo tổng hợp ĐRL sinh viên.';
+        setDrlLoadError(msg);
+        toast.error(msg);
+      }
     } finally {
-      if (drlReqSeqRef.current === reqId) {
+      if (!isSilent && drlReqSeqRef.current === reqId) {
         setLoadingDrl(false);
       }
       if (drlAbortRef.current === controller) {
@@ -264,12 +276,16 @@ export default function ReportsPage() {
     const params = new URLSearchParams();
     if (semesterFilter && semesterFilter !== 'all') params.set('semester', semesterFilter);
     if (categoryFilter && categoryFilter !== 'all') params.set('category_id', categoryFilter);
+    if (isAdmin && organizerFilter && organizerFilter !== 'all') {
+      params.set('organizer_id', organizerFilter);
+    }
     if (eventMonth) params.set('month', eventMonth);
     if (eventYear) params.set('year', eventYear);
     return params.toString();
-  }, [semesterFilter, categoryFilter, eventMonth, eventYear]);
+  }, [semesterFilter, categoryFilter, isAdmin, organizerFilter, eventMonth, eventYear]);
 
-  const loadAnalytics = useCallback(async () => {
+  const loadAnalytics = useCallback(async (silent = false) => {
+    const isSilent = silent === true;
     if (analyticsAbortRef.current) {
       analyticsAbortRef.current.abort();
     }
@@ -277,8 +293,10 @@ export default function ReportsPage() {
     analyticsAbortRef.current = controller;
     const reqId = ++analyticsReqSeqRef.current;
 
-    setLoadingAnalytics(true);
-    setAnalyticsLoadError('');
+    if (!isSilent) {
+      setLoadingAnalytics(true);
+      setAnalyticsLoadError('');
+    }
     try {
       const qs = buildAnalyticsQueryString();
       const res = await KmaApi.get(`/btc/reports/analytics${qs ? `?${qs}` : ''}`, {
@@ -292,20 +310,23 @@ export default function ReportsPage() {
           hk1End: Number(res.semester_config.hk1_end_month),
         });
       }
+      setAnalyticsLoadError('');
     } catch (err) {
       if (isAbortError(err) || analyticsReqSeqRef.current !== reqId) return;
-      const msg = err.message || 'Không thể tải dữ liệu thống kê chuyên sâu.';
-      setAnalyticsLoadError(msg);
-      toast.error(msg);
+      if (!isSilent) {
+        const msg = err.message || 'Không thể tải dữ liệu thống kê chuyên sâu.';
+        setAnalyticsLoadError(msg);
+        toast.error(msg);
+      }
     } finally {
-      if (analyticsReqSeqRef.current === reqId) setLoadingAnalytics(false);
+      if (!isSilent && analyticsReqSeqRef.current === reqId) setLoadingAnalytics(false);
       if (analyticsAbortRef.current === controller) analyticsAbortRef.current = null;
     }
   }, [buildAnalyticsQueryString, toast]);
 
   useEffect(() => {
     if (activeTab === 'analytics') {
-      loadAnalytics();
+      loadAnalytics(false);
     }
     return () => {
       if (analyticsAbortRef.current) {
@@ -316,14 +337,14 @@ export default function ReportsPage() {
   }, [activeTab, loadAnalytics]);
 
   useLiveSync(() => {
-    loadEventsData();
-    if (activeTab === 'drl') loadDrlSummary();
-    else if (activeTab === 'analytics') loadAnalytics();
+    loadEventsData(true);
+    if (activeTab === 'drl') loadDrlSummary(true);
+    else if (activeTab === 'analytics') loadAnalytics(true);
   }, { intervalMs: 30000 });
 
   useEffect(() => {
     if (activeTab === 'drl') {
-      loadDrlSummary();
+      loadDrlSummary(false);
     }
     return () => {
       if (drlAbortRef.current) {
@@ -675,8 +696,12 @@ export default function ReportsPage() {
           data={analyticsData}
           loading={loadingAnalytics}
           loadError={analyticsLoadError}
-          onRetry={loadAnalytics}
+          onRetry={() => loadAnalytics(false)}
           categories={categories}
+          isAdmin={isAdmin}
+          organizerOptions={organizerOptions}
+          organizerFilter={organizerFilter}
+          onOrganizerChange={setOrganizerFilter}
           semesters={
             Array.isArray(analyticsData?.semesters) && analyticsData.semesters.length > 0
               ? analyticsData.semesters

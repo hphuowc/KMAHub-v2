@@ -6,11 +6,14 @@ import { downloadCsv, formatDateTimeVN } from '../../core/dataStore.js';
 import {
   extractCohort,
   compareVietnameseNames,
+  broadcastEventsChanged,
 } from '../../core/listUtils.js';
 import { useBtcEventSelector } from '../../hooks/useBtcEventSelector.js';
 import { useTableSelection } from '../../hooks/useTableSelection.js';
+import { useClientPagination } from '../../hooks/useClientPagination.js';
 import { useLiveSync } from '../../hooks/useLiveSync.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
+import Modal from '../../components/Modal.jsx';
 import Pagination from '../../components/Pagination.jsx';
 import BulkSelectionBar from '../../components/BulkSelectionBar.jsx';
 import BtcEventContextBar from '../../components/BtcEventContextBar.jsx';
@@ -51,10 +54,19 @@ export default function RegistrantsPage() {
 
   const [students, setStudents] = useState([]);
   const [waitlist, setWaitlist] = useState([]);
+  const [waitlistLoadError, setWaitlistLoadError] = useState('');
   const [listTab, setListTab] = useState('registered');
   const [busyWaitlistUserId, setBusyWaitlistUserId] = useState('');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
+
+  // Quick Event Notification modal state
+  const [notifyModalOpen, setNotifyModalOpen] = useState(false);
+  const [notifyTarget, setNotifyTarget] = useState('registered'); // registered | waitlisted | all
+  const [notifyTitle, setNotifyTitle] = useState('');
+  const [notifyContent, setNotifyContent] = useState('');
+  const [notifyError, setNotifyError] = useState('');
+  const [notifySending, setNotifySending] = useState(false);
 
   const [cohortFilter, setCohortFilter] = useState('all');
   const [classFilter, setClassFilter] = useState('all');
@@ -83,15 +95,24 @@ export default function RegistrantsPage() {
     if (!isSilent) {
       setLoading(true);
       setLoadError('');
+      setWaitlistLoadError('');
     }
     try {
-      const [regRes, wlRes] = await Promise.all([
+      const [regRes, wlSettled] = await Promise.all([
         KmaApi.get(`/btc/events/${encodeURIComponent(selectedId)}/registrants`),
-        KmaApi.get(`/btc/events/${encodeURIComponent(selectedId)}/waitlist`).catch(() => []),
+        KmaApi.get(`/btc/events/${encodeURIComponent(selectedId)}/waitlist`)
+          .then((data) => ({ ok: true, data }))
+          .catch((err) => ({ ok: false, error: err })),
       ]);
       if (reqSeqRef.current !== reqId) return;
       setStudents(Array.isArray(regRes) ? regRes : []);
-      setWaitlist(Array.isArray(wlRes) ? wlRes : []);
+      if (wlSettled.ok) {
+        setWaitlist(Array.isArray(wlSettled.data) ? wlSettled.data : []);
+        setWaitlistLoadError('');
+      } else if (!isSilent) {
+        setWaitlist([]);
+        setWaitlistLoadError(wlSettled.error?.message || 'Không thể tải danh sách chờ.');
+      }
       setLoadError('');
     } catch (err) {
       if (reqSeqRef.current !== reqId) return;
@@ -101,6 +122,7 @@ export default function RegistrantsPage() {
         toast.error(msg);
         setStudents([]);
         setWaitlist([]);
+        setWaitlistLoadError('');
       }
     } finally {
       if (!isSilent && reqSeqRef.current === reqId) setLoading(false);
@@ -117,7 +139,7 @@ export default function RegistrantsPage() {
   }, [loadEvents, loadRegistrants]);
 
   useLiveSync(handleLiveRefresh, {
-    enabled: Boolean(selectedId) && !busyWaitlistUserId && !exportingExcel,
+    enabled: Boolean(selectedId) && !busyWaitlistUserId && !exportingExcel && !notifyModalOpen,
   });
 
   const cohortOptions = useMemo(() => {
@@ -277,6 +299,75 @@ export default function RegistrantsPage() {
     );
   }, [waitlist, deferredSearchTerm]);
 
+  const {
+    page: waitlistPage,
+    setPage: setWaitlistPage,
+    pageSize: waitlistPageSize,
+    setPageSize: setWaitlistPageSize,
+    pagedItems: pagedWaitlist,
+  } = useClientPagination(filteredWaitlist);
+
+  const canSendEventNotification = Boolean(
+    selectedId &&
+      currentEv &&
+      currentEv.moderation_status !== 'locked' &&
+      currentEv.status !== 'cancelled'
+  );
+
+  const openNotifyModal = () => {
+    setNotifyTarget(listTab === 'waitlist' && waitlist.length > 0 ? 'waitlisted' : 'registered');
+    setNotifyTitle('');
+    setNotifyContent('');
+    setNotifyError('');
+    setNotifyModalOpen(true);
+  };
+
+  const closeNotifyModal = () => {
+    if (notifySending) return;
+    setNotifyModalOpen(false);
+    setNotifyError('');
+  };
+
+  const handleSendNotification = async (e) => {
+    e.preventDefault();
+    if (!selectedId || notifySending) return;
+    const trimmedTitle = notifyTitle.trim();
+    const trimmedContent = notifyContent.trim();
+    if (trimmedTitle.length < 3 || trimmedTitle.length > 120) {
+      setNotifyError('Tiêu đề thông báo phải từ 3 đến 120 ký tự.');
+      return;
+    }
+    if (trimmedContent.length < 5 || trimmedContent.length > 500) {
+      setNotifyError('Nội dung thông báo phải từ 5 đến 500 ký tự.');
+      return;
+    }
+    setNotifyError('');
+    setNotifySending(true);
+    try {
+      const res = await KmaApi.post(`/btc/events/${encodeURIComponent(selectedId)}/notify`, {
+        target: notifyTarget,
+        title: trimmedTitle,
+        content: trimmedContent,
+      });
+      const sentCount = res?.data?.sent_count ?? res?.sent_count;
+      toast.success(
+        res?.message ||
+          (typeof sentCount === 'number'
+            ? `Đã gửi thông báo đến ${sentCount} sinh viên.`
+            : 'Đã gửi thông báo đến sinh viên thành công.')
+      );
+      setNotifyModalOpen(false);
+      setNotifyTitle('');
+      setNotifyContent('');
+    } catch (err) {
+      const msg = err.message || 'Không thể gửi thông báo đến sinh viên.';
+      setNotifyError(msg);
+      toast.error(msg);
+    } finally {
+      setNotifySending(false);
+    }
+  };
+
   const eventCanManageWaitlist =
     Boolean(currentEv) &&
     currentEv.moderation_status !== 'locked' &&
@@ -302,6 +393,7 @@ export default function RegistrantsPage() {
         `/btc/events/${encodeURIComponent(selectedId)}/waitlist/${encodeURIComponent(entry.user_id)}/promote`
       );
       toast.success(res?.message || `Đã đôn ${entry.full_name} vào danh sách chính thức.`);
+      broadcastEventsChanged();
       await Promise.all([loadEvents(true), loadRegistrants(true)]);
     } catch (err) {
       toast.error(err.message || 'Không thể đôn sinh viên từ danh sách chờ.');
@@ -327,6 +419,7 @@ export default function RegistrantsPage() {
         `/btc/events/${encodeURIComponent(selectedId)}/waitlist/${encodeURIComponent(entry.user_id)}`
       );
       toast.info(res?.message || `Đã gỡ ${entry.full_name} khỏi danh sách chờ.`);
+      broadcastEventsChanged();
       await Promise.all([loadEvents(true), loadRegistrants(true)]);
     } catch (err) {
       toast.error(err.message || 'Không thể gỡ sinh viên khỏi danh sách chờ.');
@@ -374,6 +467,15 @@ export default function RegistrantsPage() {
           )}
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {canSendEventNotification && (
+            <button
+              type="button"
+              className="btn btn-outline btn-sm"
+              onClick={openNotifyModal}
+            >
+              Gửi thông báo SV
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-outline btn-sm"
@@ -401,6 +503,7 @@ export default function RegistrantsPage() {
           showKiosk={
             currentEv.attendance_mode !== 'gps_only' &&
             currentEv.moderation_status !== 'locked' &&
+            currentEv.status !== 'ended' &&
             currentEv.status !== 'cancelled'
           }
           canEdit={currentEv.moderation_status !== 'locked'}
@@ -459,6 +562,7 @@ export default function RegistrantsPage() {
                 setSearchTerm('');
                 clearSelection();
                 setPage(1);
+                setWaitlistPage(1);
               }}
             >
               {eventsLoading ? (
@@ -484,6 +588,7 @@ export default function RegistrantsPage() {
               onChange={(e) => {
                 setSearchTerm(e.target.value);
                 setPage(1);
+                setWaitlistPage(1);
               }}
             />
           </div>
@@ -519,6 +624,7 @@ export default function RegistrantsPage() {
                 className={`filter-tab${listTab === 'waitlist' ? ' active' : ''}`}
                 onClick={() => {
                   setListTab('waitlist');
+                  setWaitlistPage(1);
                   clearSelection();
                 }}
               >
@@ -664,29 +770,27 @@ export default function RegistrantsPage() {
 
       {listTab === 'waitlist' ? (
         <div className="card">
-          <div
-            className="card-body"
-            style={{
-              paddingBottom: 12,
-              borderBottom: '1px solid var(--color-border)',
-              background: 'var(--color-bg-subtle, #FAFAFA)',
-            }}
-          >
-            <div style={{ fontSize: 13.5, color: 'var(--color-text-secondary)', lineHeight: 1.55 }}>
-              Hệ thống tự động đôn sinh viên theo thứ tự <strong>vào chờ trước — được đôn trước (FIFO)</strong>{' '}
-              khi có người hủy đăng ký hoặc khi BTC tăng số chỗ tối đa (bỏ qua các sinh viên đang bị trùng khung giờ).
-              {!eventHasFreeSeat && waitlist.length > 0 && eventCanManageWaitlist && (
-                <>
-                  {' '}
-                  Sự kiện hiện đang đủ chỗ — muốn đôn thủ công, hãy tăng số chỗ tối đa trong trang chỉnh sửa sự kiện.
-                </>
-              )}
+          {!eventHasFreeSeat && waitlist.length > 0 && eventCanManageWaitlist && (
+            <div
+              className="card-body"
+              style={{
+                paddingTop: 10,
+                paddingBottom: 10,
+                borderBottom: '1px solid var(--color-border)',
+                background: 'var(--color-bg-subtle, #FAFAFA)',
+                fontSize: 13,
+                color: 'var(--color-text-secondary)',
+              }}
+            >
+              Sự kiện đang đủ chỗ — tăng số chỗ tối đa ở trang Chỉnh sửa để đôn thêm sinh viên từ danh sách chờ.
             </div>
-          </div>
+          )}
 
           {loading ? (
             <div className="kma-table-empty">Đang tải danh sách chờ...</div>
-          ) : filteredWaitlist.length === 0 ? (
+          ) : waitlistLoadError && waitlist.length === 0 ? (
+            <LoadErrorState message={waitlistLoadError} onRetry={() => loadRegistrants(false)} />
+          ) : pagedWaitlist.length === 0 ? (
             <div className="kma-table-empty">
               {waitlist.length === 0
                 ? 'Hiện chưa có sinh viên nào trong danh sách chờ của sự kiện này.'
@@ -708,7 +812,7 @@ export default function RegistrantsPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredWaitlist.map((w) => {
+                    {pagedWaitlist.map((w) => {
                       const isBusy = busyWaitlistUserId === w.user_id;
                       const promoteDisabled =
                         isBusy || !eventCanManageWaitlist || !eventHasFreeSeat || w.has_conflict;
@@ -778,7 +882,7 @@ export default function RegistrantsPage() {
               </div>
 
               <div className="kma-mobile-card-list">
-                {filteredWaitlist.map((w) => {
+                {pagedWaitlist.map((w) => {
                   const isBusy = busyWaitlistUserId === w.user_id;
                   const promoteDisabled =
                     isBusy || !eventCanManageWaitlist || !eventHasFreeSeat || w.has_conflict;
@@ -836,6 +940,14 @@ export default function RegistrantsPage() {
               </div>
             </>
           )}
+          <Pagination
+            page={waitlistPage}
+            totalItems={filteredWaitlist.length}
+            pageSize={waitlistPageSize}
+            onPageChange={setWaitlistPage}
+            onPageSizeChange={setWaitlistPageSize}
+            itemLabel="sinh viên chờ"
+          />
         </div>
       ) : (
       <div className="card">
@@ -1026,6 +1138,107 @@ export default function RegistrantsPage() {
       )}
         </>
       )}
+
+      <Modal
+        open={notifyModalOpen}
+        onClose={closeNotifyModal}
+        title="Gửi thông báo tới sinh viên"
+        subtitle={currentEv?.title || ''}
+        maxWidth={520}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={notifySending}
+              onClick={closeNotifyModal}
+            >
+              Hủy
+            </button>
+            <button
+              type="submit"
+              form="btcEventNotifyForm"
+              className="btn btn-primary btn-sm"
+              disabled={notifySending}
+            >
+              {notifySending ? 'Đang gửi...' : 'Gửi thông báo'}
+            </button>
+          </>
+        }
+      >
+        <form id="btcEventNotifyForm" noValidate onSubmit={handleSendNotification}>
+          {notifyError && (
+            <div className="kma-inline-error" role="alert" style={{ marginBottom: 14 }}>
+              {notifyError}
+            </div>
+          )}
+
+          <div className="form-group">
+            <label className="form-label" htmlFor="notifyTargetSelect">
+              Đối tượng nhận thông báo
+            </label>
+            <select
+              id="notifyTargetSelect"
+              className="form-select"
+              value={notifyTarget}
+              disabled={notifySending}
+              onChange={(e) => setNotifyTarget(e.target.value)}
+            >
+              <option value="registered">
+                Đã đăng ký chính thức ({students.length} SV)
+              </option>
+              <option value="waitlisted">
+                Danh sách chờ ({waitlist.length} SV)
+              </option>
+              <option value="all">
+                Tất cả ({students.length + waitlist.length} SV)
+              </option>
+            </select>
+          </div>
+
+          <div className="form-group">
+            <label className="form-label" htmlFor="notifyTitleInput">
+              Tiêu đề thông báo <span className="required">*</span>
+            </label>
+            <input
+              id="notifyTitleInput"
+              type="text"
+              className="form-input"
+              maxLength={120}
+              placeholder="Nhập tiêu đề thông báo (3–120 ký tự)"
+              value={notifyTitle}
+              disabled={notifySending}
+              onChange={(e) => {
+                setNotifyTitle(e.target.value);
+                if (notifyError) setNotifyError('');
+              }}
+              required
+            />
+            <div className="form-hint">{notifyTitle.trim().length}/120 ký tự</div>
+          </div>
+
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label" htmlFor="notifyContentInput">
+              Nội dung thông báo <span className="required">*</span>
+            </label>
+            <textarea
+              id="notifyContentInput"
+              className="form-input"
+              rows={4}
+              maxLength={500}
+              placeholder="Nhập nội dung gửi tới sinh viên (5–500 ký tự)"
+              value={notifyContent}
+              disabled={notifySending}
+              onChange={(e) => {
+                setNotifyContent(e.target.value);
+                if (notifyError) setNotifyError('');
+              }}
+              required
+            />
+            <div className="form-hint">{notifyContent.trim().length}/500 ký tự</div>
+          </div>
+        </form>
+      </Modal>
     </>
   );
 }

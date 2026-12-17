@@ -7,6 +7,7 @@ import {
   getAccessToken,
   clearAccessToken,
   clearLegacyAuthStorage,
+  clearUserDraftStorage,
   refreshAccessToken,
   broadcastAuthTokenSync,
 } from '../core/api.js';
@@ -156,6 +157,7 @@ export function AuthProvider({ children }) {
       bumpAuthEpoch();
       clearAccessToken();
       clearLegacyAuthStorage();
+      clearUserDraftStorage();
       clearProtectedImageCache();
       setUser(EMPTY_USER);
 
@@ -341,6 +343,7 @@ export function AuthProvider({ children }) {
             bumpAuthEpoch();
             clearAccessToken();
             clearLegacyAuthStorage();
+            clearUserDraftStorage();
             clearProtectedImageCache();
             setBootError('');
             setUser(EMPTY_USER);
@@ -425,6 +428,7 @@ export function AuthProvider({ children }) {
         resetUnauthorizedCooldown();
         lastExpiredNoticeRef.current = 0;
         clearLegacyAuthStorage();
+        clearUserDraftStorage();
         try {
           sessionStorage.removeItem(SESSION_EXPIRED_NOTICE_KEY);
         } catch {
@@ -501,6 +505,7 @@ export function AuthProvider({ children }) {
     KmaApi.post('/auth/logout', {}, { skipAuthEvents: true, skipRefreshRetry: true }).catch(() => {});
     clearAccessToken();
     clearLegacyAuthStorage();
+    clearUserDraftStorage();
     clearProtectedImageCache();
     broadcastAuthMessage({ type: 'logout' });
     setBootError('');
@@ -517,6 +522,7 @@ export function AuthProvider({ children }) {
     bumpAuthEpoch();
     clearAccessToken();
     clearLegacyAuthStorage();
+    clearUserDraftStorage();
     clearProtectedImageCache();
     broadcastAuthMessage({ type: 'logout-all' });
     setUser(EMPTY_USER);

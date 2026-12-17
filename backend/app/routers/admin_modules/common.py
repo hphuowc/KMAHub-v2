@@ -5,6 +5,7 @@ File: backend/app/routers/admin_modules/common.py
 
 import re
 import secrets
+import string
 from typing import List, Optional
 
 from fastapi import HTTPException
@@ -30,17 +31,22 @@ MAX_BULK_FACE_FILES = 2000
 COHORT_PREFIX_RE = re.compile(r"^[A-Z]{2}\d{2}")
 
 
+_SAFE_TEMP_PW_ALPHABET = string.ascii_letters + string.digits
+
+
+def generate_safe_temp_password(length: int = 12) -> str:
+    """Generates a cryptographically random alphanumeric password safe for Excel/CSV export (no leading formula chars)."""
+    return "".join(secrets.choice(_SAFE_TEMP_PW_ALPHABET) for _ in range(length))
+
+
 def resolve_default_password(role: str, student_code: Optional[str], username: str) -> str:
-    """SEC-01: students -> student_code (bulk provisioning); admin/btc -> server random one-time password."""
+    """SEC-01: students -> student_code (>= 6 chars & <= 72 UTF-8 bytes), else random; admin/btc -> random."""
     if role == "student":
         candidate = (student_code or username or "").strip().upper()
-        if len(candidate) < 6:
-            raise HTTPException(
-                status_code=400,
-                detail="Mã sinh viên (mật khẩu mặc định) phải có tối thiểu 6 ký tự.",
-            )
-        return candidate
-    return secrets.token_urlsafe(9)
+        if len(candidate) >= 6 and len(candidate.encode("utf-8")) <= 72:
+            return candidate
+        return generate_safe_temp_password(12)
+    return generate_safe_temp_password(12)
 
 
 def collect_user_files_for_cleanup(

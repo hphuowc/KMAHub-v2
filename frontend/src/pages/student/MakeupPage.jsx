@@ -5,6 +5,7 @@ import { KmaApi } from '../../core/api.js';
 import { formatDateTimeVN, formatEventTimeRange } from '../../core/dataStore.js';
 import { phaseLabelVN, findConflictingPeerEvent } from '../../core/listUtils.js';
 import { useClientPagination } from '../../hooks/useClientPagination.js';
+import { useAuth } from '../../context/AuthContext.jsx';
 import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import LoadErrorState from '../../components/LoadErrorState.jsx';
@@ -16,11 +17,11 @@ import MonthYearFilter, {
   matchesMonthYear,
 } from '../../components/MonthYearFilter.jsx';
 
-const MAKEUP_DRAFT_KEY = 'kma_draft_makeup_v1';
+const MAKEUP_DRAFT_KEY_PREFIX = 'kma_draft_makeup_v1';
 
-function readMakeupDraft() {
+function readMakeupDraft(key) {
   try {
-    const raw = sessionStorage.getItem(MAKEUP_DRAFT_KEY);
+    const raw = sessionStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? parsed : null;
@@ -29,9 +30,9 @@ function readMakeupDraft() {
   }
 }
 
-function clearMakeupDraft() {
+function clearMakeupDraft(key) {
   try {
-    sessionStorage.removeItem(MAKEUP_DRAFT_KEY);
+    sessionStorage.removeItem(key);
   } catch {
     // ignore storage errors
   }
@@ -121,16 +122,22 @@ function mapMakeupRow(r) {
 }
 
 export default function MakeupPage() {
+  const { user } = useAuth();
   const { refreshNotifications } = useNotifications();
   const { toast } = useFeedback();
   const [searchParams, setSearchParams] = useSearchParams();
-  const initialDraftRef = useRef(readMakeupDraft());
+  const makeupDraftKey = user?.dbUserId
+    ? `${MAKEUP_DRAFT_KEY_PREFIX}_${user.dbUserId}`
+    : MAKEUP_DRAFT_KEY_PREFIX;
+  const initialDraftRef = useRef(readMakeupDraft(makeupDraftKey));
 
   const [activeTab, setActiveTab] = useState(() =>
     searchParams.get('tab') === 'history' ? 'history' : 'new'
   );
   const [events, setEvents] = useState([]);
   const [completedEventIds, setCompletedEventIds] = useState(() => new Set());
+  const [summaryByEventId, setSummaryByEventId] = useState(() => new Map());
+  const lastAutoEventIdRef = useRef('');
   const [allowedHours, setAllowedHours] = useState(KMA_CONFIG.TIME_WINDOWS.MAKEUP_AFTER_END_HOURS);
   const [checkoutWindowAfter, setCheckoutWindowAfter] = useState(
     KMA_CONFIG.TIME_WINDOWS.CHECKOUT_AFTER_END_MIN
@@ -200,6 +207,13 @@ export default function MakeupPage() {
       ]);
       const evList = Array.isArray(evRes) ? evRes : [];
       const summaryList = Array.isArray(summaryRes) ? summaryRes : [];
+      const nextSummaryMap = new Map();
+      summaryList.forEach((row) => {
+        if (row?.event_id) {
+          nextSummaryMap.set(row.event_id, row);
+        }
+      });
+      setSummaryByEventId(nextSummaryMap);
       const doneSet = new Set(
         summaryList
           .filter((row) => row && (row.status === 'valid' || Number(row.earned_drl) > 0))
@@ -304,7 +318,7 @@ export default function MakeupPage() {
     try {
       if (selectedEventId || reasonText.trim()) {
         sessionStorage.setItem(
-          MAKEUP_DRAFT_KEY,
+          makeupDraftKey,
           JSON.stringify({
             eventId: selectedEventId,
             checkType,
@@ -312,12 +326,12 @@ export default function MakeupPage() {
           })
         );
       } else {
-        clearMakeupDraft();
+        clearMakeupDraft(makeupDraftKey);
       }
     } catch {
       // ignore storage errors
     }
-  }, [loading, selectedEventId, checkType, reasonText]);
+  }, [loading, makeupDraftKey, selectedEventId, checkType, reasonText]);
 
   useEffect(() => {
     if (!isDirty) return undefined;
@@ -340,11 +354,62 @@ export default function MakeupPage() {
     if (!selectedEv) return null;
     return findConflictingPeerEvent(selectedEv, events);
   }, [selectedEv, events]);
+
+  const selectedEventPhases = useMemo(() => {
+    if (!selectedEv) return [];
+    const summaryRow = summaryByEventId.get(selectedEv.id) || null;
+    const midEnabled = Boolean(selectedEv.midcheck_enabled);
+    const phaseDefs = [
+      { key: 'CHECKIN', summaryKey: 'checkin', label: 'Check-in' },
+      ...(midEnabled ? [{ key: 'MIDCHECK', summaryKey: 'midcheck', label: 'Giữa giờ' }] : []),
+      { key: 'CHECKOUT', summaryKey: 'checkout', label: 'Check-out' },
+    ];
+    return phaseDefs.map((def) => {
+      const log = summaryRow?.[def.summaryKey] || null;
+      const isLogValid = Boolean(
+        log &&
+          (log.is_valid ||
+            log.validation_status === 'VALID' ||
+            log.validation_status === 'MANUAL_APPROVED')
+      );
+      const isLogPending = Boolean(log && log.validation_status === 'PENDING_REVIEW');
+      const hasPendingMakeup = historyRows.some(
+        (r) =>
+          r.eventId === selectedEv.id &&
+          r.statusCode === 'PENDING_REVIEW' &&
+          (r.checkType === def.key || r.checkType === 'BOTH')
+      );
+      const hasApprovedMakeup = historyRows.some(
+        (r) =>
+          r.eventId === selectedEv.id &&
+          r.statusCode === 'APPROVED' &&
+          (r.checkType === def.key || r.checkType === 'BOTH')
+      );
+      if (isLogValid || hasApprovedMakeup) {
+        return { ...def, status: 'valid', badge: 'badge-success', statusText: 'Đã hợp lệ' };
+      }
+      if (isLogPending || hasPendingMakeup) {
+        return { ...def, status: 'pending', badge: 'badge-warning', statusText: 'Chờ duyệt' };
+      }
+      return { ...def, status: 'missing', badge: 'badge-neutral', statusText: 'Chưa có' };
+    });
+  }, [selectedEv, summaryByEventId, historyRows]);
+
   useEffect(() => {
-    if (selectedEv && !selectedEv.midcheck_enabled && checkType === 'MIDCHECK') {
-      setCheckType('CHECKIN');
+    if (!selectedEv?.id) return;
+    if (lastAutoEventIdRef.current !== selectedEv.id) {
+      lastAutoEventIdRef.current = selectedEv.id;
+      const firstMissing = selectedEventPhases.find((p) => p.status === 'missing');
+      if (firstMissing) {
+        setCheckType(firstMissing.key);
+        return;
+      }
     }
-  }, [selectedEv, checkType]);
+    if (!selectedEv.midcheck_enabled && checkType === 'MIDCHECK') {
+      const firstMissing = selectedEventPhases.find((p) => p.status === 'missing');
+      setCheckType(firstMissing ? firstMissing.key : 'CHECKIN');
+    }
+  }, [selectedEv?.id, selectedEv?.midcheck_enabled, selectedEventPhases, checkType]);
   const makeupWindow = selectedEv
     ? KmaTimeRules.evaluateMakeupWindow(selectedEv, nowMs + serverOffsetMs, allowedHours, checkoutWindowAfter)
     : {
@@ -479,7 +544,7 @@ export default function MakeupPage() {
       const res = await KmaApi.uploadForm('/makeup/submit', formData);
       toast.success(res?.message || 'Đã gửi yêu cầu điểm danh bù kèm minh chứng thành công!');
 
-      clearMakeupDraft();
+      clearMakeupDraft(makeupDraftKey);
       setFormErrors([]);
       setReasonText('');
       files.forEach((f) => URL.revokeObjectURL(f.previewUrl));
@@ -634,11 +699,6 @@ export default function MakeupPage() {
                       ))
                     )}
                   </select>
-                  {completedCount > 0 && (
-                    <div className="form-hint">
-                      Đã tự động ẩn {completedCount} sự kiện bạn đã hoàn tất đủ lượt điểm danh (+ĐRL).
-                    </div>
-                  )}
                 </div>
 
                 <div className="form-group">
@@ -654,7 +714,7 @@ export default function MakeupPage() {
                   >
                     <option value="CHECKIN">Lượt vào (Check-in)</option>
                     {selectedEv?.midcheck_enabled && (
-                      <option value="MIDCHECK">Điểm danh giữa giờ (Mid-check)</option>
+                      <option value="MIDCHECK">Điểm danh giữa giờ</option>
                     )}
                     <option value="CHECKOUT">Lượt ra (Check-out)</option>
                     <option value="BOTH">
@@ -665,6 +725,36 @@ export default function MakeupPage() {
                   </select>
                 </div>
               </div>
+
+              {selectedEv && selectedEventPhases.length > 0 && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                    marginBottom: 16,
+                    padding: '10px 12px',
+                    borderRadius: 'var(--radius-md)',
+                    background: 'var(--color-bg-muted)',
+                    border: '1px solid var(--color-border)',
+                    fontSize: 12.5,
+                  }}
+                >
+                  <span style={{ fontWeight: 600, color: 'var(--color-text-secondary)' }}>
+                    Trạng thái các lượt:
+                  </span>
+                  {selectedEventPhases.map((p) => (
+                    <span
+                      key={p.key}
+                      className={`badge ${p.badge}`}
+                      style={{ fontSize: 12, fontWeight: 600 }}
+                    >
+                      {p.label}: {p.statusText}
+                    </span>
+                  ))}
+                </div>
+              )}
 
               <div
                 className="notice"
@@ -741,7 +831,7 @@ export default function MakeupPage() {
                   className="form-input"
                   rows={4}
                   minLength={10}
-                  placeholder="Nhập lý do điểm danh bù (VD: Điện thoại mất kết nối GPS trong hội trường khi check-out...)"
+                  placeholder="Nhập lý do cần điểm danh bù..."
                   value={reasonText}
                   onChange={(e) => {
                     setReasonText(e.target.value);

@@ -95,6 +95,7 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         auth_router._ACCOUNT_BURST_LIMITER.reset_all()
         auth_router._CHANGE_PW_LIMITER.reset_all()
         btc_router._EVENT_CREATE_LIMITER.reset_all()
+        btc_router._EVENT_NOTIFY_LIMITER.reset_all()
         token_denylist.clear()
 
         # Provision isolated temp Admin, BTC, Student accounts (never touch real accounts)
@@ -4165,6 +4166,604 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
             ["TongQuanVaXuHuong", "XuHuongTheoThang", "TheoKhoaKhoaHocLop", "DanhMucVaSuKien"],
         )
         wb.close()
+
+    def test_feature1_admin_users_export_directory_and_reset_handover(self):
+        from app.core.config import settings
+        from app.core.security import verify_password
+        from app.models.models import RefreshToken
+        from app.routers.admin_modules import users as admin_users_mod
+
+        admin_users_mod._USER_EXPORT_LIMITER.reset_all()
+        adm_hdrs = _auth_header(self.admin_user)
+
+        stu_formula = self._create_temp_user(
+            "student",
+            f"exp_sv_{self.tag}",
+            self.student_user.password_hash,
+            student_code=f"EX{self.tag.upper()[:6]}",
+        )
+        stu_formula.full_name = "=CMD|' /C calc'!A0"
+        stu_formula.class_name = "AT20A"
+        stu_formula.cohort = "AT20"
+        stu_formula.faculty = "An toàn thông tin"
+
+        stu_short = self._create_temp_user(
+            "student",
+            f"s{self.tag[:3]}",
+            self.student_user.password_hash,
+            student_code=f"S{self.tag.upper()[:3]}",
+        )
+        btc_target = self._create_temp_user(
+            "btc",
+            f"exp_btc_{self.tag}",
+            self.btc_user.password_hash,
+        )
+        self.db.commit()
+
+        # Log in stu_formula to create an active RefreshToken row
+        c_stu = TestClient(app)
+        r_in = c_stu.post("/api/auth/login", json={"username": stu_formula.username, "password": self.pw_plain})
+        self.assertEqual(r_in.status_code, 200, r_in.text)
+        self.assertTrue(c_stu.cookies.get(settings.REFRESH_COOKIE_NAME))
+
+        orig_hash = stu_formula.password_hash
+        orig_tv = int(stu_formula.token_version or 1)
+
+        # 1. Directory mode (.xlsx) — read-only, CWE-1236 sanitized, Cache-Control: no-store
+        r_dir_xlsx = self.client.post(
+            "/api/admin/users/export",
+            headers=adm_hdrs,
+            json={
+                "mode": "directory",
+                "format": "xlsx",
+                "user_ids": [stu_formula.id, btc_target.id],
+            },
+        )
+        self.assertEqual(r_dir_xlsx.status_code, 200, r_dir_xlsx.text)
+        self.assertEqual(r_dir_xlsx.headers.get("cache-control"), "no-store")
+        self.assertIn("attachment; filename=\"danh_sach_tai_khoan_", r_dir_xlsx.headers.get("content-disposition", ""))
+        wb = load_workbook(io.BytesIO(r_dir_xlsx.content))
+        self.assertEqual(wb.sheetnames, ["DanhSachTaiKhoan"])
+        ws = wb["DanhSachTaiKhoan"]
+        headers_row = [cell.value for cell in ws[1]]
+        self.assertEqual(headers_row[-1], "Ghi chú")
+        data_vals = [[cell.value for cell in row] for row in ws.iter_rows(min_row=2)]
+        self.assertEqual(len(data_vals), 2)
+        names_exported = {r[2] for r in data_vals}
+        self.assertIn("'=CMD|' /C calc'!A0", names_exported)
+        wb.close()
+
+        # Directory mode (.csv) — UTF-8 BOM + formula sanitized + no secrets leaked
+        r_dir_csv = self.client.post(
+            "/api/admin/users/export",
+            headers=adm_hdrs,
+            json={
+                "mode": "directory",
+                "format": "csv",
+                "user_ids": [stu_formula.id],
+            },
+        )
+        self.assertEqual(r_dir_csv.status_code, 200, r_dir_csv.text)
+        self.assertTrue(r_dir_csv.content.startswith(b"\xef\xbb\xbf"))
+        csv_text = r_dir_csv.content.decode("utf-8-sig")
+        self.assertIn("'=CMD|' /C calc'!A0", csv_text)
+        self.assertNotIn(orig_hash, csv_text)
+
+        self.db.rollback()
+        stu_check = self.db.query(User).filter(User.id == stu_formula.id).first()
+        self.assertEqual(stu_check.password_hash, orig_hash)
+        self.assertEqual(int(stu_check.token_version or 1), orig_tv)
+
+        # 2. Reset handover without confirm_reset=True -> 400
+        r_no_confirm = self.client.post(
+            "/api/admin/users/export",
+            headers=adm_hdrs,
+            json={
+                "mode": "reset_handover",
+                "format": "xlsx",
+                "confirm_reset": False,
+                "user_ids": [stu_formula.id],
+            },
+        )
+        self.assertEqual(r_no_confirm.status_code, 400)
+
+        # 3. Reset handover including Admin / self -> 400
+        r_with_admin = self.client.post(
+            "/api/admin/users/export",
+            headers=adm_hdrs,
+            json={
+                "mode": "reset_handover",
+                "format": "xlsx",
+                "confirm_reset": True,
+                "user_ids": [stu_formula.id, self.admin_user.id],
+            },
+        )
+        self.assertEqual(r_with_admin.status_code, 400)
+        self.assertIn("Quản trị viên", r_with_admin.json()["detail"])
+
+        # 4. Reset handover with confirm_reset=True succeeds for students (normal + short code) & BTC
+        r_reset = self.client.post(
+            "/api/admin/users/export",
+            headers=adm_hdrs,
+            json={
+                "mode": "reset_handover",
+                "format": "xlsx",
+                "confirm_reset": True,
+                "user_ids": [stu_formula.id, stu_short.id, btc_target.id],
+            },
+        )
+        self.assertEqual(r_reset.status_code, 200, r_reset.text)
+        self.assertEqual(r_reset.headers.get("cache-control"), "no-store")
+        wb2 = load_workbook(io.BytesIO(r_reset.content))
+        self.assertEqual(wb2.sheetnames, ["PhieuBanGiaoTaiKhoan", "HuongDanDangNhap"])
+        ws2 = wb2["PhieuBanGiaoTaiKhoan"]
+        self.assertEqual(ws2[1][11].value, "Mật khẩu bàn giao (đổi lần đầu)")
+        pw_by_code = {row[1].value: row[11].value for row in ws2.iter_rows(min_row=2)}
+        wb2.close()
+
+        # Normal student (>=6 chars) gets student_code; short-code student & BTC get random temp passwords
+        self.assertEqual(pw_by_code[stu_formula.student_code], stu_formula.student_code)
+        self.assertNotEqual(pw_by_code[stu_short.student_code], stu_short.student_code)
+        self.assertGreaterEqual(len(pw_by_code[stu_short.student_code]), 8)
+        self.assertGreaterEqual(len(pw_by_code[btc_target.username]), 8)
+
+        # Verify DB password_hash updated, must_change_password=True, token_version incremented, refresh revoked
+        self.db.rollback()
+        stu_after = self.db.query(User).filter(User.id == stu_formula.id).first()
+        self.assertTrue(stu_after.must_change_password)
+        self.assertEqual(int(stu_after.token_version or 1), orig_tv + 1)
+        self.assertTrue(verify_password(stu_formula.student_code, stu_after.password_hash))
+        active_rts = (
+            self.db.query(RefreshToken)
+            .filter(RefreshToken.user_id == stu_formula.id, RefreshToken.revoked_at.is_(None))
+            .count()
+        )
+        self.assertEqual(active_rts, 0)
+
+    def test_feature2_last_active_btc_floor_protection(self):
+        adm_hdrs = _auth_header(self.admin_user)
+        # Isolate active BTC set so self.btc_user is the ONLY active BTC in DB during this test
+        other_active_btc_ids = [
+            r[0]
+            for r in self.db.query(User.id)
+            .filter(User.role == "btc", User.is_active == True, User.id != self.btc_user.id)  # noqa: E712
+            .all()
+        ]
+        try:
+            if other_active_btc_ids:
+                self.db.query(User).filter(User.id.in_(other_active_btc_ids)).update(
+                    {User.is_active: False}, synchronize_session=False
+                )
+                self.db.commit()
+
+            # 1. Locking last active BTC -> 400
+            r_lock = self.client.put(
+                f"/api/admin/users/{self.btc_user.id}",
+                headers=adm_hdrs,
+                json={"is_active": False},
+            )
+            self.assertEqual(r_lock.status_code, 400, r_lock.text)
+            self.assertIn("Ban Tổ Chức hoạt động cuối cùng", r_lock.json()["detail"])
+
+            # 2. Demoting last active BTC -> student -> 400
+            r_demote = self.client.put(
+                f"/api/admin/users/{self.btc_user.id}",
+                headers=adm_hdrs,
+                json={"role": "student"},
+            )
+            self.assertEqual(r_demote.status_code, 400, r_demote.text)
+
+            # 3. Promoting last active BTC -> admin -> 400
+            r_promote = self.client.put(
+                f"/api/admin/users/{self.btc_user.id}",
+                headers=adm_hdrs,
+                json={"role": "admin"},
+            )
+            self.assertEqual(r_promote.status_code, 400, r_promote.text)
+
+            # 4. Benign rename with role="btc" unchanged -> 200
+            r_rename = self.client.put(
+                f"/api/admin/users/{self.btc_user.id}",
+                headers=adm_hdrs,
+                json={"full_name": f"Renamed BTC {self.tag}", "role": "btc"},
+            )
+            self.assertEqual(r_rename.status_code, 200, r_rename.text)
+
+            # 5. Deleting last active BTC -> 400
+            r_del = self.client.delete(f"/api/admin/users/{self.btc_user.id}", headers=adm_hdrs)
+            self.assertEqual(r_del.status_code, 400, r_del.text)
+
+            # 6. Bulk lock with 2 active BTCs locks 1 and skips the last active BTC
+            btc2 = self._create_temp_user("btc", f"btc_floor2_{self.tag}", self.btc_user.password_hash)
+            self.db.commit()
+
+            r_bulk_lock = self.client.post(
+                "/api/admin/users/bulk-action",
+                headers=adm_hdrs,
+                json={"action": "lock", "user_ids": [self.btc_user.id, btc2.id]},
+            )
+            self.assertEqual(r_bulk_lock.status_code, 200, r_bulk_lock.text)
+            body_bl = r_bulk_lock.json()
+            self.assertEqual(body_bl["succeeded_count"], 1)
+            self.assertEqual(body_bl["skipped_count"], 1)
+            self.assertIn("Ban Tổ Chức hoạt động cuối cùng", body_bl["skipped"][0]["reason"])
+
+            # Unlock the locked one, then bulk delete 2 active BTCs -> deletes 1, keeps 1
+            locked_id = body_bl["succeeded_ids"][0]
+            self.assertEqual(
+                self.client.put(f"/api/admin/users/{locked_id}", headers=adm_hdrs, json={"is_active": True}).status_code,
+                200,
+            )
+            r_bulk_del = self.client.post(
+                "/api/admin/users/bulk-action",
+                headers=adm_hdrs,
+                json={"action": "delete", "user_ids": [self.btc_user.id, btc2.id]},
+            )
+            self.assertEqual(r_bulk_del.status_code, 200, r_bulk_del.text)
+            body_bd = r_bulk_del.json()
+            self.assertEqual(body_bd["succeeded_count"], 1)
+            self.assertEqual(body_bd["skipped_count"], 1)
+            self.assertIn("Ban Tổ Chức hoạt động cuối cùng", body_bd["skipped"][0]["reason"])
+        finally:
+            self.db.rollback()
+            if other_active_btc_ids:
+                self.db.query(User).filter(User.id.in_(other_active_btc_ids)).update(
+                    {User.is_active: True}, synchronize_session=False
+                )
+                self.db.commit()
+
+    def test_extra_feature_btc_event_notify_targets_and_guards(self):
+        ev = self._create_temp_event(status_val="upcoming", start_offset_hours=24)
+        ev.max_seats = 1
+        stu_wl = self._create_temp_user(
+            "student",
+            f"sv_ntf_{self.tag}",
+            self.student_user.password_hash,
+            student_code=f"NF{self.tag.upper()[:6]}",
+        )
+        self.db.commit()
+
+        btc_hdrs = _auth_header(self.btc_user)
+        adm_hdrs = _auth_header(self.admin_user)
+
+        # 1. 0 recipients -> 400
+        r_empty = self.client.post(
+            f"/api/btc/events/{ev.id}/notify",
+            headers=btc_hdrs,
+            json={"target": "registered", "title": "Nhắc lịch", "content": "Vui lòng có mặt đúng giờ."},
+        )
+        self.assertEqual(r_empty.status_code, 400, r_empty.text)
+
+        # Register student_user, waitlist stu_wl
+        self.db.add_all(
+            [
+                EventRegistration(event_id=ev.id, user_id=self.student_user.id, status="registered"),
+                EventRegistration(
+                    event_id=ev.id,
+                    user_id=stu_wl.id,
+                    status="waitlisted",
+                    waitlisted_at=vn_now(),
+                ),
+            ]
+        )
+        self.db.commit()
+
+        # 2. target="registered" -> 1
+        r_reg = self.client.post(
+            f"/api/btc/events/{ev.id}/notify",
+            headers=btc_hdrs,
+            json={"target": "registered", "title": "Thông báo hội trường", "content": "Sự kiện chuyển sang Hội trường lớn."},
+        )
+        self.assertEqual(r_reg.status_code, 200, r_reg.text)
+        self.assertEqual(r_reg.json()["data"]["sent_count"], 1)
+
+        # 3. target="waitlisted" -> 1
+        r_wl = self.client.post(
+            f"/api/btc/events/{ev.id}/notify",
+            headers=btc_hdrs,
+            json={"target": "waitlisted", "title": "Cập nhật hàng chờ", "content": "BTC sẽ mở thêm ghế vào chiều nay."},
+        )
+        self.assertEqual(r_wl.status_code, 200, r_wl.text)
+        self.assertEqual(r_wl.json()["data"]["sent_count"], 1)
+
+        # 4. target="all" -> 2
+        r_all = self.client.post(
+            f"/api/btc/events/{ev.id}/notify",
+            headers=btc_hdrs,
+            json={"target": "all", "title": "Thông báo chung", "content": "Mang theo thẻ sinh viên khi đến sự kiện."},
+        )
+        self.assertEqual(r_all.status_code, 200, r_all.text)
+        self.assertEqual(r_all.json()["data"]["sent_count"], 2)
+
+        # 5. Locked event blocks BOTH BTC and Admin (403)
+        ev.moderation_status = "locked"
+        self.db.commit()
+        for hdrs in (btc_hdrs, adm_hdrs):
+            r_locked = self.client.post(
+                f"/api/btc/events/{ev.id}/notify",
+                headers=hdrs,
+                json={"target": "all", "title": "Bị chặn", "content": "Không được gửi khi sự kiện bị khóa."},
+            )
+            self.assertEqual(r_locked.status_code, 403, r_locked.text)
+
+    def test_security_and_cross_role_audit_fixes(self):
+        from unittest.mock import patch
+        from app.core.config import settings
+        from app.models.models import SystemConfig
+        from app.routers import auth as auth_mod
+        from app.services import event_helpers
+        from app.services.rate_limiter import revoke_jti
+
+        adm_hdrs = _auth_header(self.admin_user)
+        btc_hdrs = _auth_header(self.btc_user)
+
+        # 1. event_helpers.logger is defined
+        self.assertTrue(hasattr(event_helpers, "logger"))
+
+        # 2. duplicate_event attributes to acting BTC & strips home_banner_url
+        btc2 = self._create_temp_user("btc", f"btc_dup_{self.tag}", self.btc_user.password_hash)
+        ev_orig = self._create_temp_event(status_val="upcoming", start_offset_hours=24)
+        ev_orig.organizer_id = self.btc_user.id
+        ev_orig.organizer_name = self.btc_user.full_name
+        fake_home_banner = f"/uploads/banners/{uuid.uuid4().hex}.jpg"
+        ev_orig.banner_url = fake_home_banner
+
+        existing_hb = self.db.query(SystemConfig).filter(SystemConfig.config_key == "home_banner_url").first()
+        orig_hb_val = existing_hb.config_value if existing_hb else None
+        if existing_hb:
+            existing_hb.config_value = fake_home_banner
+        else:
+            self.db.add(SystemConfig(config_key="home_banner_url", config_value=fake_home_banner))
+        self.db.commit()
+        try:
+            r_dup = self.client.post(f"/api/btc/events/{ev_orig.id}/duplicate", headers=_auth_header(btc2))
+            self.assertEqual(r_dup.status_code, 200, r_dup.text)
+            dup_id = r_dup.json()["data"]["event_id"]
+            self.created_event_ids.append(dup_id)
+            self.db.rollback()
+            dup_ev = self.db.query(Event).filter(Event.id == dup_id).first()
+            self.assertEqual(dup_ev.organizer_id, btc2.id)
+            self.assertEqual(dup_ev.organizer_name, btc2.full_name)
+            self.assertIsNone(dup_ev.banner_url)
+        finally:
+            self.db.rollback()
+            hb_row = self.db.query(SystemConfig).filter(SystemConfig.config_key == "home_banner_url").first()
+            if hb_row:
+                if orig_hb_val is None:
+                    self.db.delete(hb_row)
+                else:
+                    hb_row.config_value = orig_hb_val
+                self.db.commit()
+
+        # 3. change-password token_version race check returns 401
+        race_stu = self._create_temp_user(
+            "student",
+            f"sv_race_{self.tag}",
+            get_password_hash("InitRace@2026"),
+            student_code=f"RC{self.tag.upper()[:6]}",
+        )
+        self.db.commit()
+        orig_hash_fn = auth_mod.get_password_hash
+
+        def _racy_hash(pw: str) -> str:
+            # Simulate concurrent admin reset bumping token_version while bcrypt runs
+            s2 = SessionLocal()
+            try:
+                u2 = s2.query(User).filter(User.id == race_stu.id).first()
+                u2.token_version = int(u2.token_version or 1) + 1
+                s2.commit()
+            finally:
+                s2.close()
+            return orig_hash_fn(pw)
+
+        with patch.object(auth_mod, "get_password_hash", side_effect=_racy_hash):
+            r_race_pw = self.client.post(
+                "/api/auth/change-password",
+                headers=_auth_header(race_stu),
+                json={"old_password": "InitRace@2026", "new_password": "NewRace@2026"},
+            )
+        self.assertEqual(r_race_pw.status_code, 401, r_race_pw.text)
+
+        # 4. /auth/logout CSRF cookie check + duplicate revoke_jti no-500
+        c_csrf = TestClient(app)
+        r_in = c_csrf.post("/api/auth/login", json={"username": self.student_user.username, "password": self.pw_plain})
+        self.assertEqual(r_in.status_code, 200)
+        r_evil_out = c_csrf.post("/api/auth/logout", headers={"Origin": "https://evil-site.example"})
+        self.assertEqual(r_evil_out.status_code, 403)
+
+        orig_env = settings.APP_ENV
+        orig_cors = list(settings.CORS_ORIGINS)
+        try:
+            settings.APP_ENV = "production"
+            settings.CORS_ORIGINS = ["https://kmahub.example.edu.vn"]
+            r_proxy_out = c_csrf.post("/api/auth/logout", headers={"Host": "127.0.0.1:8000"})
+            self.assertEqual(r_proxy_out.status_code, 403)
+        finally:
+            settings.APP_ENV = orig_env
+            settings.CORS_ORIGINS = orig_cors
+
+        dup_jti = f"jti_dup_{self.tag}"
+        exp_ts = (datetime.now(tz=None) + timedelta(hours=1)).timestamp() + 3600
+        revoke_jti(dup_jti, exp_ts, db=self.db)
+        self.db.commit()
+        # Calling again (and simulating race) must never raise 500
+        revoke_jti(dup_jti, exp_ts, db=self.db)
+        self.db.commit()
+
+        # 5. CSV null-byte import returns 400 (no 500)
+        bad_csv = b"MSSV,HoTen\nAT200999\x00,Test User\n"
+        r_csv = self.client.post(
+            "/api/admin/users/import",
+            headers=adm_hdrs,
+            files={"file": ("bad.csv", bad_csv, "text/csv")},
+        )
+        self.assertEqual(r_csv.status_code, 400, r_csv.text)
+
+        # 6. Waitlist FIFO queue-jump guard -> 409 + auto-promotes waiting student
+        ev_fifo = self._create_temp_event(status_val="upcoming", start_offset_hours=30)
+        ev_fifo.max_seats = 2
+        stu_wait = self._create_temp_user(
+            "student",
+            f"sv_w1_{self.tag}",
+            self.student_user.password_hash,
+            student_code=f"W1{self.tag.upper()[:6]}",
+        )
+        stu_jump = self._create_temp_user(
+            "student",
+            f"sv_jp_{self.tag}",
+            self.student_user.password_hash,
+            student_code=f"JP{self.tag.upper()[:6]}",
+        )
+        # 1 registered + 1 waitlisted on max_seats=2 (simulating a freshly freed seat)
+        self.db.add_all(
+            [
+                EventRegistration(event_id=ev_fifo.id, user_id=self.student_user.id, status="registered"),
+                EventRegistration(
+                    event_id=ev_fifo.id,
+                    user_id=stu_wait.id,
+                    status="waitlisted",
+                    waitlisted_at=vn_now() - timedelta(minutes=5),
+                ),
+            ]
+        )
+        self.db.commit()
+
+        r_jump = self.client.post(f"/api/events/{ev_fifo.id}/register", headers=_auth_header(stu_jump))
+        self.assertEqual(r_jump.status_code, 409, r_jump.text)
+        self.db.rollback()
+        wait_reg = (
+            self.db.query(EventRegistration)
+            .filter(EventRegistration.event_id == ev_fifo.id, EventRegistration.user_id == stu_wait.id)
+            .first()
+        )
+        self.assertEqual(wait_reg.status, "registered")
+
+        # 7. Role promotion (student -> btc) cancels waitlisted rows & sets Attendance.note (no AttributeError)
+        stu_promo = self._create_temp_user(
+            "student",
+            f"sv_pr_{self.tag}",
+            self.student_user.password_hash,
+            student_code=f"PR{self.tag.upper()[:6]}",
+        )
+        ev_promo = self._create_temp_event(status_val="upcoming", start_offset_hours=40)
+        ev_promo.max_seats = 1
+        self.db.add(
+            EventRegistration(
+                event_id=ev_promo.id,
+                user_id=stu_promo.id,
+                status="waitlisted",
+                waitlisted_at=vn_now(),
+            )
+        )
+        att_pending = Attendance(
+            event_id=ev_promo.id,
+            user_id=stu_promo.id,
+            check_type="CHECKIN",
+            is_valid=False,
+            validation_status="PENDING_REVIEW",
+        )
+        self.db.add(att_pending)
+        self.db.commit()
+
+        r_up = self.client.put(
+            f"/api/admin/users/{stu_promo.id}",
+            headers=adm_hdrs,
+            json={"role": "btc"},
+        )
+        self.assertEqual(r_up.status_code, 200, r_up.text)
+        self.db.rollback()
+        wl_after = (
+            self.db.query(EventRegistration)
+            .filter(EventRegistration.event_id == ev_promo.id, EventRegistration.user_id == stu_promo.id)
+            .first()
+        )
+        self.assertEqual(wl_after.status, "cancelled")
+        att_after = self.db.query(Attendance).filter(Attendance.id == att_pending.id).first()
+        self.assertEqual(att_after.validation_status, "REJECTED")
+        self.assertIn("chuyển đổi vai trò", att_after.note or "")
+
+        # 8. PublicEventResponse exposes registration_open
+        ev_pub = self._create_temp_event(status_val="upcoming", start_offset_hours=50)
+        ev_pub.registration_open = False
+        self.db.commit()
+        r_pub = self.client.get(f"/api/events/public/{ev_pub.id}")
+        self.assertEqual(r_pub.status_code, 200, r_pub.text)
+        self.assertFalse(r_pub.json()["registration_open"])
+
+        # 9. Locked event blocks Admin from Kiosk QR, phase-control, and attendance/makeup approval
+        ev_lck = self._create_temp_event(status_val="ongoing", start_offset_hours=-1)
+        ev_lck.moderation_status = "locked"
+        self.db.add(EventRegistration(event_id=ev_lck.id, user_id=self.student_user.id, status="registered"))
+        att_lck = Attendance(
+            event_id=ev_lck.id,
+            user_id=self.student_user.id,
+            check_type="CHECKIN",
+            is_valid=False,
+            validation_status="PENDING_REVIEW",
+        )
+        mk_lck = MakeupRequest(
+            event_id=ev_lck.id,
+            user_id=self.student_user.id,
+            check_type="CHECKOUT",
+            reason="Test locked makeup",
+            status="PENDING_REVIEW",
+        )
+        self.db.add_all([att_lck, mk_lck])
+        self.db.commit()
+
+        self.assertEqual(self.client.get(f"/api/btc/events/{ev_lck.id}/kiosk-token", headers=adm_hdrs).status_code, 403)
+        self.assertEqual(
+            self.client.post(
+                f"/api/btc/events/{ev_lck.id}/phase-control",
+                headers=adm_hdrs,
+                json={"action": "open", "phase": "CHECKIN", "duration_minutes": 10},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/btc/attendance/{att_lck.id}/approve", headers=adm_hdrs).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/btc/makeup/{mk_lck.id}/review",
+                headers=adm_hdrs,
+                json={"status": "APPROVED"},
+            ).status_code,
+            403,
+        )
+        # Admin can still unlock via moderation endpoint
+        self.assertEqual(
+            self.client.patch(
+                f"/api/admin/events/{ev_lck.id}/moderation",
+                headers=adm_hdrs,
+                json={"moderation_status": "approved"},
+            ).status_code,
+            200,
+        )
+
+        # 10. no_show_rate excludes upcoming events
+        cat_ns = self._create_temp_category()
+        self.db.commit()
+        ev_up = self._create_temp_event(status_val="upcoming", start_offset_hours=72)
+        ev_up.category_id = cat_ns.id
+        self.db.add(EventRegistration(event_id=ev_up.id, user_id=self.student_user.id, status="registered"))
+        self.db.commit()
+        r_ns = self.client.get(f"/api/btc/reports/analytics?category_id={cat_ns.id}", headers=btc_hdrs)
+        self.assertEqual(r_ns.status_code, 200, r_ns.text)
+        self.assertEqual(r_ns.json()["overview"]["total_registrations"], 1)
+        self.assertEqual(r_ns.json()["overview"]["no_show_rate"], 0.0)
+
+        # 11. midcheck_enabled cannot be toggled by Admin once event has started
+        ev_mid = self._create_temp_event(status_val="ongoing", start_offset_hours=-1)
+        ev_mid.midcheck_enabled = False
+        self.db.commit()
+        r_mid = self.client.put(
+            f"/api/btc/events/{ev_mid.id}",
+            headers=adm_hdrs,
+            json={"midcheck_enabled": True},
+        )
+        self.assertEqual(r_mid.status_code, 400, r_mid.text)
 
 
 if __name__ == "__main__":

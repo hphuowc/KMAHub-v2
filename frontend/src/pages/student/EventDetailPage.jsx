@@ -83,10 +83,15 @@ export default function EventDetailPage() {
       setErrorMsg('');
     } catch (err) {
       if (isAbortError(err) || reqSeqRef.current !== seqId) return;
-      if (!silent) {
+      if (!silent || err?.status === 404 || err?.status === 403) {
         setEv(null);
         setRegisteredEvents([]);
-        setErrorMsg(err.message || 'Không tìm thấy sự kiện yêu cầu.');
+        setErrorMsg(
+          err.message ||
+            (err?.status === 403
+              ? 'Sự kiện đã bị tạm khóa hoặc bạn không có quyền truy cập.'
+              : 'Sự kiện không tồn tại hoặc đã bị xóa.')
+        );
       }
     } finally {
       if (!silent && reqSeqRef.current === seqId) {
@@ -213,6 +218,8 @@ export default function EventDetailPage() {
           ? {
               ...prev,
               is_registered: true,
+              is_waitlisted: false,
+              waitlist_position: null,
               current_seats: typeof nextSeats === 'number' ? nextSeats : prev.current_seats + 1,
             }
           : prev
@@ -227,7 +234,7 @@ export default function EventDetailPage() {
       refreshNotifications();
     } catch (err) {
       toast.error(err.message || 'Không thể đăng ký sự kiện.');
-      if (err?.status === 400 || err?.status === 409) {
+      if (err?.status === 400 || err?.status === 404 || err?.status === 409) {
         loadDetail({ silent: true });
       }
     } finally {
@@ -265,7 +272,7 @@ export default function EventDetailPage() {
       broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể hủy đăng ký sự kiện.');
-      if (err?.status === 400 || err?.status === 409) {
+      if (err?.status === 400 || err?.status === 404 || err?.status === 409) {
         loadDetail({ silent: true });
       }
     } finally {
@@ -530,7 +537,7 @@ export default function EventDetailPage() {
                     </>
                   )}{' '}
                   bằng{' '}
-                  <strong>{isKiosk ? 'Kiosk QR + GPS khuôn viên + Khuôn mặt' : 'GPS + Khuôn mặt'}</strong> để
+                  <strong>{isKiosk ? 'QR hội trường + GPS + Khuôn mặt' : 'GPS + Khuôn mặt'}</strong> để
                   được cộng <strong>+{ev.drl_points ?? 0} ĐRL</strong>.
                 </p>
                 {hasActiveManualPhase && activePhaseText && (
@@ -609,7 +616,7 @@ export default function EventDetailPage() {
                       Đang trong danh sách chờ{waitlistPos ? ` (vị trí #${waitlistPos})` : ''}
                     </div>
                     <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)', lineHeight: 1.5 }}>
-                      Hệ thống sẽ tự động đôn bạn sang danh sách chính thức theo thứ tự hàng chờ khi có sinh viên hủy đăng ký hoặc BTC mở thêm chỗ.
+                      Bạn sẽ được tự động đôn lên khi có chỗ trống.
                     </div>
                     <button
                       type="button"

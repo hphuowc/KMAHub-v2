@@ -22,6 +22,7 @@ from ...models.models import (
     EventRegistration,
     MakeupRequest,
     Notification,
+    SystemConfig,
     User,
 )
 from ...schemas.schemas import (
@@ -57,6 +58,7 @@ from .common import (
     _enforce_banner_upload_rate_limit,
     _lock_owned_event_for_update,
     _owned_events_query,
+    _reload_and_verify_btc_actor,
     _validate_event_invariants,
 )
 
@@ -107,14 +109,19 @@ def get_btc_dashboard(
         for e in serialized
         if e.moderation_status != "locked" and e.status != "cancelled"
     )
+    active_event_ids = [
+        e.id
+        for e in serialized
+        if e.moderation_status != "locked" and e.status != "cancelled"
+    ]
     pending_makeups = (
         db.query(MakeupRequest)
         .filter(
-            MakeupRequest.event_id.in_(event_ids) if event_ids else False,
+            MakeupRequest.event_id.in_(active_event_ids),
             MakeupRequest.status == "PENDING_REVIEW",
         )
         .count()
-        if event_ids
+        if active_event_ids
         else 0
     )
 
@@ -317,7 +324,21 @@ def duplicate_event(
         end_dt=new_end,
         deadline_dt=new_deadline,
         drl_points=ev.drl_points,
+        is_create=True,
+        midcheck_enabled=bool(ev.midcheck_enabled),
     )
+
+    copy_banner_url = ev.banner_url
+    if copy_banner_url and current_user.role != "admin":
+        home_banner_row = (
+            db.query(SystemConfig.config_value)
+            .filter(SystemConfig.config_key == "home_banner_url")
+            .first()
+        )
+        home_banner_url = (home_banner_row[0] or "").strip() if home_banner_row else ""
+        if home_banner_url and copy_banner_url.strip() == home_banner_url:
+            copy_banner_url = None
+    _assert_banner_ownership(db, copy_banner_url, current_user)
 
     new_event_id = f"kma_{int(time.time())}_{uuid.uuid4().hex[:6]}"
     while db.query(Event.id).filter(Event.id == new_event_id).first() is not None:
@@ -328,8 +349,8 @@ def duplicate_event(
         id=new_event_id,
         title=new_title,
         category_id=ev.category_id,
-        organizer_id=ev.organizer_id or current_user.id,
-        organizer_name=ev.organizer_name or current_user.full_name,
+        organizer_id=current_user.id,
+        organizer_name=current_user.full_name,
         target_audience=ev.target_audience,
         location_id=ev.location_id,
         location_name=ev.location_name,
@@ -343,7 +364,7 @@ def duplicate_event(
         max_seats=ev.max_seats,
         current_seats=0,
         description=ev.description,
-        banner_url=ev.banner_url,
+        banner_url=copy_banner_url,
         status="upcoming",
         moderation_status="approved",
         registration_open=True,
@@ -434,6 +455,26 @@ def update_event(
     # Acquire live seat count with shared lock BEFORE Attendance/MakeupRequest FOR UPDATE
     # to strictly uphold global lock order: Event -> EventRegistration -> Attendance -> MakeupRequest
     live_seats = count_active_registrations(db, ev.id, for_update=True)
+
+    # Protect historical DRL integrity for BOTH BTC & Admin: never toggle midcheck_enabled
+    # once an event has started/ended or already recorded any attendance rows.
+    if (
+        "midcheck_enabled" in update_data
+        and bool(update_data["midcheck_enabled"]) != bool(ev.midcheck_enabled)
+    ):
+        has_att_rows = (
+            db.query(Attendance.id).filter(Attendance.event_id == ev.id).with_for_update().first()
+            is not None
+        )
+        if (
+            eff_status in ("ongoing", "ended", "cancelled")
+            or (ev.start_time is not None and now >= ev.start_time)
+            or has_att_rows
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không thể bật hoặc tắt điểm danh giữa giờ sau khi sự kiện đã bắt đầu, kết thúc hoặc đã phát sinh dữ liệu điểm danh.",
+            )
 
     # SEC-M04 & AC-09: Block modifying core event/attendance/DRL parameters when ended/cancelled,
     # when activity exists (locking reads under FOR UPDATE), or inside the live check-in/ongoing window.
@@ -547,6 +588,7 @@ def update_event(
     old_banner_url = ev.banner_url
     old_start_time = ev.start_time
     old_end_time = ev.end_time
+    old_deadline = ev.registration_deadline
     for field, val in update_data.items():
         setattr(ev, field, val)
 
@@ -561,17 +603,24 @@ def update_event(
         ev.registration_open = False
         ev.manual_phase = None
         ev.manual_phase_expires_at = None
-        registered_user_ids = [
+        affected_user_ids = [
             row[0]
             for row in db.query(EventRegistration.user_id)
             .filter(
                 EventRegistration.event_id == ev.id,
-                EventRegistration.status == "registered",
+                EventRegistration.status.in_(["registered", "waitlisted"]),
             )
             .distinct()
             .all()
         ]
-        for stu_uid in registered_user_ids:
+        db.query(EventRegistration).filter(
+            EventRegistration.event_id == ev.id,
+            EventRegistration.status == "waitlisted",
+        ).update(
+            {EventRegistration.status: "cancelled", EventRegistration.waitlisted_at: None},
+            synchronize_session=False,
+        )
+        for stu_uid in affected_user_ids:
             pending_notifs.append(
                 {
                     "user_id": stu_uid,
@@ -580,7 +629,7 @@ def update_event(
                     "title": "Sự kiện đã bị hủy",
                     "content": f"Sự kiện \"{ev.title}\" đã bị hủy bởi Ban Tổ Chức.",
                     "type": "danger",
-                    "link": f"/student/events/{ev.id}",
+                    "link": "/student/my-events",
                     "created_at": now,
                 }
             )
@@ -620,6 +669,15 @@ def update_event(
                 )
             )
 
+    ev_id = ev.id
+    new_max_seats = int(ev.max_seats or 0)
+    new_reg_open = bool(ev.registration_open)
+    new_start_time = ev.start_time
+    new_deadline = ev.registration_deadline
+    new_banner_url = ev.banner_url
+    new_mod_status = ev.moderation_status
+    new_eff_status = compute_effective_status(ev, vn_now())
+
     record_audit_log(
         db,
         current_user,
@@ -637,10 +695,21 @@ def update_event(
             detail="Dữ liệu cập nhật sự kiện bị xung đột ràng buộc. Vui lòng thử lại.",
         )
     flush_post_commit_notifications(db, pending_notifs)
-    if int(ev.max_seats or 0) > old_max_seats or (bool(ev.registration_open) and not was_reg_open):
-        promote_waitlist_for_events(db, [ev.id])
+    should_promote_waitlist = (
+        new_reg_open
+        and new_mod_status != "locked"
+        and new_eff_status == "upcoming"
+        and (
+            new_max_seats > old_max_seats
+            or (not was_reg_open)
+            or (new_start_time != old_start_time)
+            or (new_deadline != old_deadline)
+        )
+    )
+    if should_promote_waitlist:
+        promote_waitlist_for_events(db, [ev_id])
     db.refresh(ev)
-    if "banner_url" in update_data and old_banner_url and old_banner_url != ev.banner_url:
+    if "banner_url" in update_data and old_banner_url and old_banner_url != new_banner_url:
         safe_delete_event_banner(db, old_banner_url)
     return serialize_event(db, ev)
 
@@ -651,9 +720,12 @@ def toggle_event_registration(
     current_user: User = Depends(require_role(["btc", "admin"])),
     db: Session = Depends(get_db),
 ):
-    """Toggles `registration_open` flag for an event in MySQL (blocks ended/cancelled/past-deadline)."""
-    ev = _assert_event_access(db, event_id, current_user)
-    _assert_event_mutable(ev, current_user)
+    """Toggles `registration_open` flag for an event in MySQL (TOCTOU FOR UPDATE hardened)."""
+    actor_id = current_user.id
+    db.rollback()
+    actor = _reload_and_verify_btc_actor(db, actor_id)
+    ev = _lock_owned_event_for_update(db, event_id, actor)
+    _assert_event_mutable(ev, actor)
     now = vn_now()
     eff_status = compute_effective_status(ev, now)
     if eff_status in ("ended", "cancelled"):
@@ -672,21 +744,24 @@ def toggle_event_registration(
             detail="Đã quá hạn đăng ký sự kiện, không thể mở lại đăng ký.",
         )
     ev.registration_open = not bool(ev.registration_open)
-    state_text = "mở lại" if ev.registration_open else "đóng"
+    new_reg_open = bool(ev.registration_open)
+    ev_id = ev.id
+    ev_title = ev.title
+    state_text = "mở lại" if new_reg_open else "đóng"
     record_audit_log(
         db,
-        current_user,
-        action="Mở lại đăng ký sự kiện" if ev.registration_open else "Đóng đăng ký sự kiện",
-        target=ev.title,
-        detail=f"Trạng thái đăng ký hiện tại: {'Đang mở' if ev.registration_open else 'Đã đóng'}.",
-        event_id=ev.id,
+        actor,
+        action="Mở lại đăng ký sự kiện" if new_reg_open else "Đóng đăng ký sự kiện",
+        target=ev_title,
+        detail=f"Trạng thái đăng ký hiện tại: {'Đang mở' if new_reg_open else 'Đã đóng'}.",
+        event_id=ev_id,
     )
     db.commit()
-    if ev.registration_open:
-        promote_waitlist_for_events(db, [ev.id])
+    if new_reg_open:
+        promote_waitlist_for_events(db, [ev_id])
     return MessageResponse(
-        message=f"Đã {state_text} đăng ký cho '{ev.title}'.",
-        data={"registration_open": bool(ev.registration_open)},
+        message=f"Đã {state_text} đăng ký cho '{ev_title}'.",
+        data={"registration_open": new_reg_open},
     )
 
 
@@ -818,6 +893,8 @@ def bulk_action_btc_events(
         )
     db.commit()
     flush_post_commit_notifications(db, bulk_pending_notifs)
+    if payload.action == "open_reg" and succeeded_ids:
+        promote_waitlist_for_events(db, succeeded_ids)
 
     for b_url in banners_to_cleanup:
         safe_delete_event_banner(db, b_url)

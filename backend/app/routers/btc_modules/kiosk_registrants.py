@@ -17,7 +17,13 @@ from ...core.database import get_db
 from ...core.dependencies import require_role
 from ...core.time_utils import vn_now
 from ...models.models import Attendance, Event, EventRegistration, MakeupRequest, Notification, User
-from ...schemas.schemas import KioskTokenResponse, MessageResponse, PhaseControlRequest, WaitlistEntryResponse
+from ...schemas.schemas import (
+    BtcEventNotifyRequest,
+    KioskTokenResponse,
+    MessageResponse,
+    PhaseControlRequest,
+    WaitlistEntryResponse,
+)
 from ...services.event_helpers import (
     compute_effective_status,
     count_active_registrations,
@@ -36,10 +42,13 @@ from ...services.kiosk_qr import (
 from ...services.system_config_service import escape_like, get_runtime_config, record_audit_log
 from ...services.time_engine import evaluate_attendance_window
 from .common import (
+    _EVENT_NOTIFY_LIMITER,
     _assert_event_access,
     _assert_event_mutable,
     _assert_kiosk_phase_window,
     _enforce_excel_export_rate_limit,
+    _lock_owned_event_for_update,
+    _reload_and_verify_btc_actor,
     phase_label_vn,
 )
 
@@ -62,7 +71,7 @@ def get_event_kiosk_token(
     plus live hall check-in/midcheck/check-out/pending statistics computed via SQL GROUP BY.
     """
     ev = _assert_event_access(db, event_id, current_user)
-    _assert_event_mutable(ev, current_user)
+    _assert_event_mutable(ev, current_user, block_locked_for_all=True)
 
     now = vn_now()
     cfg = get_runtime_config(db)
@@ -149,33 +158,37 @@ def control_event_phase(
     db: Session = Depends(get_db),
 ):
     """
-    BTC 1-Click Flexible Phase Control (ATT-DEC-04):
+    BTC 1-Click Flexible Phase Control (ATT-DEC-04, TOCTOU FOR UPDATE hardened):
     Opens CHECKIN, MIDCHECK (e.g. 3 min), or CHECKOUT (e.g. 5–15 min) immediately on demand,
     or closes an active manual phase early.
     """
-    ev = _assert_event_access(db, event_id, current_user)
-    _assert_event_mutable(ev, current_user)
+    actor_id = current_user.id
+    db.rollback()
+    actor = _reload_and_verify_btc_actor(db, actor_id)
+    ev = _lock_owned_event_for_update(db, event_id, actor)
+    _assert_event_mutable(ev, actor, block_locked_for_all=True)
     now = vn_now()
 
     if payload.action == "close":
         ev.manual_phase = None
         ev.manual_phase_expires_at = None
+        ev_title = ev.title
         record_audit_log(
             db,
-            current_user,
+            actor,
             action="Đóng phiên điểm danh thủ công",
-            target=ev.title,
+            target=ev_title,
             detail="BTC đã đóng phiên điểm danh kích hoạt thủ công.",
             event_id=ev.id,
         )
         db.commit()
         return MessageResponse(
-            message=f"Đã đóng phiên điểm danh thủ công cho '{ev.title}'.",
+            message=f"Đã đóng phiên điểm danh thủ công cho '{ev_title}'.",
             data={"manual_phase": None, "manual_phase_expires_at": None},
         )
 
     cfg = get_runtime_config(db)
-    _, checkout_close = _assert_kiosk_phase_window(ev, current_user, cfg, now)
+    _, checkout_close = _assert_kiosk_phase_window(ev, actor, cfg, now)
 
     if not payload.phase:
         raise HTTPException(
@@ -190,26 +203,29 @@ def control_event_phase(
         )
 
     requested_expires_at = now + timedelta(minutes=int(payload.duration_minutes))
-    expires_at = min(requested_expires_at, checkout_close) if current_user.role == "btc" else requested_expires_at
+    expires_at = min(requested_expires_at, checkout_close) if actor.role == "btc" else requested_expires_at
     actual_minutes = max(1, int(round((expires_at - now).total_seconds() / 60)))
     ev.manual_phase = payload.phase
     ev.manual_phase_expires_at = expires_at
+    ev_title = ev.title
+    manual_phase_val = ev.manual_phase
+    manual_exp_iso = expires_at.isoformat()
 
     phase_vn = phase_label_vn(payload.phase)
     record_audit_log(
         db,
-        current_user,
+        actor,
         action=f"Mở nhanh phiên {phase_vn}",
-        target=ev.title,
+        target=ev_title,
         detail=f"Mở phiên {payload.phase} trong {actual_minutes} phút (đến {expires_at.strftime('%H:%M:%S')}).",
         event_id=ev.id,
     )
     db.commit()
     return MessageResponse(
-        message=f"Đã mở phiên {phase_vn} cho '{ev.title}' trong {actual_minutes} phút.",
+        message=f"Đã mở phiên {phase_vn} cho '{ev_title}' trong {actual_minutes} phút.",
         data={
-            "manual_phase": ev.manual_phase,
-            "manual_phase_expires_at": ev.manual_phase_expires_at.isoformat(),
+            "manual_phase": manual_phase_val,
+            "manual_phase_expires_at": manual_exp_iso,
             "duration_minutes": actual_minutes,
         },
     )
@@ -421,6 +437,28 @@ def get_event_waitlist(
         .order_by(EventRegistration.waitlisted_at.asc(), EventRegistration.id.asc())
         .all()
     )
+    waitlisted_uids = [r.user_id for r in rows if r.user is not None]
+    conflict_title_by_uid: Dict[str, str] = {}
+    if waitlisted_uids and ev.start_time is not None and ev.end_time is not None:
+        conflict_rows = (
+            db.query(EventRegistration.user_id, Event.title)
+            .join(Event, Event.id == EventRegistration.event_id)
+            .filter(
+                EventRegistration.user_id.in_(waitlisted_uids),
+                EventRegistration.status == "registered",
+                Event.id != ev.id,
+                Event.status != "cancelled",
+                Event.moderation_status != "locked",
+                Event.start_time < ev.end_time,
+                Event.end_time > ev.start_time,
+            )
+            .order_by(Event.start_time.asc(), Event.id.asc())
+            .all()
+        )
+        for stu_uid, other_title in conflict_rows:
+            if stu_uid not in conflict_title_by_uid:
+                conflict_title_by_uid[stu_uid] = other_title
+
     q_norm = (search or "").strip().lower()
     results: List[WaitlistEntryResponse] = []
     for idx, reg in enumerate(rows, start=1):
@@ -433,7 +471,7 @@ def get_event_waitlist(
             ).lower()
             if q_norm not in haystack:
                 continue
-        conflict_ev = find_overlapping_registered_event(db, u.id, ev)
+        conflict_title = conflict_title_by_uid.get(u.id)
         results.append(
             WaitlistEntryResponse(
                 registration_id=reg.id,
@@ -444,8 +482,8 @@ def get_event_waitlist(
                 class_name=u.class_name or "—",
                 faculty=u.faculty or "",
                 waitlisted_at=reg.waitlisted_at or reg.registered_at,
-                has_conflict=conflict_ev is not None,
-                conflict_event_title=conflict_ev.title if conflict_ev is not None else None,
+                has_conflict=conflict_title is not None,
+                conflict_event_title=conflict_title,
             )
         )
     return results
@@ -479,7 +517,7 @@ def promote_waitlist_student_manual(
     ev = db.query(Event).filter(Event.id == event_id).populate_existing().with_for_update().first()
     if not ev:
         raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
-    _assert_event_mutable(ev, actor)
+    _assert_event_mutable(ev, actor, block_locked_for_all=True)
 
     now = vn_now()
     eff_status = compute_effective_status(ev, now)
@@ -523,6 +561,7 @@ def promote_waitlist_student_manual(
     db.flush()
     live_seats = sync_event_seats(db, ev, for_update=True)
     stu_label = f"{target_user.student_code or target_user.username} — {target_user.full_name}"
+    target_full_name = target_user.full_name
     ev_title = ev.title
     ev_loc = ev.location_name
     record_audit_log(
@@ -551,7 +590,7 @@ def promote_waitlist_student_manual(
         ],
     )
     return MessageResponse(
-        message=f"Đã đôn sinh viên {target_user.full_name} vào danh sách chính thức.",
+        message=f"Đã đôn sinh viên {target_full_name} vào danh sách chính thức.",
         data={"current_seats": live_seats},
     )
 
@@ -563,9 +602,12 @@ def remove_waitlist_student_manual(
     current_user: User = Depends(require_role(["btc", "admin"])),
     db: Session = Depends(get_db),
 ):
-    """Removes a student from an event's waitlist."""
-    ev = _assert_event_access(db, event_id, current_user)
-    _assert_event_mutable(ev, current_user)
+    """Removes a student from an event's waitlist (TOCTOU FOR UPDATE hardened)."""
+    actor_id = current_user.id
+    db.rollback()
+    actor = _reload_and_verify_btc_actor(db, actor_id)
+    ev = _lock_owned_event_for_update(db, event_id, actor)
+    _assert_event_mutable(ev, actor, block_locked_for_all=True)
 
     reg = (
         db.query(EventRegistration)
@@ -574,6 +616,7 @@ def remove_waitlist_student_manual(
             EventRegistration.user_id == user_id,
             EventRegistration.status == "waitlisted",
         )
+        .populate_existing()
         .with_for_update()
         .first()
     )
@@ -581,15 +624,17 @@ def remove_waitlist_student_manual(
         raise HTTPException(status_code=404, detail="Sinh viên không nằm trong danh sách chờ.")
 
     u = db.query(User).filter(User.id == user_id).first()
+    stu_name = u.full_name if u else user_id
     stu_label = f"{(u.student_code or u.username)} — {u.full_name}" if u else user_id
+    ev_title = ev.title
     now = vn_now()
     reg.status = "cancelled"
     reg.waitlisted_at = None
     record_audit_log(
         db,
-        current_user,
+        actor,
         action="Gỡ sinh viên khỏi danh sách chờ",
-        target=f"{stu_label} | {ev.title}",
+        target=f"{stu_label} | {ev_title}",
         detail=f"Mã SK: {ev.id}",
         event_id=ev.id,
     )
@@ -602,11 +647,98 @@ def remove_waitlist_student_manual(
                 "event_id": event_id,
                 "target_role": "student",
                 "title": "Cập nhật danh sách chờ sự kiện",
-                "content": f"Ban Tổ Chức đã gỡ tên bạn khỏi danh sách chờ sự kiện \"{ev.title}\".",
+                "content": f"Ban Tổ Chức đã gỡ tên bạn khỏi danh sách chờ sự kiện \"{ev_title}\".",
                 "type": "warning",
                 "link": f"/student/events/{event_id}",
                 "created_at": now,
             }
         ],
     )
-    return MessageResponse(message=f"Đã gỡ {u.full_name if u else user_id} khỏi danh sách chờ.")
+    return MessageResponse(message=f"Đã gỡ {stu_name} khỏi danh sách chờ.")
+
+
+@router.post("/events/{event_id}/notify", response_model=MessageResponse)
+def notify_event_students(
+    event_id: str,
+    payload: BtcEventNotifyRequest,
+    current_user: User = Depends(require_role(["btc", "admin"])),
+    db: Session = Depends(get_db),
+):
+    """Sends a targeted notification from BTC/Admin to registered and/or waitlisted students of an event."""
+    limiter_key = (current_user.id, event_id)
+    _EVENT_NOTIFY_LIMITER.consume(
+        limiter_key,
+        "Bạn gửi thông báo sự kiện quá nhiều lần liên tiếp (tối đa 10 lần / 15 phút). Vui lòng thử lại sau.",
+    )
+
+    actor_id = current_user.id
+    db.rollback()
+    actor = _reload_and_verify_btc_actor(db, actor_id)
+    ev = _lock_owned_event_for_update(db, event_id, actor)
+    _assert_event_mutable(ev, actor, block_locked_for_all=True)
+
+    target_statuses = (
+        ["registered"]
+        if payload.target == "registered"
+        else (["waitlisted"] if payload.target == "waitlisted" else ["registered", "waitlisted"])
+    )
+    recipient_ids = [
+        r[0]
+        for r in db.query(EventRegistration.user_id)
+        .join(User, User.id == EventRegistration.user_id)
+        .filter(
+            EventRegistration.event_id == ev.id,
+            EventRegistration.status.in_(target_statuses),
+            User.is_active == True,  # noqa: E712
+            User.role == "student",
+        )
+        .distinct()
+        .all()
+    ]
+    if not recipient_ids:
+        _EVENT_NOTIFY_LIMITER.refund_one(limiter_key)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Hiện chưa có sinh viên nào trong danh sách đã chọn để gửi thông báo.",
+        )
+
+    now = vn_now()
+    clean_title = payload.title.strip()
+    clean_content = payload.content.strip()
+    ev_id = ev.id
+    ev_title = ev.title
+    target_label = {
+        "registered": "SV đã đăng ký",
+        "waitlisted": "SV danh sách chờ",
+        "all": "Tất cả SV đăng ký & chờ",
+    }[payload.target]
+
+    record_audit_log(
+        db,
+        actor,
+        action="Gửi thông báo sự kiện đến sinh viên",
+        target=ev_title,
+        detail=f"Đối tượng: {target_label} | Số SV: {len(recipient_ids)} | Tiêu đề: {clean_title}",
+        event_id=ev_id,
+    )
+    db.commit()
+
+    notif_payloads = [
+        {
+            "user_id": uid,
+            "event_id": ev_id,
+            "target_role": "student",
+            "title": clean_title,
+            "content": clean_content,
+            "type": "info",
+            "link": f"/student/events/{ev_id}",
+            "created_at": now,
+        }
+        for uid in recipient_ids
+    ]
+    flush_post_commit_notifications(db, notif_payloads)
+
+    return MessageResponse(
+        message=f"Đã gửi thông báo đến {len(recipient_ids)} sinh viên của sự kiện '{ev_title}'.",
+        data={"sent_count": len(recipient_ids)},
+    )

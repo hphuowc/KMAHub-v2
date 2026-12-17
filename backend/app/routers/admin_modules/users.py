@@ -34,6 +34,7 @@ from ...models.models import (
 )
 from ...schemas.schemas import (
     AdminUsersBulkActionRequest,
+    AdminUsersExportRequest,
     BulkActionResponse,
     BulkActionSkippedItem,
     BulkUserImportResponse,
@@ -50,7 +51,9 @@ from ...services.event_helpers import (
     serialize_user,
     sync_event_seats,
 )
+from ...services.excel_report_service import build_users_handover_workbook, sanitize_excel_cell
 from ...services.face_ai import invalidate_embedding_cache
+from ...services.rate_limiter import SlidingWindowLimiter
 from ...services.system_config_service import escape_like, record_audit_log
 from ...services.uploads import delete_uploaded_file
 from .common import (
@@ -63,10 +66,20 @@ from .common import (
     MAX_XLSX_UNCOMPRESSED_BYTES,
     clear_user_reviewer_refs,
     collect_user_files_for_cleanup,
+    generate_safe_temp_password,
     resolve_default_password,
 )
 
 router = APIRouter()
+
+_USER_EXPORT_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=15, max_keys=2000)
+_LAST_ADMIN_ERROR = "Không thể khóa/xóa/hạ quyền Quản trị viên hoạt động cuối cùng của hệ thống."
+_LAST_BTC_ERROR = "Không thể khóa, xóa hoặc chuyển vai trò tài khoản Ban Tổ Chức hoạt động cuối cùng của hệ thống."
+_ROLE_LABELS_VN = {
+    "student": "Sinh viên",
+    "btc": "Ban Tổ Chức",
+    "admin": "Quản trị viên",
+}
 
 
 @router.get("/users", response_model=List[UserResponse])
@@ -127,13 +140,14 @@ def create_user(
     if db.query(User.id).filter(or_(*dup_conditions)).first():
         raise HTTPException(status_code=409, detail="Tên đăng nhập, Mã sinh viên hoặc Email đã tồn tại.")
 
-    generated_staff_pw: Optional[str] = None
+    generated_temp_pw: Optional[str] = None
     if payload.password is not None:
         effective_password = payload.password
     else:
         effective_password = resolve_default_password(payload.role, student_code_upper, username_lower)
-        if payload.role in ("admin", "btc"):
-            generated_staff_pw = effective_password
+        expected_stu_code = (student_code_upper or username_lower).upper()
+        if payload.role in ("admin", "btc") or effective_password != expected_stu_code:
+            generated_temp_pw = effective_password
 
     is_student_role = payload.role == "student"
     effective_student_code = student_code_upper if is_student_role else None
@@ -174,8 +188,8 @@ def create_user(
         )
     db.refresh(user)
     res = serialize_user(user)
-    if generated_staff_pw is not None:
-        res.temp_password = generated_staff_pw
+    if generated_temp_pw is not None:
+        res.temp_password = generated_temp_pw
         response.headers["Cache-Control"] = "no-store"
     return res
 
@@ -290,18 +304,20 @@ def _assert_locked_admin_actor(actor: Optional[User]) -> User:
     return actor
 
 
-def _lock_active_admins_or_fail(
+def _lock_active_privileged_roles_or_fail(
     db: Session,
     target_user_ids: Iterable[str],
     *,
     actor_id: Optional[str] = None,
+    enforce_admin_loss_for: Optional[Set[str]] = None,
+    enforce_btc_loss_for: Optional[Set[str]] = None,
     enforce_remaining_for: Optional[Set[str]] = None,
-) -> Tuple[Dict[str, User], Set[str], Optional[User]]:
+) -> Tuple[Dict[str, User], Set[str], Set[str], Optional[User]]:
     """
     Acquires a single deterministic `ORDER BY User.id FOR UPDATE` lock (with `.populate_existing()`
-    to bypass stale identity-map rows) covering target users, the acting admin, and all active admins.
-    Re-verifies the acting admin is still active + admin, and if `enforce_remaining_for` is provided,
-    raises HTTP 400 when removing/locking/demoting those IDs would leave zero active admins.
+    to bypass stale identity-map rows) covering target users, the acting admin, and all active
+    Admin & BTC accounts. Re-verifies the acting admin is still active + admin, and enforces both
+    the active Admin floor (>= 1) and active BTC floor (>= 1) when loss sets are specified.
     """
     target_set = {uid for uid in target_user_ids if uid}
     query_ids = sorted(target_set | ({actor_id} if actor_id else set()))
@@ -310,7 +326,7 @@ def _lock_active_admins_or_fail(
         .filter(
             or_(
                 User.id.in_(query_ids),
-                and_(User.role == "admin", User.is_active == True),  # noqa: E712
+                and_(User.role.in_(["admin", "btc"]), User.is_active == True),  # noqa: E712
             )
         )
         .order_by(User.id)
@@ -326,15 +342,24 @@ def _lock_active_admins_or_fail(
     active_admin_ids = {
         u.id for u in locked_users if u.role == "admin" and bool(u.is_active)
     }
+    active_btc_ids = {
+        u.id for u in locked_users if u.role == "btc" and bool(u.is_active)
+    }
     users_map = {uid: locked_by_id[uid] for uid in target_set if uid in locked_by_id}
-    if enforce_remaining_for:
-        losing_admins = active_admin_ids & set(enforce_remaining_for)
+
+    admin_check_ids = set(enforce_admin_loss_for or ()) | set(enforce_remaining_for or ())
+    if admin_check_ids:
+        losing_admins = active_admin_ids & admin_check_ids
         if losing_admins and len(active_admin_ids - losing_admins) < 1:
-            raise HTTPException(
-                status_code=400,
-                detail="Không thể khóa/xóa/hạ quyền Quản trị viên hoạt động cuối cùng của hệ thống.",
-            )
-    return users_map, active_admin_ids, locked_actor
+            raise HTTPException(status_code=400, detail=_LAST_ADMIN_ERROR)
+
+    btc_check_ids = set(enforce_btc_loss_for or ()) | set(enforce_remaining_for or ())
+    if btc_check_ids:
+        losing_btcs = active_btc_ids & btc_check_ids
+        if losing_btcs and len(active_btc_ids - losing_btcs) < 1:
+            raise HTTPException(status_code=400, detail=_LAST_BTC_ERROR)
+
+    return users_map, active_admin_ids, active_btc_ids, locked_actor
 
 
 def _lock_affected_events(db: Session, event_ids: Iterable[str]) -> List[Event]:
@@ -455,12 +480,359 @@ def _parse_user_rows_from_file(filename: str, raw_bytes: bytes) -> List[tuple]:
                 text_data = raw_bytes.decode("cp1258", errors="replace")
             except Exception:
                 text_data = raw_bytes.decode("latin-1", errors="replace")
-        return _collect_parsed_rows(csv.reader(io.StringIO(text_data)), "CSV")
+        if "\x00" in text_data:
+            raise HTTPException(
+                status_code=400,
+                detail="Tệp CSV chứa ký tự NUL (\\x00) không hợp lệ. Vui lòng kiểm tra lại định dạng tệp.",
+            )
+        try:
+            return _collect_parsed_rows(csv.reader(io.StringIO(text_data)), "CSV")
+        except (csv.Error, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="Tệp CSV không đúng định dạng hoặc chứa ký tự không hợp lệ (VD: byte NUL).",
+            ) from exc
     else:
         raise HTTPException(
             status_code=400,
             detail="Chỉ hỗ trợ file Excel (.xlsx) hoặc CSV (.csv). Nếu đang dùng .xls cũ, hãy lưu lại thành .xlsx trong Excel.",
         )
+
+
+def _apply_users_export_filters(query, payload: AdminUsersExportRequest):
+    """Applies Admin account export filters and deterministic ordering."""
+    if payload.role and payload.role.strip() and payload.role.strip().lower() != "all":
+        query = query.filter(User.role == payload.role.strip().lower())
+    if payload.cohort and payload.cohort.strip() and payload.cohort.strip().lower() != "all":
+        cohort_val = payload.cohort.strip()
+        cohort_prefix = f"{escape_like(cohort_val)}%"
+        query = query.filter(
+            or_(
+                User.cohort == cohort_val,
+                and_(
+                    or_(User.cohort.is_(None), User.cohort == ""),
+                    User.student_code.ilike(cohort_prefix, escape="\\"),
+                ),
+            )
+        )
+    if payload.class_name and payload.class_name.strip() and payload.class_name.strip().lower() != "all":
+        query = query.filter(User.class_name == payload.class_name.strip())
+    if payload.faculty and payload.faculty.strip() and payload.faculty.strip().lower() != "all":
+        query = query.filter(User.faculty == payload.faculty.strip())
+    if payload.is_active is not None:
+        query = query.filter(User.is_active == bool(payload.is_active))
+    if payload.has_face is True:
+        query = query.filter(
+            User.id.in_(db_sub := query.session.query(StudentFaceProfile.user_id))
+        )
+        _ = db_sub
+    elif payload.has_face is False:
+        query = query.filter(
+            ~User.id.in_(query.session.query(StudentFaceProfile.user_id))
+        )
+    if payload.search and payload.search.strip():
+        s = f"%{escape_like(payload.search.strip())}%"
+        query = query.filter(
+            or_(
+                User.username.ilike(s, escape="\\"),
+                User.full_name.ilike(s, escape="\\"),
+                User.email.ilike(s, escape="\\"),
+                User.student_code.ilike(s, escape="\\"),
+                User.class_name.ilike(s, escape="\\"),
+            )
+        )
+    sort_key = (payload.sort_by or "default").strip().lower()
+    if sort_key == "name_asc":
+        query = query.order_by(User.full_name.asc(), User.id.asc())
+    elif sort_key == "name_desc":
+        query = query.order_by(User.full_name.desc(), User.id.asc())
+    elif sort_key == "code_asc":
+        query = query.order_by(User.student_code.asc(), User.username.asc(), User.id.asc())
+    elif sort_key == "code_desc":
+        query = query.order_by(User.student_code.desc(), User.username.desc(), User.id.asc())
+    elif sort_key == "role":
+        query = query.order_by(User.role.asc(), User.full_name.asc(), User.id.asc())
+    elif sort_key == "created_at_asc":
+        query = query.order_by(User.created_at.asc(), User.id.asc())
+    else:
+        query = query.order_by(User.created_at.desc(), User.id.asc())
+    return query
+
+
+def _sort_exported_users(users: List[User], sort_by: Optional[str]) -> List[User]:
+    sort_key = (sort_by or "default").strip().lower()
+    if sort_key == "name_asc":
+        return sorted(users, key=lambda u: ((u.full_name or "").lower(), u.id))
+    if sort_key == "name_desc":
+        return sorted(users, key=lambda u: ((u.full_name or "").lower(), u.id), reverse=True)
+    if sort_key == "code_asc":
+        return sorted(users, key=lambda u: ((u.student_code or u.username or "").lower(), u.id))
+    if sort_key == "code_desc":
+        return sorted(users, key=lambda u: ((u.student_code or u.username or "").lower(), u.id), reverse=True)
+    if sort_key == "role":
+        return sorted(users, key=lambda u: (u.role or "", (u.full_name or "").lower(), u.id))
+    if sort_key == "created_at_asc":
+        return sorted(users, key=lambda u: (u.created_at or datetime.min, u.id))
+    return sorted(users, key=lambda u: (u.created_at or datetime.min, u.id), reverse=True)
+
+
+def _build_user_export_row(
+    u: User,
+    *,
+    has_face: bool,
+    temp_password: Optional[str] = None,
+) -> dict:
+    is_student = u.role == "student"
+    return {
+        "account_code": u.student_code or u.username,
+        "full_name": u.full_name or "",
+        "email": u.email or "",
+        "class_name": (u.class_name or "") if is_student else "",
+        "cohort": (u.cohort or "") if is_student else "",
+        "faculty": u.faculty or u.management_scope or "",
+        "role_label": _ROLE_LABELS_VN.get(u.role, u.role),
+        "account_status": "Hoạt động" if bool(u.is_active) else "Đã khóa",
+        "password_status": "Chờ đổi lần đầu" if bool(u.must_change_password) else "Đã thiết lập",
+        "face_status": ("Đã có ảnh" if has_face else "Chưa có ảnh") if is_student else "Không áp dụng",
+        "note": "",
+        "temp_password": temp_password or "",
+    }
+
+
+def _build_users_csv_bytes(rows: List[dict], *, include_temp_password: bool) -> io.BytesIO:
+    last_col_header = "Mật khẩu bàn giao (đổi lần đầu)" if include_temp_password else "Ghi chú"
+    headers = [
+        "STT",
+        "MSSV / Tên đăng nhập",
+        "Họ và tên",
+        "Email học viện",
+        "Lớp",
+        "Khóa",
+        "Khoa / Đơn vị",
+        "Vai trò",
+        "Trạng thái TK",
+        "Trạng thái mật khẩu",
+        "Ảnh khuôn mặt",
+        last_col_header,
+    ]
+    text_buf = io.StringIO()
+    writer = csv.writer(text_buf)
+    writer.writerow([sanitize_excel_cell(h) for h in headers])
+    for idx, item in enumerate(rows, start=1):
+        raw_row = [
+            idx,
+            item["account_code"],
+            item["full_name"],
+            item["email"],
+            item["class_name"],
+            item["cohort"],
+            item["faculty"],
+            item["role_label"],
+            item["account_status"],
+            item["password_status"],
+            item["face_status"],
+            item["temp_password"] if include_temp_password else item["note"],
+        ]
+        writer.writerow([sanitize_excel_cell(v) for v in raw_row])
+    raw_bytes = ("\ufeff" + text_buf.getvalue()).encode("utf-8")
+    return io.BytesIO(raw_bytes)
+
+
+@router.post("/users/export")
+def export_users_admin(
+    payload: AdminUsersExportRequest,
+    current_user: User = Depends(require_role(["admin"])),
+    db: Session = Depends(get_db),
+):
+    """
+    Exports Admin user directory (read-only) OR resets passwords and exports a handover sheet (.xlsx / .csv).
+    Strictly CWE-1236 safe, rate-limited, Cache-Control: no-store, never leaks password_hash/face_encoding/token_version.
+    """
+    _USER_EXPORT_LIMITER.consume(
+        current_user.id,
+        "Bạn xuất danh sách tài khoản quá nhiều lần liên tiếp (tối đa 15 lần / 5 phút). Vui lòng thử lại sau.",
+    )
+
+    is_reset = payload.mode == "reset_handover"
+    if is_reset and not bool(payload.confirm_reset):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Vui lòng xác nhận đặt lại mật khẩu (confirm_reset=true) trước khi xuất phiếu bàn giao.",
+        )
+
+    explicit_ids = [uid.strip() for uid in (payload.user_ids or []) if uid and uid.strip()]
+    explicit_ids_unique = list(dict.fromkeys(explicit_ids))
+    actor_id = current_user.id
+    now_vn = vn_now()
+    export_rows: List[dict] = []
+
+    if is_reset:
+        if explicit_ids_unique:
+            if len(explicit_ids_unique) > 500:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Mỗi lần xuất phiếu bàn giao đặt lại mật khẩu chỉ hỗ trợ tối đa 500 tài khoản.",
+                )
+            candidate_ids = explicit_ids_unique
+        else:
+            id_q = _apply_users_export_filters(db.query(User.id), payload).limit(501)
+            candidate_ids = [r[0] for r in id_q.all()]
+            if len(candidate_ids) > 500:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Mỗi lần xuất phiếu bàn giao đặt lại mật khẩu chỉ hỗ trợ tối đa 500 tài khoản. Vui lòng thu hẹp bộ lọc.",
+                )
+
+        if not candidate_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không tìm thấy tài khoản nào phù hợp để xuất.",
+            )
+
+        # Reset snapshot and acquire deterministic ORDER BY User.id FOR UPDATE covering targets + actor
+        db.rollback()
+        lock_ids = sorted(set(candidate_ids) | {actor_id})
+        locked_users = (
+            db.query(User)
+            .filter(User.id.in_(lock_ids))
+            .order_by(User.id)
+            .populate_existing()
+            .with_for_update()
+            .all()
+        )
+        locked_by_id = {u.id: u for u in locked_users}
+        locked_actor = _assert_locked_admin_actor(locked_by_id.get(actor_id))
+
+        target_users = [locked_by_id[uid] for uid in candidate_ids if uid in locked_by_id]
+        if not target_users:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không tìm thấy tài khoản nào phù hợp để xuất.",
+            )
+        if len(target_users) > 500:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Mỗi lần xuất phiếu bàn giao đặt lại mật khẩu chỉ hỗ trợ tối đa 500 tài khoản.",
+            )
+        if any(u.role == "admin" or u.id == locked_actor.id for u in target_users):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không cho phép đặt lại mật khẩu tài khoản Quản trị viên hoặc tài khoản đang đăng nhập.",
+            )
+
+        target_users = _sort_exported_users(target_users, payload.sort_by)
+        target_ids = [u.id for u in target_users]
+        face_uids = {
+            r[0]
+            for r in db.query(StudentFaceProfile.user_id)
+            .filter(StudentFaceProfile.user_id.in_(target_ids))
+            .all()
+        }
+
+        temp_passwords: List[str] = []
+        for u in target_users:
+            if u.role == "student":
+                pw = resolve_default_password("student", u.student_code, u.username)
+            else:
+                pw = generate_safe_temp_password(12)
+            temp_passwords.append(pw)
+
+        hashed_passwords = _hash_passwords_batch(temp_passwords)
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        for u, pw_plain, pw_hash in zip(target_users, temp_passwords, hashed_passwords):
+            u.password_hash = pw_hash
+            u.must_change_password = True
+            u.token_version = int(u.token_version or 1) + 1
+            export_rows.append(
+                _build_user_export_row(
+                    u,
+                    has_face=(u.id in face_uids),
+                    temp_password=pw_plain,
+                )
+            )
+
+        db.query(RefreshToken).filter(
+            RefreshToken.user_id.in_(target_ids),
+            RefreshToken.revoked_at.is_(None),
+        ).update({RefreshToken.revoked_at: now_utc}, synchronize_session=False)
+
+        record_audit_log(
+            db,
+            locked_actor,
+            action="Đặt lại MK & xuất phiếu bàn giao tài khoản",
+            target=f"{len(target_users)} tài khoản",
+            detail=f"Định dạng: {payload.format.upper()} | Đã ép đổi mật khẩu lần đầu và thu hồi toàn bộ phiên cũ.",
+        )
+        db.commit()
+    else:
+        if explicit_ids_unique:
+            users_q = (
+                db.query(User)
+                .options(joinedload(User.face_profile))
+                .filter(User.id.in_(explicit_ids_unique))
+            )
+            target_users = _sort_exported_users(users_q.all(), payload.sort_by)
+        else:
+            users_q = _apply_users_export_filters(
+                db.query(User).options(joinedload(User.face_profile)),
+                payload,
+            ).limit(5001)
+            target_users = users_q.all()
+            if len(target_users) > 5000:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Danh sách xuất vượt quá giới hạn tối đa 5.000 tài khoản. Vui lòng thu hẹp bộ lọc.",
+                )
+
+        if not target_users:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Không tìm thấy tài khoản nào phù hợp để xuất.",
+            )
+
+        for u in target_users:
+            export_rows.append(
+                _build_user_export_row(
+                    u,
+                    has_face=(u.face_profile is not None),
+                    temp_password=None,
+                )
+            )
+
+        record_audit_log(
+            db,
+            current_user,
+            action="Xuất danh sách tài khoản",
+            target=f"{len(target_users)} tài khoản",
+            detail=f"Chế độ: Danh bạ (chỉ đọc) | Định dạng: {payload.format.upper()}.",
+        )
+        db.commit()
+
+    stamp = now_vn.strftime("%Y%m%d_%H%M%S")
+    prefix = "danh_sach_tai_khoan_ban_giao" if is_reset else "danh_sach_tai_khoan"
+    if payload.format == "csv":
+        buf = _build_users_csv_bytes(export_rows, include_temp_password=is_reset)
+        media_type = "text/csv; charset=utf-8"
+        filename = f"{prefix}_{stamp}.csv"
+    else:
+        title_hint = f"Xuất lúc {now_vn.strftime('%d/%m/%Y %H:%M')} | Tổng {len(export_rows)} tài khoản"
+        buf = build_users_handover_workbook(
+            export_rows,
+            include_temp_password=is_reset,
+            title_hint=title_hint,
+        )
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        filename = f"{prefix}_{stamp}.xlsx"
+
+    return StreamingResponse(
+        buf,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get("/users/import-template")
@@ -686,7 +1058,7 @@ def _execute_bulk_import_users_sync(
                 )
                 continue
 
-            temp_pwd = secrets.token_urlsafe(9)
+            temp_pwd = generate_safe_temp_password(12)
             cohort_val = (
                 student_code_upper[:4]
                 if (student_code_upper and COHORT_PREFIX_RE.match(student_code_upper))
@@ -765,20 +1137,28 @@ def _execute_bulk_import_users_sync(
                     items[spec["item_idx"]].message = "Dữ liệu không tương thích định dạng CSDL."
 
         if created_count > 0:
-            if actor is not None:
-                record_audit_log(
-                    db,
-                    actor,
-                    action="Nhập tài khoản hàng loạt (Excel/CSV)",
-                    target=filename or "bulk_users",
-                    detail=f"Tạo mới: {created_count} | Trùng bỏ qua: {skipped_count} | Lỗi: {error_count} (Tổng {len(parsed_rows)} dòng).",
-                )
+            # Security fix: re-verify acting admin with shared row lock right before committing
+            locked_actor = (
+                db.query(User)
+                .filter(User.id == actor_id)
+                .populate_existing()
+                .with_for_update(read=True)
+                .first()
+            )
+            locked_actor = _assert_locked_admin_actor(locked_actor)
+            record_audit_log(
+                db,
+                locked_actor,
+                action="Nhập tài khoản hàng loạt (Excel/CSV)",
+                target=filename or "bulk_users",
+                detail=f"Tạo mới: {created_count} | Trùng bỏ qua: {skipped_count} | Lỗi: {error_count} (Tổng {len(parsed_rows)} dòng).",
+            )
             db.commit()
         else:
             db.rollback()
 
         # Prioritize error & skipped rows first so large imports never hide failures beyond items[:200]
-        status_rank = {"error": 0, "skipped": 1, "created": 2}
+        status_rank = {"error": 0, "skipped_duplicate": 1, "created": 2}
         sorted_items = sorted(items, key=lambda item: (status_rank.get(item.status, 3), item.row_number))
         return BulkUserImportResponse(
             total_rows=len(parsed_rows),
@@ -841,9 +1221,10 @@ def bulk_action_users(
     # Reset REPEATABLE READ snapshot before acquiring User FOR UPDATE locks
     db.rollback()
     active_admin_ids: set[str] = set()
+    active_btc_ids: set[str] = set()
     if payload.action in ("delete", "lock"):
-        # Global lock order Step 1: User (ORDER BY id) covering targets + actor + all active admins
-        users_map, active_admin_ids, locked_actor = _lock_active_admins_or_fail(
+        # Global lock order Step 1: User (ORDER BY id) covering targets + actor + all active admins & BTCs
+        users_map, active_admin_ids, active_btc_ids, locked_actor = _lock_active_privileged_roles_or_fail(
             db,
             unique_ids,
             actor_id=actor_id,
@@ -910,12 +1291,22 @@ def bulk_action_users(
                     BulkActionSkippedItem(
                         id=user.id,
                         label=label,
-                        reason="Không thể khóa/xóa/hạ quyền Quản trị viên hoạt động cuối cùng của hệ thống.",
+                        reason=_LAST_ADMIN_ERROR,
+                    )
+                )
+                continue
+            if user.role == "btc" and user.id in active_btc_ids and len(active_btc_ids) <= 1:
+                skipped.append(
+                    BulkActionSkippedItem(
+                        id=user.id,
+                        label=label,
+                        reason=_LAST_BTC_ERROR,
                     )
                 )
                 continue
 
             active_admin_ids.discard(user.id)
+            active_btc_ids.discard(user.id)
             deletable_users.append(user)
         elif payload.action == "lock":
             if not user.is_active:
@@ -932,13 +1323,23 @@ def bulk_action_users(
                     BulkActionSkippedItem(
                         id=user.id,
                         label=label,
-                        reason="Không thể khóa/xóa/hạ quyền Quản trị viên hoạt động cuối cùng của hệ thống.",
+                        reason=_LAST_ADMIN_ERROR,
+                    )
+                )
+                continue
+            if user.role == "btc" and user.id in active_btc_ids and len(active_btc_ids) <= 1:
+                skipped.append(
+                    BulkActionSkippedItem(
+                        id=user.id,
+                        label=label,
+                        reason=_LAST_BTC_ERROR,
                     )
                 )
                 continue
             user.is_active = False
             user.token_version = int(user.token_version or 1) + 1
             active_admin_ids.discard(user.id)
+            active_btc_ids.discard(user.id)
             succeeded_ids.append(user.id)
         elif payload.action == "unlock":
             if user.is_active:
@@ -1083,12 +1484,17 @@ def update_user(
         update_data.get("is_active") is False
         or ("role" in update_data and update_data["role"] != "admin")
     )
-    if may_lose_active_admin:
-        users_map, _, locked_actor = _lock_active_admins_or_fail(
+    may_lose_active_btc = (
+        update_data.get("is_active") is False
+        or ("role" in update_data and update_data["role"] != "btc")
+    )
+    if may_lose_active_admin or may_lose_active_btc:
+        users_map, _, _, locked_actor = _lock_active_privileged_roles_or_fail(
             db,
             [user_id],
             actor_id=actor_id,
-            enforce_remaining_for={user_id},
+            enforce_admin_loss_for=({user_id} if may_lose_active_admin else None),
+            enforce_btc_loss_for=({user_id} if may_lose_active_btc else None),
         )
         current_user = locked_actor
         user = users_map.get(user_id)
@@ -1175,6 +1581,14 @@ def update_user(
             update_data["student_code"] = None
             if old_role == "student":
                 now_vn = vn_now()
+                # Cancel any pending waitlist entries for this student when promoted to BTC/Admin
+                db.query(EventRegistration).filter(
+                    EventRegistration.user_id == user.id,
+                    EventRegistration.status == "waitlisted",
+                ).update(
+                    {EventRegistration.status: "cancelled", EventRegistration.waitlisted_at: None},
+                    synchronize_session=False,
+                )
                 # Global lock order: Event (ORDER BY id) -> EventRegistration -> Attendance -> MakeupRequest
                 affected_event_ids = sorted(
                     {
@@ -1245,7 +1659,7 @@ def update_user(
                     att.is_valid = False
                     att.reviewer_id = current_user.id
                     att.reviewed_at = now_vn
-                    att.review_note = "Tự động đóng do tài khoản đã chuyển đổi vai trò."
+                    att.note = "Tự động đóng do tài khoản đã chuyển đổi vai trò."
 
                 # Close any pending makeup requests so BTC queues never retain orphaned requests
                 pending_makeups = (
@@ -1332,6 +1746,7 @@ def update_user(
         target=f"{user.student_code or user.username} ({user.full_name})",
         detail=f"Vai trò: {user.role} | Trạng thái: {'Hoạt động' if user.is_active else 'Đã khóa'}",
     )
+    target_uid = user.id
     try:
         db.commit()
     except IntegrityError:
@@ -1344,7 +1759,7 @@ def update_user(
         promote_waitlist_for_events(db, freed_seat_event_ids)
     db.refresh(user)
     if removed_face_url:
-        invalidate_embedding_cache(user.id)
+        invalidate_embedding_cache(target_uid)
         delete_uploaded_file(removed_face_url)
     return serialize_user(user)
 
@@ -1356,7 +1771,7 @@ def reset_user_password(
     current_user: User = Depends(require_role(["admin"])),
     db: Session = Depends(get_db),
 ):
-    """SEC-01: Resets password (student_code for student; random one-time password for admin/btc)."""
+    """SEC-01: Resets password (student_code >=6 chars for student else random; random one-time password for admin/btc)."""
     user = db.query(User).filter(User.id == user_id).with_for_update().first()
     if not user:
         raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
@@ -1367,6 +1782,9 @@ def reset_user_password(
         )
 
     default_pw = resolve_default_password(user.role, user.student_code, user.username)
+    expected_stu_code = (user.student_code or user.username or "").strip().upper()
+    should_return_temp_pw = user.role in ("admin", "btc") or default_pw != expected_stu_code
+    user_label = user.student_code or user.username
     user.password_hash = get_password_hash(default_pw)
     user.must_change_password = True
     user.token_version = int(user.token_version or 1) + 1
@@ -1380,16 +1798,16 @@ def reset_user_password(
         db,
         current_user,
         action="Đặt lại mật khẩu mặc định",
-        target=f"{user.student_code or user.username} ({user.full_name})",
+        target=f"{user_label} ({user.full_name})",
         detail=f"Vai trò: {user.role} | Đã ép đổi mật khẩu khi đăng nhập lại và thu hồi phiên cũ.",
     )
     db.commit()
     response.headers["Cache-Control"] = "no-store"
-    data_payload = {"must_change_password": True}
-    if user.role in ("admin", "btc"):
+    data_payload: dict = {"must_change_password": True}
+    if should_return_temp_pw:
         data_payload["temp_password"] = default_pw
     return MessageResponse(
-        message=f"Đã đặt lại mật khẩu cho {user.student_code or user.username} (bắt buộc đổi ở lần đăng nhập kế tiếp).",
+        message=f"Đã đặt lại mật khẩu cho {user_label} (bắt buộc đổi ở lần đăng nhập kế tiếp).",
         data=data_payload,
     )
 
@@ -1412,8 +1830,8 @@ def delete_user(
 
     # Reset REPEATABLE READ snapshot before acquiring User FOR UPDATE locks
     db.rollback()
-    # Global lock order Step 1: User (ORDER BY id) covering target + actor + all active admins
-    users_map, _, locked_actor = _lock_active_admins_or_fail(
+    # Global lock order Step 1: User (ORDER BY id) covering target + actor + all active admins & BTCs
+    users_map, _, _, locked_actor = _lock_active_privileged_roles_or_fail(
         db,
         [user_id],
         actor_id=actor_id,

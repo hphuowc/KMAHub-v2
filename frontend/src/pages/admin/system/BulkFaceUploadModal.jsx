@@ -449,9 +449,7 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
             color: 'var(--color-text-secondary)',
           }}
         >
-          <strong>Quy ước tên file:</strong> <code>&lt;MSSV&gt;.jpg</code> / <code>.png</code> /{' '}
-          <code>.webp</code> (không phân biệt chữ hoa/thường). Với số lượng lớn (500–1.000+ sinh viên), khuyên dùng{' '}
-          <strong>Chọn cả thư mục</strong> hoặc nén vào <strong>1 file .zip</strong> — trình duyệt sẽ tự giải nén và tải lên theo từng đợt 20 ảnh kèm thanh tiến độ trực tiếp.
+          Hỗ trợ chọn nhiều ảnh, thư mục hoặc tệp <code>.zip</code> (đặt tên theo <code>&lt;MSSV&gt;.jpg/.png/.webp</code>).
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -497,7 +495,7 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
             onChange={(e) => setBulkOverwrite(e.target.checked)}
             style={{ width: 16, height: 16, accentColor: 'var(--color-primary)' }}
           />
-          <span>Ghi đè ảnh cũ nếu sinh viên đã có ảnh khuôn mặt 1:1</span>
+          <span>Ghi đè ảnh cũ nếu sinh viên đã có ảnh khuôn mặt</span>
         </label>
 
         {bulkUploading && (

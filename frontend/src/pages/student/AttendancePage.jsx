@@ -18,6 +18,13 @@ import { useNotifications } from '../../context/NotificationContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import LoadErrorState from '../../components/LoadErrorState.jsx';
 
+function validationStatusLabelVN(status) {
+  if (status === 'VALID' || status === 'MANUAL_APPROVED') return 'Đã hợp lệ';
+  if (status === 'PENDING_REVIEW') return 'Chờ duyệt';
+  if (status === 'REJECTED' || status === 'INVALID') return 'Chưa hợp lệ';
+  return 'Chờ duyệt';
+}
+
 export default function AttendancePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const queryEventId = searchParams.get('event_id') || searchParams.get('event') || '';
@@ -342,7 +349,6 @@ export default function AttendancePage() {
       setSessionRemainingSec(0);
       return undefined;
     }
-    const ttlLabel = Number(session.ttl_seconds || runtimeCfg?.session_nonce_ttl_seconds || 25);
     const tick = () => {
       if (verifyingRef.current) return;
       const rem = Math.max(0, Math.ceil((session.expiresAtMs - Date.now()) / 1000));
@@ -353,15 +359,13 @@ export default function AttendancePage() {
         setSession(null);
         clearCapturedFrames();
         setDoneState(null);
-        toast.warning(
-          `Phiên xác thực ${ttlLabel} giây đã hết hạn. Vui lòng quét lại mã QR hoặc bắt đầu phiên mới.`
-        );
+        toast.warning('Phiên xác thực đã hết hạn. Vui lòng quét lại mã QR hoặc bắt đầu phiên mới.');
       }
     };
     tick();
     const t = setInterval(tick, 500);
     return () => clearInterval(t);
-  }, [session, runtimeCfg?.session_nonce_ttl_seconds, stopCamera, clearCapturedFrames, toast]);
+  }, [session, stopCamera, clearCapturedFrames, toast]);
 
   const ev = events.find((e) => e.id === currentAttEventId) || events[0] || null;
   const evId = ev?.id || '';
@@ -424,9 +428,9 @@ export default function AttendancePage() {
         return `Bạn đang cách địa điểm ~${Math.round(distance)}m (vượt bán kính ${effectiveRadius}m). Vui lòng di chuyển vào khu vực sự kiện rồi bấm "Làm mới GPS".`;
       }
       if (accuracy > effectiveMaxGpsAcc) {
-        return `Tín hiệu GPS chưa đủ chính xác (sai số ±${accuracy}m, yêu cầu ≤ ±${effectiveMaxGpsAcc}m). Hãy di chuyển gần cửa sổ/ra ngoài trời rồi bấm "Làm mới GPS".`;
+        return 'Tín hiệu GPS đang yếu, vui lòng di chuyển ra nơi thoáng hơn rồi bấm "Làm mới GPS".';
       }
-      return 'Đã xác nhận trong vùng điểm danh hợp lệ.';
+      return 'Đã xác định vị trí trong vùng điểm danh hợp lệ.';
     },
     [effectiveRadius, effectiveMaxGpsAcc]
   );
@@ -846,8 +850,8 @@ export default function AttendancePage() {
         sessionSeqRef.current += 1;
         toast.success(
           res.qr_verified
-            ? `Đã xác nhận mã QR hội trường! Bạn có ${ttlSec} giây để hoàn tất chụp khuôn mặt.`
-            : `Đã mở phiên xác thực khuôn mặt (${ttlSec} giây).`
+            ? 'Đã xác nhận mã QR hội trường! Vui lòng hoàn tất xác thực khuôn mặt.'
+            : 'Đã mở phiên xác thực khuôn mặt.'
         );
         // iOS Safari & Android safe camera switch delay (250ms after releasing rear QR camera)
         if (cameraStartTimerRef.current) {
@@ -1175,30 +1179,26 @@ export default function AttendancePage() {
       setSession(null);
 
       if (res.is_valid) {
-        const gpsPart =
-          res.distance_meters != null ? ` | GPS ${res.distance_meters}m/${res.radius_meters}m` : '';
-        const facePart = res.face_match_percent != null ? ` | Khớp khuôn mặt ${res.face_match_percent}%` : '';
-        const livePart = res.liveness_score != null ? ` (${res.liveness_score}%)` : '';
         setDoneState({
           kind: 'VALID',
           title: `✓ ${phaseLabelVN(res.check_type)} hợp lệ`,
-          desc: `${res.message} | Lúc ${checkedTime}${gpsPart}${facePart} | Xác thực người thật đạt${livePart}.`,
+          desc: `Điểm danh thành công lúc ${checkedTime}.`,
         });
-        toast.success(res.message);
+        toast.success('Điểm danh thành công.');
       } else if (res.status === 'INVALID' || res.action === 'INVALID') {
         setDoneState({
           kind: 'INVALID',
           title: '✕ Điểm danh không hợp lệ',
-          desc: `${res.message} | Lúc ${checkedTime}.`,
+          desc: `${res.message || 'Lượt điểm danh không hợp lệ.'} (Lúc ${checkedTime}).`,
         });
-        toast.error(res.message);
+        toast.error(res.message || 'Điểm danh không hợp lệ.');
       } else {
         setDoneState({
           kind: 'REVIEW',
-          title: 'Đã ghi nhận (Chờ BTC kiểm tra)',
-          desc: `${res.message} | Lúc ${checkedTime}.`,
+          title: 'Đã ghi nhận — Chờ duyệt',
+          desc: `Đã ghi nhận lượt điểm danh lúc ${checkedTime}, đang chờ Ban Tổ Chức xác minh.`,
         });
-        toast.warning(res.message);
+        toast.warning('Đã ghi nhận lượt điểm danh, đang chờ Ban Tổ Chức xác minh.');
       }
       refreshNotifications();
     } catch (err) {
@@ -1265,7 +1265,7 @@ export default function AttendancePage() {
         } else {
           setDoneState({
             kind: 'REVIEW',
-            title: `Đã có bản ghi ${phaseLabelVN(targetPhase)} (${phaseLog.validation_status || 'Chờ kiểm tra'})`,
+            title: `Đã có bản ghi ${phaseLabelVN(targetPhase)} (${validationStatusLabelVN(phaseLog.validation_status)})`,
             desc: `Hệ thống đã lưu lượt ${phaseLabelVN(targetPhase)} lúc ${formatDateTimeVN(phaseLog.checked_at)}. Vui lòng xem chi tiết trong mục Lịch sử điểm danh.`,
           });
           toast.info('Máy chủ đã ghi nhận bản ghi điểm danh trước đó.');
@@ -1337,10 +1337,10 @@ export default function AttendancePage() {
   const gpsWarningMessage =
     gpsState.status === 'ready' && gpsState.distance !== null && gpsState.distance <= effectiveRadius
       ? !gpsAccuracyOk
-        ? `Sai số GPS hiện tại (±${gpsState.accuracy}m) vượt ngưỡng cho phép (±${effectiveMaxGpsAcc}m). Hãy di chuyển gần cửa sổ hoặc bấm "Làm mới GPS".`
+        ? 'Tín hiệu GPS đang yếu, vui lòng di chuyển ra nơi thoáng hơn rồi bấm "Làm mới GPS".'
         : !gpsFreshOk
-        ? `Tọa độ GPS đã cũ (${gpsAgeSec}s trước, quá 60 giây). Hãy bấm "Làm mới GPS" để cập nhật tọa độ mới.`
-        : gpsState.message
+        ? 'Vị trí GPS cần được cập nhật mới. Hãy bấm "Làm mới GPS".'
+        : 'Đã xác định vị trí.'
       : gpsState.message;
 
   const conflictPeerEv = findConflictingPeerEvent(ev, events);
@@ -1424,7 +1424,7 @@ export default function AttendancePage() {
           }}
         >
           <div className="notice-title" style={{ color: 'var(--color-error)' }}>
-            Cảnh báo trình duyệt tích hợp ({inAppBrowser}): không hỗ trợ Camera WebRTC ổn định
+            Trình duyệt tích hợp ({inAppBrowser}) không hỗ trợ camera ổn định. Vui lòng mở bằng Chrome hoặc Safari.
           </div>
           <p style={{ marginBottom: 10 }}>
             Trình duyệt trong Zalo / Messenger / Facebook thường chặn quyền Camera hoặc GPS. Vui lòng bấm biểu tượng{' '}
@@ -1565,24 +1565,17 @@ export default function AttendancePage() {
             Trạng thái định vị GPS:{' '}
             <span style={{ color: gpsValid ? 'var(--color-success)' : 'var(--color-warning)' }}>
               {gpsValid
-                ? 'Trong phạm vi hợp lệ'
+                ? 'Đã xác định vị trí'
                 : gpsState.status === 'loading' || (gpsState.refreshing && gpsState.lat === null)
                 ? 'Đang định vị...'
                 : gpsState.status === 'ready' && gpsState.distance <= effectiveRadius && !gpsAccuracyOk
-                ? 'Sai số GPS cao'
+                ? 'Tín hiệu GPS đang yếu'
                 : gpsState.status === 'ready' && gpsState.distance <= effectiveRadius && !gpsFreshOk
-                ? 'GPS cần làm mới'
+                ? 'Cần làm mới vị trí'
                 : 'Cần kiểm tra vị trí'}
             </span>
           </div>
           <div style={{ fontSize: 13, color: 'var(--color-text-secondary)' }}>{gpsWarningMessage}</div>
-          {gpsState.lat !== null && gpsState.lng !== null && (
-            <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)', marginTop: 4 }}>
-              Tọa độ: {gpsState.lat.toFixed(5)}, {gpsState.lng.toFixed(5)}
-              {gpsState.accuracy != null ? ` | Sai số ±${gpsState.accuracy}m (ngưỡng ≤ ±${effectiveMaxGpsAcc}m)` : ''}
-              {gpsAgeSec !== null ? ` | Cập nhật ${gpsAgeSec}s trước` : ''}
-            </div>
-          )}
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <button
@@ -1707,8 +1700,7 @@ export default function AttendancePage() {
                     </button>
                   )}
                   <span style={{ fontSize: 13, color: 'var(--color-text-muted)' }}>
-                    Mã QR đổi mỗi 5 giây trên màn chiếu. Quét xong hệ thống tự điền mã và mở phiên chụp mặt{' '}
-                    {runtimeCfg?.session_nonce_ttl_seconds || 25} giây.
+                    Quét mã QR hiển thị trên màn hình hội trường.
                   </span>
                 </div>
 
@@ -1792,7 +1784,7 @@ export default function AttendancePage() {
             ) : (
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
                 <p style={{ margin: 0, fontSize: 14, color: 'var(--color-text-secondary)' }}>
-                  Sự kiện ngoài trời sử dụng Định vị GPS và Xác thực khuôn mặt 2 khung hình.
+                  Sự kiện ngoài trời sử dụng định vị GPS và xác thực khuôn mặt.
                 </p>
                 <button
                   type="button"
@@ -1814,7 +1806,7 @@ export default function AttendancePage() {
           <div className="card-header" style={{ flexWrap: 'wrap', gap: 10 }}>
             <div>
               <h3 style={{ fontSize: 16, margin: 0, color: 'var(--color-primary)' }}>
-                Bước 2/2: Chụp xác thực khuôn mặt &amp; Liveness (Còn {remainingAttempts}/3 lượt thử)
+                Bước 2/2: Xác thực khuôn mặt (Còn {remainingAttempts}/3 lượt thử)
               </h3>
               <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)', marginTop: 2 }}>
                 Phiên: <strong>{phaseLabelVN(session.check_type)}</strong> | Tự động đóng sau{' '}

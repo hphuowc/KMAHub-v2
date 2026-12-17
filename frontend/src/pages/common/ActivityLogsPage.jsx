@@ -136,11 +136,6 @@ export default function ActivityLogsPage({ roleOverride }) {
           <h1 style={{ fontSize: 26, fontWeight: 800, color: 'var(--color-text-primary)', margin: 0 }}>
             Nhật ký hoạt động
           </h1>
-          <p style={{ fontSize: 13.5, color: 'var(--color-text-muted)', marginTop: 4, marginBottom: 0 }}>
-            {role === 'btc'
-              ? 'Theo dõi toàn bộ thao tác tạo sự kiện, mở phiên điểm danh và duyệt đơn của tài khoản Ban Tổ Chức'
-              : 'Theo dõi toàn bộ lịch sử thao tác đăng ký, điểm danh, gửi đơn bù và bảo mật tài khoản của bạn'}
-          </p>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button

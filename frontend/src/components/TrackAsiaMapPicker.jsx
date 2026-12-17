@@ -13,7 +13,7 @@ const DEFAULT_LNG = 105.795833;
 
 const TRACKASIA_KEY = (import.meta.env.VITE_TRACKASIA_API_KEY || '').trim() || 'public_key';
 if (import.meta.env.DEV && !(import.meta.env.VITE_TRACKASIA_API_KEY || '').trim()) {
-  console.warn('[TrackAsiaMapPicker] VITE_TRACKASIA_API_KEY chưa được cấu hình, đang dùng public_key mặc định.');
+  console.warn('[MapPicker] VITE_TRACKASIA_API_KEY chưa được cấu hình, đang dùng khóa mặc định.');
 }
 const TRACKASIA_BASE = 'https://maps.track-asia.com';
 
@@ -472,7 +472,7 @@ export default function TrackAsiaMapPicker({
       const res = await fetch(`${TRACKASIA_BASE}/api/v2/place/autocomplete/json?${params.toString()}`, {
         signal: controller.signal,
       });
-      if (!res.ok) throw new Error('Không thể kết nối dịch vụ tìm kiếm TrackAsia.');
+      if (!res.ok) throw new Error('Không thể kết nối dịch vụ tìm kiếm địa điểm.');
       const data = await res.json();
       if (!mountedRef.current) return;
 
@@ -494,7 +494,7 @@ export default function TrackAsiaMapPicker({
       }
     } catch (err) {
       if (!isAbortError(err) && mountedRef.current) {
-        setSearchError('Không thể kết nối dịch vụ tìm kiếm bản đồ. Bạn vẫn có thể chấm trực tiếp lên bản đồ.');
+        setSearchError('Không thể kết nối dịch vụ tìm kiếm địa điểm. Bạn vẫn có thể chấm trực tiếp lên bản đồ.');
       }
     } finally {
       if (searchAbortRef.current === controller) {
@@ -573,7 +573,7 @@ export default function TrackAsiaMapPicker({
       }
     } catch (err) {
       if (!isAbortError(err) && mountedRef.current) {
-        setSearchError('Không lấy được tọa độ chi tiết địa điểm từ TrackAsia.');
+        setSearchError('Không lấy được tọa độ địa điểm.');
       }
     } finally {
       if (detailsAbortRef.current === controller) {

@@ -88,7 +88,7 @@ export default function PhaseControlBar({
             Điều khiển nhanh phiên điểm danh
           </h3>
           <span className="badge badge-neutral">
-            {event.attendance_mode === 'gps_only' ? 'GPS ngoài trời' : 'Kiosk QR 5s'}
+            {event.attendance_mode === 'gps_only' ? 'GPS ngoài trời' : 'QR hội trường'}
           </span>
           {manualActive && (
             <span className="badge badge-success">
@@ -126,7 +126,7 @@ export default function PhaseControlBar({
               fontWeight: 500,
             }}
           >
-            <strong>Chế độ hỗ trợ quản trị:</strong> Bạn đang thao tác bằng quyền Admin trên phiên của BTC. Mọi thao tác mở/đóng phiên đều được ghi vào Nhật ký hệ thống (Audit Log).
+            <strong>Chế độ hỗ trợ quản trị:</strong> Bạn đang thao tác bằng quyền Admin trên phiên của BTC. Mọi thao tác đều được ghi vào Nhật ký hệ thống.
           </div>
         )}
 

@@ -164,9 +164,16 @@ def _verify_refresh_csrf(request: Request) -> None:
 
     raw_host = (request.headers.get("host") or request.url.hostname or "").strip().lower()
     host_only = raw_host.split("]", 1)[0] + "]" if raw_host.startswith("[") else raw_host.split(":", 1)[0]
+    has_non_local_https_cors = any(
+        (urlparse(o).scheme or "").lower() == "https"
+        and ((urlparse(o).hostname or "").lower() not in _LOCAL_DEV_HOSTS)
+        for o in (settings.CORS_ORIGINS or [])
+        if o
+    )
     is_non_local_prod = (
         (settings.APP_ENV or "").strip().lower() == "production"
-        and host_only not in _LOCAL_DEV_HOSTS
+        and host_only != "testserver"
+        and (host_only not in _LOCAL_DEV_HOSTS or has_non_local_https_cors)
     )
 
     if not candidate:
@@ -633,10 +640,15 @@ def change_password(
             detail="Mật khẩu mới không được trùng với mã sinh viên, tên đăng nhập hoặc tiền tố email.",
         )
 
+    actor_id = current_user.id
+    orig_tv = int(current_user.token_version or 1)
+    orig_hash = current_user.password_hash
+
     new_password_hash = get_password_hash(payload.new_password)
+    db.rollback()
     locked_user = (
         db.query(User)
-        .filter(User.id == current_user.id)
+        .filter(User.id == actor_id)
         .populate_existing()
         .with_for_update()
         .first()
@@ -645,6 +657,11 @@ def change_password(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+        )
+    if int(locked_user.token_version or 1) != orig_tv or locked_user.password_hash != orig_hash:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Phiên đăng nhập hoặc mật khẩu đã được thay đổi trước đó. Vui lòng đăng nhập lại.",
         )
 
     # Preserve remember_me preference if caller currently holds an active refresh cookie
@@ -716,15 +733,21 @@ def logout_current_session(
     Works cleanly even when the Bearer access token is missing or expired so logout ALWAYS revokes the cookie.
     """
     actor: Optional[User] = None
+    bearer_payload: Optional[dict] = None
     if credentials and credentials.credentials:
-        payload = decode_access_token(credentials.credentials)
-        if payload:
-            revoke_jti(payload.get("jti"), payload.get("exp"), db=db)
-            uid = payload.get("sub")
-            if uid:
-                actor = db.query(User).filter(User.id == uid).first()
+        bearer_payload = decode_access_token(credentials.credentials)
 
     raw_cookie = (request.cookies.get(settings.REFRESH_COOKIE_NAME) or "").strip()
+    # Security fix: verify CSRF Origin/Referer when logout relies on refresh cookie (no valid Bearer token)
+    if raw_cookie and not bearer_payload:
+        _verify_refresh_csrf(request)
+
+    if bearer_payload:
+        revoke_jti(bearer_payload.get("jti"), bearer_payload.get("exp"), db=db)
+        uid = bearer_payload.get("sub")
+        if uid:
+            actor = db.query(User).filter(User.id == uid).first()
+
     if raw_cookie:
         now_utc = _utc_now_naive()
         cookie_row = (

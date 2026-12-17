@@ -161,6 +161,7 @@ export default function MyEventsPage() {
       broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể hủy đăng ký sự kiện.');
+      loadMyEvents(true);
     } finally {
       setBusyEventIds((prev) => {
         const next = new Set(prev);
@@ -189,6 +190,7 @@ export default function MyEventsPage() {
       broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể rời khỏi danh sách chờ.');
+      loadMyEvents(true);
     } finally {
       setBusyEventIds((prev) => {
         const next = new Set(prev);
@@ -405,7 +407,7 @@ export default function MyEventsPage() {
                                 Điểm danh
                               </button>
                             )}
-                            {isWaitlisted && (
+                            {isWaitlisted && ev.status === 'upcoming' && (
                               <button
                                 type="button"
                                 className="btn btn-danger btn-sm"
@@ -535,7 +537,7 @@ export default function MyEventsPage() {
                           Điểm danh
                         </button>
                       )}
-                      {isWaitlisted && (
+                      {isWaitlisted && ev.status === 'upcoming' && (
                         <button
                           type="button"
                           className="btn btn-danger btn-sm"

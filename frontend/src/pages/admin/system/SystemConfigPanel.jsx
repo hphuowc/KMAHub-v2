@@ -108,7 +108,7 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
       const thresholdWarnMsg =
         payload.face_threshold_percent < 35
           ? `Bạn đang đặt ngưỡng trùng khớp khuôn mặt ở mức rất thấp (${payload.face_threshold_percent}%). Mức dưới 35% có nguy cơ cao cho phép người khác điểm danh hộ. Bạn có chắc chắn muốn lưu cấu hình này không?`
-          : `Bạn đang đặt ngưỡng trùng khớp khuôn mặt ở mức rất cao (${payload.face_threshold_percent}%). Với chuẩn ArcFace, mức trên 75% có thể khiến nhiều sinh viên bị từ chối nhận diện khi đổi góc/ánh sáng. Bạn có chắc chắn muốn lưu cấu hình này không?`;
+          : `Mức ngưỡng quá cao (>75%) có thể khiến nhiều sinh viên khó nhận diện khi thiếu sáng. Bạn có chắc chắn muốn lưu mức ${payload.face_threshold_percent}% không?`;
       const proceed = await confirm({
         title: 'Cảnh báo ngưỡng nhận diện khuôn mặt',
         message: thresholdWarnMsg,
@@ -206,9 +206,6 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
                       onChange={(e) => setDefaultRadius(e.target.value)}
                       required
                     />
-                    <div className="form-hint">
-                      Áp dụng mặc định cho sự kiện mới nếu không cấu hình riêng.
-                    </div>
                   </div>
                   <div className="form-group" style={{ marginBottom: 0 }}>
                     <label className="form-label" htmlFor="cfgMaxGpsAcc">
@@ -224,9 +221,6 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
                       onChange={(e) => setMaxGpsAcc(e.target.value)}
                       required
                     />
-                    <div className="form-hint">
-                      Thiết bị có độ lệch GPS vượt ngưỡng này sẽ bị cảnh báo hoặc chuyển chờ duyệt.
-                    </div>
                   </div>
                 </div>
               </div>
@@ -319,9 +313,6 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
                     onChange={(e) => setMakeupHours(e.target.value)}
                     required
                   />
-                  <div className="form-hint">
-                    Sau khoảng thời gian này kể từ lúc sự kiện kết thúc, cổng gửi đơn điểm danh bù tự động đóng.
-                  </div>
                 </div>
               </div>
 
@@ -392,28 +383,7 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
                     </span>
                   </div>
                 )}
-                <div className="form-hint" style={{ marginTop: 6 }}>
-                  Mặc định HK1 từ Tháng 8 – Tháng 12, HK2 từ Tháng 1 – Tháng 7. Hỗ trợ cả HK1 vắt sang đầu năm sau (ví dụ Tháng 9 – Tháng 1).
-                </div>
               </div>
-
-              <details className="kma-tech-details" style={{ marginTop: 0 }}>
-                <summary>Thông số kỹ thuật mô hình nhận diện</summary>
-                <div className="kma-tech-details-body">
-                  <div>
-                    <div className="kma-tech-details-label">Mô hình nhận diện &amp; chống giả mạo</div>
-                    <div>InsightFace ONNX — SCRFD 500M + ArcFace 512-D + MiniFASNetV2</div>
-                  </div>
-                  <div>
-                    <div className="kma-tech-details-label">Chế độ đối chiếu dữ liệu khuôn mặt</div>
-                    <div>Đối chiếu 1:1 theo MSSV | Quản trị viên quản lý ảnh gốc</div>
-                  </div>
-                  <div>
-                    <div className="kma-tech-details-label">Độ phân giải khuôn mặt tối thiểu</div>
-                    <div>150 × 150 px (chuẩn cố định trên máy chủ)</div>
-                  </div>
-                </div>
-              </details>
             </div>
           )}
         </div>

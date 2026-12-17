@@ -134,6 +134,7 @@ export default function AttendancePage() {
       currentEvent &&
       currentEvent.attendance_mode !== 'gps_only' &&
       currentEvent.moderation_status !== 'locked' &&
+      currentEvent.status !== 'ended' &&
       currentEvent.status !== 'cancelled'
   );
   const isEventLocked = currentEvent?.moderation_status === 'locked';
@@ -330,6 +331,10 @@ export default function AttendancePage() {
       await loadRecords();
     } catch (err) {
       toast.error(err.message || 'Không thể phê duyệt điểm danh.');
+      if (err?.status === 404 || err?.status === 409) {
+        setModalItem(null);
+        loadRecords(true);
+      }
     } finally {
       setReviewBusy(false);
     }
@@ -352,6 +357,10 @@ export default function AttendancePage() {
       await loadRecords();
     } catch (err) {
       toast.error(err.message || 'Không thể từ chối điểm danh.');
+      if (err?.status === 404 || err?.status === 409) {
+        setModalItem(null);
+        loadRecords(true);
+      }
     } finally {
       setReviewBusy(false);
     }
@@ -387,7 +396,7 @@ export default function AttendancePage() {
     let totalFailed = 0;
     try {
       let lastRes = null;
-      const CHUNK = 500;
+      const CHUNK = 200;
       const totalChunks = Math.ceil(ids.length / CHUNK);
 
       for (let i = 0; i < ids.length; i += CHUNK) {
@@ -464,7 +473,7 @@ export default function AttendancePage() {
     let totalSkipped = 0;
     try {
       let lastRes = null;
-      const CHUNK = 500;
+      const CHUNK = 200;
       const totalChunks = Math.ceil(ids.length / CHUNK);
 
       for (let i = 0; i < ids.length; i += CHUNK) {
@@ -543,6 +552,10 @@ export default function AttendancePage() {
       await loadRecords();
     } catch (err) {
       toast.error(err.message || 'Không thể xử lý đơn điểm danh bù.');
+      if (err?.status === 404 || err?.status === 409) {
+        setModalItem(null);
+        loadRecords(true);
+      }
     } finally {
       setReviewBusy(false);
     }
@@ -653,6 +666,7 @@ export default function AttendancePage() {
       {currentEvent && (
         <PhaseControlBar
           event={currentEvent}
+          midcheckDurationMin={Number(currentEvent.midcheck_duration_minutes) || 3}
           controlling={controllingPhase}
           onControl={handlePhaseControl}
           role={user?.role}

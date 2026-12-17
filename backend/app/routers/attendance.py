@@ -817,6 +817,54 @@ def _verify_phase3_commit(
             )
         event_title = fresh_ev.title
 
+        # Security fix: re-check exact SHA-256 and perceptual dHash replay AFTER acquiring User FOR UPDATE
+        # so concurrent back-to-back requests (or re-encoded copies across overlapping windows) cannot both commit VALID.
+        if not is_exact_sha_replay:
+            submitted_shas = [s for s in {frame1_sha256, frame2_sha256} if s]
+            if submitted_shas:
+                exact_sha_hit = (
+                    db.query(Attendance.id)
+                    .filter(
+                        Attendance.user_id == user_id,
+                        or_(
+                            Attendance.frame1_sha256.in_(submitted_shas),
+                            Attendance.frame2_sha256.in_(submitted_shas),
+                        ),
+                    )
+                    .first()
+                )
+                if exact_sha_hit is not None:
+                    is_exact_sha_replay = True
+
+        if not is_exact_sha_replay and not is_phash_replay and not gps_fast_fail_retry:
+            submitted_phashes = [ph for ph in (effective_phash1, effective_phash2) if ph]
+            if submitted_phashes:
+                cutoff_30d_p3 = vn_now() - timedelta(days=30)
+                recent_phash_rows = (
+                    db.query(Attendance.frame1_phash, Attendance.frame2_phash)
+                    .filter(
+                        Attendance.user_id == user_id,
+                        or_(
+                            Attendance.checked_at >= cutoff_30d_p3,
+                            Attendance.event_id == event_id,
+                        ),
+                        or_(
+                            Attendance.frame1_phash.isnot(None),
+                            Attendance.frame2_phash.isnot(None),
+                        ),
+                    )
+                    .all()
+                )
+                for p1, p2 in recent_phash_rows:
+                    for existing_ph in (p1, p2):
+                        if not existing_ph:
+                            continue
+                        if any(hamming_distance_hex(sub_ph, existing_ph) <= 6 for sub_ph in submitted_phashes):
+                            is_phash_replay = True
+                            break
+                    if is_phash_replay:
+                        break
+
         conflict_ev = find_overlapping_participated_event(db, user_id, fresh_ev)
         if conflict_ev is not None:
             raise HTTPException(

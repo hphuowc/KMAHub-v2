@@ -176,6 +176,7 @@ def get_public_event_preview(
         target_audience=ev.target_audience,
         status=ev.status,
         effective_status=eff_status,
+        registration_open=bool(ev.registration_open),
         attendance_mode=getattr(ev, "attendance_mode", None) or "kiosk_qr",
         midcheck_enabled=bool(getattr(ev, "midcheck_enabled", False)),
         agendas=agendas,
@@ -298,6 +299,55 @@ def register_event(
     live_count = count_active_registrations(db, ev.id, for_update=True)
     if live_count >= ev.max_seats:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Sự kiện đã đủ số lượng sinh viên tham gia.")
+
+    # FIFO waitlist integrity: prevent queue-jumping if any active, non-conflicting student
+    # is already waiting in the waitlist (excluding current_user.id).
+    waitlisted_candidates = (
+        db.query(EventRegistration.user_id)
+        .join(User, User.id == EventRegistration.user_id)
+        .filter(
+            EventRegistration.event_id == ev.id,
+            EventRegistration.status == "waitlisted",
+            EventRegistration.user_id != current_user.id,
+            User.is_active == True,  # noqa: E712
+            User.role == "student",
+        )
+        .order_by(EventRegistration.waitlisted_at.asc(), EventRegistration.id.asc())
+        .all()
+    )
+    has_eligible_waiter = False
+    if waitlisted_candidates:
+        cand_uids = [r[0] for r in waitlisted_candidates]
+        conflicting_uids = (
+            {
+                row[0]
+                for row in db.query(EventRegistration.user_id)
+                .join(Event, Event.id == EventRegistration.event_id)
+                .filter(
+                    EventRegistration.user_id.in_(cand_uids),
+                    EventRegistration.status == "registered",
+                    Event.id != ev.id,
+                    Event.status != "cancelled",
+                    Event.moderation_status != "locked",
+                    Event.start_time < ev.end_time,
+                    Event.end_time > ev.start_time,
+                )
+                .distinct()
+                .all()
+            }
+            if (ev.start_time is not None and ev.end_time is not None)
+            else set()
+        )
+        has_eligible_waiter = any(uid not in conflicting_uids for uid in cand_uids)
+
+    if has_eligible_waiter:
+        ev_id_promote = ev.id
+        db.rollback()
+        promote_waitlist_for_events(db, [ev_id_promote])
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Sự kiện đang có sinh viên xếp hàng trong danh sách chờ — vui lòng tham gia danh sách chờ.",
+        )
 
     if existing:
         existing.status = "registered"

@@ -375,11 +375,14 @@ def _makeup_save_and_commit_sync(
             )
         current_user = locked_user
 
+        # Global lock order: User (FOR UPDATE) -> Event (exclusive FOR UPDATE) -> EventRegistration -> Attendance -> MakeupRequest
+        # Exclusive lock on Event serializes cross-student duplicate-hash checks + MakeupEvidence inserts
+        # for the same event so two colluding students cannot race identical evidence images.
         fresh_event = (
             db.query(Event)
             .filter(Event.id == event_id)
             .populate_existing()
-            .with_for_update(read=True)
+            .with_for_update()
             .first()
         )
         if not fresh_event or fresh_event.moderation_status == "locked" or fresh_event.status == "cancelled":

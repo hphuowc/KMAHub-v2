@@ -87,28 +87,38 @@ export default function HistoryPage() {
               { label: 'Check-out', log: item.checkout },
             ].filter((p) => p.log);
             const latestLog = phaseEntries.length ? phaseEntries[phaseEntries.length - 1].log : null;
-            const failedGpsPhase = phaseEntries.find((p) => !p.log.gps_valid);
-            const failedFacePhase = phaseEntries.find((p) => !p.log.face_valid);
+            const isManualOrValid = (log) =>
+              Boolean(log && (log.is_valid || log.validation_status === 'MANUAL_APPROVED'));
+            const isGpsOk = (log) => Boolean(log && (log.gps_valid || isManualOrValid(log)));
+            const isFaceOk = (log) => Boolean(log && (log.face_valid || isManualOrValid(log)));
+            const failedGpsPhase = phaseEntries.find((p) => !isGpsOk(p.log));
+            const failedFacePhase = phaseEntries.find((p) => !isFaceOk(p.log));
             const gpsTarget = failedGpsPhase || (phaseEntries.length ? phaseEntries[phaseEntries.length - 1] : null);
             const faceTarget = failedFacePhase || (phaseEntries.length ? phaseEntries[phaseEntries.length - 1] : null);
 
             const formatPhasePrefix = (entry) => (phaseEntries.length > 1 && entry ? `${entry.label}: ` : '');
             const gpsLog = gpsTarget?.log;
+            const gpsPassed = isGpsOk(gpsLog);
             const gpsText = gpsLog
               ? gpsLog.distance_meters == null
-                ? `${formatPhasePrefix(gpsTarget)}${gpsLog.gps_valid ? 'Duyệt thủ công' : 'Không hợp lệ'}`
+                ? `${formatPhasePrefix(gpsTarget)}${gpsPassed ? 'Duyệt thủ công' : 'Không hợp lệ'}`
                 : gpsLog.gps_valid
                 ? `${formatPhasePrefix(gpsTarget)}Trong ${gpsLog.distance_meters}m`
+                : isManualOrValid(gpsLog)
+                ? `${formatPhasePrefix(gpsTarget)}Duyệt thủ công`
                 : `${formatPhasePrefix(gpsTarget)}Lệch ${gpsLog.distance_meters}m / ${item.radius_meters}m`
               : '—';
 
             const faceLog = faceTarget?.log;
+            const facePassed = isFaceOk(faceLog);
             const faceText = faceLog
               ? faceLog.face_match_percent != null
                 ? faceLog.face_valid
                   ? `${formatPhasePrefix(faceTarget)}Khớp ${faceLog.face_match_percent}%`
+                  : isManualOrValid(faceLog)
+                  ? `${formatPhasePrefix(faceTarget)}Duyệt thủ công`
                   : `${formatPhasePrefix(faceTarget)}${faceLog.face_match_percent}% (Chưa đạt)`
-                : faceLog.face_valid
+                : facePassed
                 ? `${formatPhasePrefix(faceTarget)}Duyệt thủ công`
                 : `${formatPhasePrefix(faceTarget)}Không đạt`
               : '—';
@@ -125,9 +135,9 @@ export default function HistoryPage() {
               midcheckAt: item.midcheck ? formatTimeOnly(item.midcheck.checked_at) : '—',
               checkoutAt: item.checkout ? formatTimeOnly(item.checkout.checked_at) : '—',
               gps: gpsText,
-              gpsKind: !latestLog ? 'muted' : gpsLog?.gps_valid ? 'success' : 'warning',
+              gpsKind: !latestLog ? 'muted' : gpsPassed ? 'success' : 'warning',
               face: faceText,
-              faceKind: !latestLog ? 'muted' : faceLog?.face_valid ? 'success' : 'error',
+              faceKind: !latestLog ? 'muted' : facePassed ? 'success' : 'error',
               drl: item.earned_drl || 0,
               status: item.status,
               statusLabel: item.status_label,
@@ -344,7 +354,7 @@ export default function HistoryPage() {
                               }`}
                               style={{ fontSize: 11 }}
                             >
-                              Mid-check (3 lượt): {r.midcheckAt !== '—' ? `✓ ${r.midcheckAt}` : 'Chưa điểm danh'}
+                              Giữa giờ: {r.midcheckAt !== '—' ? `✓ ${r.midcheckAt}` : 'Chưa điểm danh'}
                             </span>
                           </div>
                         )}

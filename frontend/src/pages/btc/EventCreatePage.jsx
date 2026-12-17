@@ -4,6 +4,7 @@ import { KmaApi, isAbortError } from '../../core/api.js';
 import { getVietnamDateParts, normalizeVietnamIso } from '../../core/config.js';
 import { getSafeBannerUrl, resolvePublicBannerSrc } from '../../core/dataStore.js';
 import { broadcastEventsChanged } from '../../core/listUtils.js';
+import { useAuth } from '../../context/AuthContext.jsx';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import BtcEventContextBar from '../../components/BtcEventContextBar.jsx';
 import LoadErrorState from '../../components/LoadErrorState.jsx';
@@ -102,11 +103,13 @@ export default function EventCreatePage() {
   const { eventId: paramId } = useParams();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const { user } = useAuth();
   const { toast, confirm } = useFeedback();
 
   const editId = paramId || searchParams.get('edit') || searchParams.get('id') || '';
   const isEditMode = Boolean(editId);
-  const draftKey = `${EVENT_DRAFT_PREFIX}${isEditMode ? `edit_${editId}` : 'create'}`;
+  const userDraftScope = user?.dbUserId ? `${user.dbUserId}_` : '';
+  const draftKey = `${EVENT_DRAFT_PREFIX}${userDraftScope}${isEditMode ? `edit_${editId}` : 'create'}`;
 
   const [locations, setLocations] = useState([]);
   const [categories, setCategories] = useState([]);
@@ -549,10 +552,10 @@ export default function EventCreatePage() {
     const parsedLat = Number(lat);
     const parsedLng = Number(lng);
     if (!Number.isFinite(parsedLat) || parsedLat < -90 || parsedLat > 90) {
-      errors.push('Vĩ độ (Latitude) không hợp lệ (phải nằm trong khoảng -90 đến 90).');
+      errors.push('Vĩ độ không hợp lệ (phải nằm trong khoảng -90 đến 90).');
     }
     if (!Number.isFinite(parsedLng) || parsedLng < -180 || parsedLng > 180) {
-      errors.push('Kinh độ (Longitude) không hợp lệ (phải nằm trong khoảng -180 đến 180).');
+      errors.push('Kinh độ không hợp lệ (phải nằm trong khoảng -180 đến 180).');
     }
 
     const parsedRadius = parseInt(radius, 10);
@@ -1219,7 +1222,7 @@ export default function EventCreatePage() {
                 <Suspense
                   fallback={
                     <div style={{ padding: 20, textAlign: 'center', color: 'var(--color-text-muted)' }}>
-                      Đang tải bản đồ TrackAsia...
+                      Đang tải bản đồ...
                     </div>
                   }
                 >
@@ -1300,15 +1303,15 @@ export default function EventCreatePage() {
                   disabled={isFieldLocked('attendance_mode')}
                 >
                   <option value="kiosk_qr">
-                    Kiosk QR động 5s + GPS khuôn viên (Hội trường)
+                    QR hội trường + GPS khuôn viên
                   </option>
                   <option value="gps_only">
-                    Định vị GPS + Xác thực khuôn mặt (Ngoài trời / không máy chiếu)
+                    Định vị GPS + Xác thực khuôn mặt (Ngoài trời)
                   </option>
                 </select>
               </div>
               <div className="form-group" style={{ marginBottom: 0, display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
-                <label className="form-label">Chống trốn về sớm (Sự kiện ĐRL cao)</label>
+                <label className="form-label">Điểm danh giữa giờ</label>
                 <label
                   style={{
                     display: 'flex',
@@ -1326,7 +1329,7 @@ export default function EventCreatePage() {
                     disabled={isFieldLocked('midcheck_enabled')}
                     style={{ width: 16, height: 16, accentColor: 'var(--color-primary)' }}
                   />
-                  <span>Bật mốc điểm danh giữa giờ (BTC bấm mở nhanh 3 phút)</span>
+                  <span>Bật lượt điểm danh giữa giờ</span>
                 </label>
               </div>
             </div>
@@ -1335,7 +1338,7 @@ export default function EventCreatePage() {
 
         <div className="card" style={{ marginBottom: 24 }}>
           <div className="card-header">
-            <h3 style={{ fontSize: 16, margin: 0 }}>3. Lịch trình chi tiết (Agenda)</h3>
+            <h3 style={{ fontSize: 16, margin: 0 }}>3. Lịch trình chi tiết</h3>
             <button
               type="button"
               className="btn btn-outline btn-sm"
@@ -1351,7 +1354,7 @@ export default function EventCreatePage() {
                 <input
                   type="text"
                   className="form-input"
-                  placeholder="VD: 08:00 - 08:30"
+                  placeholder="08:00 - 08:30"
                   value={row.time_slot}
                   onChange={(e) => updateAgendaRow(row.id, 'time_slot', e.target.value)}
                   disabled={isLockedEvent}
@@ -1359,7 +1362,7 @@ export default function EventCreatePage() {
                 <input
                   type="text"
                   className="form-input"
-                  placeholder="VD: Đón tiếp đại biểu & Check-in"
+                  placeholder="Tiêu đề mốc lịch trình"
                   value={row.title}
                   onChange={(e) => updateAgendaRow(row.id, 'title', e.target.value)}
                   disabled={isLockedEvent}
@@ -1367,7 +1370,7 @@ export default function EventCreatePage() {
                 <input
                   type="text"
                   className="form-input"
-                  placeholder="VD: Ổn định chỗ ngồi tại Hội trường A1"
+                  placeholder="Mô tả ngắn (tùy chọn)"
                   value={row.description}
                   onChange={(e) => updateAgendaRow(row.id, 'description', e.target.value)}
                   disabled={isLockedEvent}

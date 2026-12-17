@@ -18,6 +18,7 @@ from ...services.rate_limiter import SlidingWindowLimiter
 _BANNER_UPLOAD_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=20, max_keys=2000)
 _EVENT_CREATE_LIMITER = SlidingWindowLimiter(window_seconds=600, max_requests=15, max_keys=2000)
 _EXCEL_EXPORT_LIMITER = SlidingWindowLimiter(window_seconds=60, max_requests=20, max_keys=2000)
+_EVENT_NOTIFY_LIMITER = SlidingWindowLimiter(window_seconds=900, max_requests=10, max_keys=4000)
 
 
 def phase_label_vn(phase: str) -> str:
@@ -86,6 +87,22 @@ def _assert_event_access(db: Session, event_id: str, current_user: User) -> Even
     return ev
 
 
+def _reload_and_verify_btc_actor(db: Session, actor_id: str) -> User:
+    """Re-fetches and verifies active BTC/Admin actor after `db.rollback()` snapshot reset."""
+    actor = db.query(User).filter(User.id == actor_id).first()
+    if not actor or not bool(actor.is_active):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+        )
+    if actor.role not in ("btc", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tài khoản không còn quyền thực hiện thao tác này.",
+        )
+    return actor
+
+
 def _lock_owned_event_for_update(db: Session, event_id: str, current_user: User) -> Event:
     """Locks an Event row FOR UPDATE for shared BTC/Admin management, failing fast on Admin-locked events before locking."""
     if current_user.role == "btc":
@@ -101,18 +118,34 @@ def _lock_owned_event_for_update(db: Session, event_id: str, current_user: User)
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Sự kiện đang bị Quản trị viên tạm khóa kiểm duyệt, BTC không thể chỉnh sửa hoặc xóa.",
             )
-    ev = db.query(Event).filter(Event.id == event_id).with_for_update().first()
+    ev = (
+        db.query(Event)
+        .filter(Event.id == event_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
     if not ev:
         raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
     return ev
 
 
-def _assert_event_mutable(ev: Event, current_user: User, *, allow_cancelled: bool = False) -> None:
-    """SEC-10 & F-06: Prevents mutating an Admin-locked event (for BTC) or a cancelled event."""
-    if current_user.role == "btc" and ev.moderation_status == "locked":
+def _assert_event_mutable(
+    ev: Event,
+    current_user: User,
+    *,
+    allow_cancelled: bool = False,
+    block_locked_for_all: bool = False,
+) -> None:
+    """SEC-10 & F-06: Prevents mutating an Admin-locked event (for BTC, or all roles when `block_locked_for_all=True`) or a cancelled event."""
+    if ev.moderation_status == "locked" and (block_locked_for_all or current_user.role == "btc"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Sự kiện đang bị Quản trị viên tạm khóa kiểm duyệt, BTC không thể chỉnh sửa hoặc xóa.",
+            detail=(
+                "Sự kiện đang bị Quản trị viên tạm khóa kiểm duyệt, không thể mở phiên điểm danh, phê duyệt hoặc gửi thông báo."
+                if block_locked_for_all
+                else "Sự kiện đang bị Quản trị viên tạm khóa kiểm duyệt, BTC không thể chỉnh sửa hoặc xóa."
+            ),
         )
     if not allow_cancelled and ev.status == "cancelled":
         raise HTTPException(

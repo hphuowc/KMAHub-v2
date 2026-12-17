@@ -115,6 +115,7 @@ export default function SystemPage() {
         <HomeBannerPanel
           initialBannerUrl={config?.home_banner_url || ''}
           initialBannerMode={config?.home_banner_mode || 'overlay'}
+          onBannerSaved={(updated) => setConfig((prev) => ({ ...(prev || {}), ...updated }))}
         />
       )}
 

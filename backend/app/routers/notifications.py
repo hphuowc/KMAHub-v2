@@ -47,8 +47,17 @@ def _user_notif_scope(current_user: User):
     )
 
 
-def _visible_broadcast_ids(db: Session, current_user: User) -> List[int]:
-    """Returns IDs of all broadcast notifications visible to `current_user` (matching `_user_notif_scope`)."""
+def _visible_broadcast_ids(
+    db: Session,
+    current_user: User,
+    *,
+    skip_already_read: bool = False,
+    skip_already_deleted: bool = False,
+) -> List[int]:
+    """
+    Returns IDs of broadcast notifications visible to `current_user` (matching `_user_notif_scope`),
+    optionally skipping broadcasts that already have a matching `NotificationRead` receipt to avoid redundant upserts.
+    """
     broadcast_roles = [current_user.role, "all"]
     if current_user.role == "admin":
         broadcast_roles.append("btc")
@@ -58,6 +67,23 @@ def _visible_broadcast_ids(db: Session, current_user: User) -> List[int]:
     )
     if current_user.created_at is not None:
         broadcast_q = broadcast_q.filter(Notification.created_at >= current_user.created_at)
+    if skip_already_read or skip_already_deleted:
+        broadcast_q = broadcast_q.outerjoin(
+            NotificationRead,
+            and_(
+                NotificationRead.notification_id == Notification.id,
+                NotificationRead.user_id == current_user.id,
+            ),
+        )
+        if skip_already_read:
+            broadcast_q = broadcast_q.filter(NotificationRead.notification_id.is_(None))
+        elif skip_already_deleted:
+            broadcast_q = broadcast_q.filter(
+                or_(
+                    NotificationRead.notification_id.is_(None),
+                    NotificationRead.is_deleted == False,  # noqa: E712
+                )
+            )
     return [row[0] for row in broadcast_q.all()]
 
 
@@ -233,8 +259,8 @@ def mark_all_read(
         Notification.is_read == False,  # noqa: E712
     ).update({"is_read": True}, synchronize_session=False)
 
-    # 2. Broadcast notifications visible to this user's role (matching get_notifications scope)
-    broadcast_ids = _visible_broadcast_ids(db, current_user)
+    # 2. Broadcast notifications visible to this user's role (skip already-read/deleted receipts)
+    broadcast_ids = _visible_broadcast_ids(db, current_user, skip_already_read=True)
     _upsert_broadcast_reads(db, current_user.id, broadcast_ids, is_deleted=False)
 
     db.commit()
@@ -319,8 +345,8 @@ def delete_all_notifications(
         synchronize_session=False
     )
 
-    # 2. Mark all visible broadcast notifications deleted strictly for this user (matching get_notifications scope)
-    broadcast_ids = _visible_broadcast_ids(db, current_user)
+    # 2. Mark all visible broadcast notifications deleted strictly for this user (skip already-deleted receipts)
+    broadcast_ids = _visible_broadcast_ids(db, current_user, skip_already_deleted=True)
     _upsert_broadcast_reads(db, current_user.id, broadcast_ids, is_deleted=True)
 
     db.commit()

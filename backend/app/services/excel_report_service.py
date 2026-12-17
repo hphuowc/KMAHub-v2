@@ -18,6 +18,7 @@ _FORMULA_START_CHARS = ("=", "+", "-", "@")
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 _HEADER_FILL = PatternFill(start_color="8B0000", end_color="8B0000", fill_type="solid")
+_KMA_HEADER_FILL = PatternFill(start_color="9B1B1E", end_color="9B1B1E", fill_type="solid")
 _HEADER_FONT = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
 _BODY_FONT = Font(name="Calibri", size=11, color="111827")
 _ALT_ROW_FILL = PatternFill(start_color="F9FAFB", end_color="F9FAFB", fill_type="solid")
@@ -84,6 +85,7 @@ def _style_and_autosize_sheet(
     center_cols: Optional[set[int]] = None,
     min_width: int = 10,
     max_width: int = 52,
+    header_fill: Optional[PatternFill] = None,
 ) -> None:
     """Streams styled rows into a write-only worksheet with CWE-1236 formula sanitization."""
     center_set = center_cols or set()
@@ -110,10 +112,11 @@ def _style_and_autosize_sheet(
     center_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
     left_align = Alignment(horizontal="left", vertical="center", wrap_text=True)
 
+    effective_header_fill = header_fill or _HEADER_FILL
     header_cells = []
     for h_val in safe_headers:
         cell = WriteOnlyCell(ws, value=h_val)
-        cell.fill = _HEADER_FILL
+        cell.fill = effective_header_fill
         cell.font = _HEADER_FONT
         cell.alignment = header_align
         cell.border = _CELL_BORDER
@@ -353,7 +356,7 @@ def build_analytics_workbook(
             ["Tổng lượt đăng ký chính thức", int(ov.get("total_registrations", 0) or 0)],
             ["Tổng lượt hoàn thành điểm danh", int(ov.get("total_attended", 0) or 0)],
             ["Tỷ lệ hoàn thành (%)", f"{float(ov.get('completion_rate', 0) or 0):.1f}%"],
-            ["Tỷ lệ vắng mặt / No-show (%)", f"{float(ov.get('no_show_rate', 0) or 0):.1f}%"],
+            ["Tỷ lệ vắng mặt (%)", f"{float(ov.get('no_show_rate', 0) or 0):.1f}%"],
             ["Sinh viên tham gia (duy nhất)", int(ov.get("unique_students", 0) or 0)],
             ["Tổng ĐRL đã trao", int(ov.get("total_drl_awarded", 0) or 0)],
             ["ĐRL trung bình / SV tham gia", round(float(ov.get("avg_drl_per_student", 0) or 0), 2)],
@@ -424,6 +427,96 @@ def build_analytics_workbook(
             cat_rows,
             center_cols={2, 3, 4, 5, 6},
         )
+        return _workbook_to_bytes(wb)
+    finally:
+        _close_write_only_workbook(wb)
+
+
+def build_users_handover_workbook(
+    rows: Iterable[Dict[str, Any]],
+    *,
+    include_temp_password: bool = False,
+    title_hint: str = "",
+) -> io.BytesIO:
+    """
+    Builds a CWE-1236-sanitized write-only workbook (.xlsx) for Admin Account Directory
+    or Password-Reset Handover export matching KMA palette (#9B1B1E).
+    """
+    wb = Workbook(write_only=True)
+    try:
+        sheet_title = "PhieuBanGiaoTaiKhoan" if include_temp_password else "DanhSachTaiKhoan"
+        ws = wb.create_sheet(title=sheet_title)
+
+        last_col_header = "Mật khẩu bàn giao (đổi lần đầu)" if include_temp_password else "Ghi chú"
+        headers = [
+            "STT",
+            "MSSV / Tên đăng nhập",
+            "Họ và tên",
+            "Email học viện",
+            "Lớp",
+            "Khóa",
+            "Khoa / Đơn vị",
+            "Vai trò",
+            "Trạng thái TK",
+            "Trạng thái mật khẩu",
+            "Ảnh khuôn mặt",
+            last_col_header,
+        ]
+
+        data_rows: List[List[Any]] = []
+        for idx, item in enumerate(rows, start=1):
+            last_val = (
+                _get_field(item, "temp_password", "")
+                if include_temp_password
+                else _get_field(item, "note", "")
+            )
+            data_rows.append(
+                [
+                    idx,
+                    _get_field(item, "account_code", ""),
+                    _get_field(item, "full_name", ""),
+                    _get_field(item, "email", ""),
+                    _get_field(item, "class_name", ""),
+                    _get_field(item, "cohort", ""),
+                    _get_field(item, "faculty", ""),
+                    _get_field(item, "role_label", ""),
+                    _get_field(item, "account_status", ""),
+                    _get_field(item, "password_status", ""),
+                    _get_field(item, "face_status", ""),
+                    last_val,
+                ]
+            )
+
+        _style_and_autosize_sheet(
+            ws,
+            headers,
+            data_rows,
+            center_cols={1, 2, 5, 6, 8, 9, 10, 11},
+            header_fill=_KMA_HEADER_FILL,
+        )
+
+        if include_temp_password:
+            ws_guide = wb.create_sheet(title="HuongDanDangNhap")
+            guide_rows: List[List[Any]] = []
+            if title_hint:
+                guide_rows.append(["Thông tin đợt bàn giao", title_hint])
+            guide_rows.extend(
+                [
+                    ["Bước 1 — Truy cập hệ thống", "Đăng nhập cổng KMA Hub bằng MSSV / Tên đăng nhập hoặc Email học viện (@actvn.edu.vn) trong cột B hoặc cột D."],
+                    ["Bước 2 — Nhập mật khẩu bàn giao", "Sử dụng đúng mật khẩu tạm tại cột L (phân biệt chữ hoa, chữ thường, không thừa khoảng trắng)."],
+                    ["Bước 3 — Bắt buộc đổi mật khẩu", "Ngay sau khi đăng nhập lần đầu, hệ thống sẽ yêu cầu đổi sang mật khẩu cá nhân mới (tối thiểu 8 ký tự, không trùng MSSV/tên đăng nhập/email)."],
+                    ["Lưu ý bảo mật phiên đăng nhập", "Mọi phiên đăng nhập cũ của các tài khoản trong phiếu này đã bị thu hồi tự động khi xuất phiếu bàn giao."],
+                    ["Quản lý & bảo mật tệp", "Không chia sẻ công khai tệp bàn giao. Sau khi hoàn tất bàn giao cho sinh viên/BTC, hãy lưu trữ an toàn hoặc xóa bản sao không cần thiết."],
+                ]
+            )
+            _style_and_autosize_sheet(
+                ws_guide,
+                ["Mục", "Hướng dẫn chi tiết"],
+                guide_rows,
+                max_width=88,
+                header_fill=_KMA_HEADER_FILL,
+            )
+
         return _workbook_to_bytes(wb)
     finally:
         _close_write_only_workbook(wb)

@@ -15,6 +15,7 @@ from .btc_modules import (
 from .btc_modules.common import (  # Re-exported for tests & backward compatibility
     _BANNER_UPLOAD_LIMITER,
     _EVENT_CREATE_LIMITER,
+    _EVENT_NOTIFY_LIMITER,
     _assert_event_access,
     _assert_event_mutable,
     _assert_kiosk_phase_window,
@@ -33,6 +34,7 @@ __all__ = [
     "router",
     "_BANNER_UPLOAD_LIMITER",
     "_EVENT_CREATE_LIMITER",
+    "_EVENT_NOTIFY_LIMITER",
     "_assert_event_access",
     "_assert_event_mutable",
     "_assert_kiosk_phase_window",

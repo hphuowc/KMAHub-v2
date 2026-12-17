@@ -38,8 +38,9 @@ export default function UserImportModal({ open, onClose, onImported }) {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [hasUnsavedCreds]);
 
-  const failedRows = Array.isArray(importReport?.items)
-    ? importReport.items.filter(
+  const reportItems = Array.isArray(importReport?.items) ? importReport.items : [];
+  const failedRows = reportItems.length > 0
+    ? reportItems.filter(
         (it) => it.status !== 'created' && it.status !== 'skipped_duplicate'
       )
     : Array.isArray(importReport?.failed_rows)
@@ -315,7 +316,7 @@ export default function UserImportModal({ open, onClose, onImported }) {
 
             <div className="filter-tabs">
               {[
-                { key: 'all', label: `Tất cả (${importReport.items.length})` },
+                { key: 'all', label: `Tất cả (${reportItems.length})` },
                 { key: 'created', label: `Tạo mới (${importReport.created_count})` },
                 { key: 'skipped_duplicate', label: `Trùng (${importReport.skipped_count})` },
                 { key: 'error', label: `Lỗi (${importReport.error_count})` },
@@ -343,7 +344,7 @@ export default function UserImportModal({ open, onClose, onImported }) {
                   </tr>
                 </thead>
                 <tbody>
-                  {importReport.items
+                  {reportItems
                     .filter((it) => {
                       if (importFilter === 'all') return true;
                       if (importFilter === 'error') {

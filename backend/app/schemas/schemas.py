@@ -6,7 +6,7 @@ File: backend/app/schemas/schemas.py
 from datetime import datetime, date
 import math
 import re
-from typing import List, Optional, Any
+from typing import List, Literal, Optional, Any
 from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 
 _SAFE_EVENT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{3,50}$")
@@ -15,6 +15,7 @@ _SAFE_BANNER_URL_RE = re.compile(
 )
 _ALLOWED_EVENT_STATUSES = {"upcoming", "ongoing", "ended", "cancelled"}
 _USERNAME_FORMAT_RE = re.compile(r"^[a-zA-Z0-9._-]{3,50}$")
+_STUDENT_CODE_FORMAT_RE = re.compile(r"^[A-Za-z0-9._-]{3,20}$")
 _EMAIL_FORMAT_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
 _WEAK_PASSWORD_DENYLIST = {
     "123456",
@@ -141,6 +142,20 @@ class UserCreate(UserBase):
             raise ValueError("Định dạng email không hợp lệ.")
         return cleaned
 
+    @field_validator("student_code")
+    @classmethod
+    def validate_student_code_format(cls, val: Optional[str]) -> Optional[str]:
+        if val is None:
+            return None
+        cleaned = val.strip()
+        if not cleaned:
+            return None
+        if not _STUDENT_CODE_FORMAT_RE.match(cleaned):
+            raise ValueError(
+                "Mã sinh viên phải dài 3–20 ký tự ASCII và chỉ gồm chữ cái, số, dấu chấm (.), gạch dưới (_), gạch ngang (-)."
+            )
+        return cleaned
+
     @field_validator("password")
     @classmethod
     def validate_password_bytes(cls, val: Optional[str]) -> Optional[str]:
@@ -170,6 +185,20 @@ class UserUpdate(BaseModel):
         cleaned = val.strip()
         if not _EMAIL_FORMAT_RE.match(cleaned):
             raise ValueError("Định dạng email không hợp lệ.")
+        return cleaned
+
+    @field_validator("student_code")
+    @classmethod
+    def validate_student_code_format(cls, val: Optional[str]) -> Optional[str]:
+        if val is None:
+            return None
+        cleaned = val.strip()
+        if not cleaned:
+            return None
+        if not _STUDENT_CODE_FORMAT_RE.match(cleaned):
+            raise ValueError(
+                "Mã sinh viên phải dài 3–20 ký tự ASCII và chỉ gồm chữ cái, số, dấu chấm (.), gạch dưới (_), gạch ngang (-)."
+            )
         return cleaned
 
     @field_validator("password")
@@ -510,6 +539,7 @@ class PublicEventResponse(BaseModel):
     target_audience: Optional[str] = None
     status: str
     effective_status: str
+    registration_open: bool = True
     attendance_mode: str = "kiosk_qr"
     midcheck_enabled: bool = False
     agendas: List[AgendaItemSchema] = Field(default_factory=list)
@@ -855,3 +885,40 @@ class BtcMakeupBulkReviewRequest(BaseModel):
 
 class AdminFacesBulkDeleteRequest(BaseModel):
     user_ids: List[str] = Field(..., min_length=1, max_length=500)
+
+
+class AdminUsersExportRequest(BaseModel):
+    mode: Literal["directory", "reset_handover"] = "directory"
+    format: Literal["xlsx", "csv"] = "xlsx"
+    confirm_reset: bool = False
+    user_ids: Optional[List[str]] = Field(default=None, max_length=2000)
+    role: Optional[str] = Field(default=None, max_length=20)
+    cohort: Optional[str] = Field(default=None, max_length=30)
+    class_name: Optional[str] = Field(default=None, max_length=30)
+    faculty: Optional[str] = Field(default=None, max_length=100)
+    is_active: Optional[bool] = None
+    has_face: Optional[bool] = None
+    search: Optional[str] = Field(default=None, max_length=120)
+    sort_by: Optional[str] = Field(default="default", max_length=40)
+
+
+class BtcEventNotifyRequest(BaseModel):
+    target: Literal["registered", "waitlisted", "all"] = "registered"
+    title: str = Field(..., min_length=3, max_length=120)
+    content: str = Field(..., min_length=5, max_length=500)
+
+    @field_validator("title")
+    @classmethod
+    def validate_notify_title(cls, val: str) -> str:
+        cleaned = (val or "").strip()
+        if len(cleaned) < 3:
+            raise ValueError("Tiêu đề thông báo phải có ít nhất 3 ký tự.")
+        return cleaned
+
+    @field_validator("content")
+    @classmethod
+    def validate_notify_content(cls, val: str) -> str:
+        cleaned = (val or "").strip()
+        if len(cleaned) < 5:
+            raise ValueError("Nội dung thông báo phải có ít nhất 5 ký tự.")
+        return cleaned

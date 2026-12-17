@@ -95,7 +95,7 @@ const ADMIN_NAV_ITEMS = [
 export default function AdminLayout() {
   const { user } = useAuth();
   const displayName = user.userName || 'Quản trị viên Hệ thống';
-  const displaySub = user.email || user.userId || 'admin@actvn.edu.vn';
+  const displaySub = user.email || user.userId || '';
 
   return (
     <DashboardSidebarLayout

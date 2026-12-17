@@ -129,7 +129,7 @@ export default function KioskQrPage() {
       const httpStatus = Number(err?.status) || 0;
       const isClientBlock = httpStatus === 400 || httpStatus === 403 || httpStatus === 404;
       if (mountedRef.current && eventSeqRef.current === seq) {
-        const msg = err.message || 'Không thể tải mã Kiosk QR cho sự kiện này.';
+        const msg = err.message || 'Không thể tải mã QR điểm danh cho sự kiện này.';
         if (kioskRef.current && !isClientBlock) {
           setPollWarning(`Mất kết nối tạm thời với máy chủ (${msg}). Hệ thống đang tự động thử lại...`);
         } else {
@@ -150,7 +150,7 @@ export default function KioskQrPage() {
   }, [eventId]);
 
   useEffect(() => {
-    document.title = 'Màn hình Kiosk QR Hội trường — KMA Hub';
+    document.title = 'Màn hình QR điểm danh — KMA Hub';
     let cancelled = false;
     let timerId = null;
     stoppedRef.current = false;
@@ -313,7 +313,7 @@ export default function KioskQrPage() {
           <img src="/images/kma-logo.webp" alt="KMA Logo" style={{ width: 46, height: 46, objectFit: 'contain' }} />
           <div>
             <div style={{ fontSize: 12, fontWeight: 800, color: 'var(--color-primary)', letterSpacing: 1 }}>
-              HỌC VIỆN KỸ THUẬT MẬT MÃ | KMA HUB KIOSK QR
+              HỌC VIỆN KỸ THUẬT MẬT MÃ | MÃ QR ĐIỂM DANH
             </div>
             <h1 style={{ fontSize: 22, fontWeight: 800, color: 'var(--color-text-primary)', margin: 0 }}>
               {kiosk?.event_title || 'Màn hình chiếu QR Điểm danh'}
@@ -341,7 +341,7 @@ export default function KioskQrPage() {
       {loading ? (
         <div className="card">
           <div className="card-body" style={{ textAlign: 'center', padding: 60, color: 'var(--color-text-muted)' }}>
-            Đang khởi tạo mã Kiosk QR động...
+            Đang khởi tạo mã QR điểm danh...
           </div>
         </div>
       ) : !kiosk || error ? (
@@ -375,7 +375,7 @@ export default function KioskQrPage() {
         <>
           {pollWarning && (
             <div className="notice" style={{ borderColor: '#FDE68A', background: 'var(--color-warning-bg)' }}>
-              <div className="notice-title" style={{ color: 'var(--color-warning)' }}>Cảnh báo đồng bộ Kiosk QR</div>
+              <div className="notice-title" style={{ color: 'var(--color-warning)' }}>Cảnh báo đồng bộ mã QR</div>
               <p>{pollWarning}</p>
             </div>
           )}
@@ -419,7 +419,7 @@ export default function KioskQrPage() {
                   {qrDataUrl ? (
                     <img
                       src={qrDataUrl}
-                      alt={`Mã QR điểm danh động ${stepSec} giây`}
+                      alt="Mã QR điểm danh"
                       style={{
                         width: isFullscreen ? 'min(440px, 52vh)' : 'min(340px, 72vw)',
                         height: 'auto',
@@ -498,7 +498,7 @@ export default function KioskQrPage() {
                 </div>
 
                 <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)', fontWeight: 600 }}>
-                  Sinh viên đưa camera điện thoại vào khung QR để quét trực tiếp (tự động đổi sau mỗi {stepSec} giây).
+                  Sinh viên đưa camera điện thoại vào khung QR để quét trực tiếp.
                 </div>
               </>
             ) : (
@@ -507,7 +507,7 @@ export default function KioskQrPage() {
                   Phiên điểm danh đang đóng
                 </div>
                 <p style={{ fontSize: 14, maxWidth: 320, margin: '0 auto' }}>
-                  Bấm nút <strong>Mở Check-in{kiosk.midcheck_enabled ? ' / Giữa giờ' : ''} / Check-out</strong> ở bảng điều khiển phiên điểm danh để hiển thị mã QR động cho sinh viên quét.
+                  Bấm nút <strong>Mở Check-in{kiosk.midcheck_enabled ? ' / Giữa giờ' : ''} / Check-out</strong> ở bảng điều khiển phiên điểm danh để hiển thị mã QR cho sinh viên quét.
                 </p>
               </div>
             )}
@@ -580,7 +580,7 @@ export default function KioskQrPage() {
                     Mở <strong>Chrome (Android)</strong> hoặc <strong>Safari (iPhone)</strong>, đăng nhập <strong>KMA Hub</strong> và vào mục <strong>Điểm danh</strong> (không mở trực tiếp trong Zalo / Messenger).
                   </li>
                   <li>
-                    Hướng camera điện thoại quét <strong>mã QR động {stepSec} giây</strong> trên màn hình này.
+                    Hướng camera điện thoại quét <strong>mã QR điểm danh</strong> trên màn hình này.
                   </li>
                   <li>
                     Trong <strong>{sessionNonceTtlSec} giây</strong> sau khi quét: chụp <strong>Bước 1 (nhìn thẳng)</strong> → <strong>Bước 2 (quay nhẹ đầu TRÁI/PHẢI theo hướng dẫn)</strong> để hoàn tất điểm danh.

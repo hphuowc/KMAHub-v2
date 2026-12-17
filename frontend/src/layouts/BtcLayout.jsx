@@ -88,7 +88,7 @@ export default function BtcLayout() {
   );
 
   const displayName = user.userName || 'Ban Tổ Chức KMA';
-  const displaySub = user.email || user.userId || 'btc_doantruong@actvn.edu.vn';
+  const displaySub = user.email || user.userId || '';
 
   return (
     <DashboardSidebarLayout

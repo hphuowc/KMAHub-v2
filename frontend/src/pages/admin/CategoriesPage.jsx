@@ -363,7 +363,7 @@ export default function CategoriesPage() {
             </div>
             <div className="form-group">
               <label className="form-label" htmlFor="catSlug">
-                Màu sắc thẻ sự kiện (Theme)
+                Màu sắc thẻ sự kiện
               </label>
               <select
                 id="catSlug"

@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { KmaApi, isAbortError } from '../../core/api.js';
+import { normalizeVietnamIso } from '../../core/config.js';
 import {
   formatEventTimeRange,
   formatEventDateLabel,
@@ -219,6 +220,12 @@ export default function PublicEventPreviewPage() {
   const maxSeats = Number(ev.max_seats) || 0;
   const isFull = maxSeats > 0 && currentSeats >= maxSeats;
   const isRegOpen = ev.registration_open !== false;
+  const regDeadlineMs = ev.registration_deadline
+    ? new Date(normalizeVietnamIso(ev.registration_deadline)).getTime()
+    : Number.NaN;
+  const isPastRegDeadline =
+    Boolean(ev.registration_deadline) && !Number.isNaN(regDeadlineMs) && Date.now() > regDeadlineMs;
+  const canRegisterNow = isRegOpen && !isPastRegDeadline;
   const pct = maxSeats > 0 ? Math.min(100, Math.round((currentSeats / maxSeats) * 1000) / 10) : 0;
   const paragraphs = String(ev.description || '')
     .split('\n')
@@ -382,7 +389,7 @@ export default function PublicEventPreviewPage() {
                         </>
                       )}{' '}
                       bằng{' '}
-                      <strong>{isKiosk ? 'Kiosk QR + GPS khuôn viên + Khuôn mặt' : 'GPS + Khuôn mặt'}</strong> để
+                      <strong>{isKiosk ? 'QR hội trường + GPS + Khuôn mặt' : 'GPS + Khuôn mặt'}</strong> để
                       được cộng <strong>+{ev.drl_points ?? 0} ĐRL</strong>.
                     </p>
                   </div>
@@ -396,17 +403,19 @@ export default function PublicEventPreviewPage() {
                       <button type="button" className="btn btn-outline btn-block" disabled>
                         Sự kiện đã kết thúc
                       </button>
-                    ) : !isRegOpen && effectiveStatus === 'upcoming' ? (
+                    ) : !canRegisterNow && effectiveStatus === 'upcoming' ? (
                       <button type="button" className="btn btn-outline btn-block" onClick={handlePrimaryCta}>
                         {user.isAuthenticated
                           ? 'Đã đóng đăng ký — Xem chi tiết'
                           : 'Đã đóng đăng ký — Đăng nhập để xem'}
                       </button>
-                    ) : isFull && effectiveStatus === 'upcoming' ? (
-                      <button type="button" className="btn btn-outline btn-block" onClick={handlePrimaryCta}>
+                    ) : isFull && effectiveStatus === 'upcoming' && canRegisterNow ? (
+                      <button type="button" className="btn btn-primary btn-block" onClick={handlePrimaryCta}>
                         {user.isAuthenticated
-                          ? 'Đã đủ chỗ — Xem trong cổng Sinh viên'
-                          : 'Đã đủ chỗ — Đăng nhập để xem'}
+                          ? user.role === 'student'
+                            ? 'Vào danh sách chờ trong cổng Sinh viên'
+                            : 'Mở trang quản trị'
+                          : 'Đăng nhập để vào danh sách chờ'}
                       </button>
                     ) : (
                       <button type="button" className="btn btn-primary btn-block" onClick={handlePrimaryCta}>

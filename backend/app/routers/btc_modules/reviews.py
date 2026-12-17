@@ -86,13 +86,17 @@ def get_attendance_monitor(
         ev = log_row.event
         u = log_row.user
         ref_url = u.face_profile.image_url if (u and u.face_profile) else None
-        # Sync with media.py 90-day RBAC window: non-Admin BTC callers never receive broken 403 URLs
+        # Sync with media.py 90-day RBAC window: preserve ref_url for PENDING_REVIEW rows even if older than 90d
         if current_user.role != "admin":
             if (
                 not ev
                 or ev.moderation_status == "locked"
                 or ev.status == "cancelled"
-                or (ev.end_time is not None and ev.end_time < recent_cutoff)
+                or (
+                    log_row.validation_status != "PENDING_REVIEW"
+                    and ev.end_time is not None
+                    and ev.end_time < recent_cutoff
+                )
             ):
                 ref_url = None
         results.append(
@@ -189,7 +193,7 @@ def _apply_attendance_review(
     if label_out is not None:
         label_out["label"] = f"{student_code or student_name} | {att.check_type}"
 
-    _assert_event_mutable(ev, current_user)
+    _assert_event_mutable(ev, current_user, block_locked_for_all=(action == "approve"))
 
     if action == "reject":
         if att.validation_status == "INVALID":
@@ -751,7 +755,7 @@ def _apply_makeup_review(
     if label_out is not None:
         label_out["label"] = f"{stu_code or stu_name} | {makeup.check_type}"
 
-    _assert_event_mutable(ev, current_user)
+    _assert_event_mutable(ev, current_user, block_locked_for_all=is_approve)
     if makeup.status != "PENDING_REVIEW":
         if is_approve and makeup.status == "REJECTED" and current_user.role == "admin":
             if not clean_review_note:

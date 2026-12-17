@@ -3,7 +3,11 @@ import { KmaApi } from '../../../core/api.js';
 import { useFeedback } from '../../../context/FeedbackContext.jsx';
 import ProtectedImage from '../../../components/ProtectedImage.jsx';
 
-export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMode = 'overlay' }) {
+export default function HomeBannerPanel({
+  initialBannerUrl = '',
+  initialBannerMode = 'overlay',
+  onBannerSaved,
+}) {
   const { toast, confirm } = useFeedback();
 
   const [bannerUrl, setBannerUrl] = useState(initialBannerUrl);
@@ -61,10 +65,12 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
       fd.append('banner', bannerFile, bannerFile.name);
       fd.append('mode', bannerMode);
       const res = await KmaApi.uploadForm('/admin/system-config/home-banner', fd);
-      setBannerUrl(res?.home_banner_url || '');
+      const nextUrl = res?.home_banner_url || '';
+      setBannerUrl(nextUrl);
       const nextMode = res?.home_banner_mode === 'image_only' ? 'image_only' : 'overlay';
       setBannerMode(nextMode);
       setSavedBannerMode(nextMode);
+      onBannerSaved?.({ home_banner_url: nextUrl, home_banner_mode: nextMode });
       clearPendingBannerFile();
       toast.success(res?.message || 'Đã cập nhật banner trang chủ sinh viên thành công.');
     } catch (err) {
@@ -82,6 +88,7 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
       const nextMode = res?.home_banner_mode === 'image_only' ? 'image_only' : 'overlay';
       setBannerMode(nextMode);
       setSavedBannerMode(nextMode);
+      onBannerSaved?.({ home_banner_mode: nextMode });
       toast.success(res?.message || 'Đã lưu chế độ hiển thị banner trang chủ.');
     } catch (err) {
       toast.error(err.message || 'Không thể cập nhật chế độ hiển thị banner.');
@@ -107,6 +114,7 @@ export default function HomeBannerPanel({ initialBannerUrl = '', initialBannerMo
       setBannerUrl('');
       setBannerMode('overlay');
       setSavedBannerMode('overlay');
+      onBannerSaved?.({ home_banner_url: '', home_banner_mode: 'overlay' });
       clearPendingBannerFile();
       toast.success(res?.message || 'Đã khôi phục banner mặc định.');
     } catch (err) {

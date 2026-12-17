@@ -247,20 +247,34 @@ def _commit_bulk_faces_sync(
     updated_user_ids: List[str] = []
     final_url_by_user: dict[str, str] = {}
     try:
-        actor = worker_db.query(User).filter(User.id == actor_id).first()
         if valid_writes:
             valid_writes.sort(key=lambda w: (w["user_id"], w["seq"]))
             target_user_ids = sorted({w["user_id"] for w in valid_writes})
+            # Global lock order: lock targets + actor together in ascending User.id order
+            all_lock_ids = sorted(set(target_user_ids) | {actor_id})
 
             locked_user_by_id = {
                 u.id: u
                 for u in worker_db.query(User)
-                .filter(User.id.in_(target_user_ids))
+                .filter(User.id.in_(all_lock_ids))
                 .order_by(User.id)
                 .populate_existing()
                 .with_for_update()
                 .all()
             }
+            actor = locked_user_by_id.get(actor_id)
+            if not actor or not bool(actor.is_active):
+                worker_db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+                )
+            if actor.role != "admin":
+                worker_db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Bạn không có quyền thực hiện thao tác quản trị này.",
+                )
             locked_fp_by_user_id = {
                 fp.user_id: fp
                 for fp in worker_db.query(StudentFaceProfile)
@@ -384,27 +398,47 @@ def _commit_bulk_faces_sync(
                             student_code=stu_code,
                             full_name=stu_name,
                             status="success",
-                            message="Đã gán ảnh 1:1 & trích xuất vector ArcFace 512-D thành công."
+                            message="Đã gán ảnh khuôn mặt và trích xuất đặc trưng thành công."
                             if extracted_vec
-                            else "Đã gán ảnh 1:1 thành công.",
+                            else "Đã gán ảnh khuôn mặt thành công.",
                         ),
                     )
+                )
+
+        else:
+            actor = (
+                worker_db.query(User)
+                .filter(User.id == actor_id)
+                .populate_existing()
+                .with_for_update(read=True)
+                .first()
+            )
+            if not actor or not bool(actor.is_active):
+                worker_db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.",
+                )
+            if actor.role != "admin":
+                worker_db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Bạn không có quyền thực hiện thao tác quản trị này.",
                 )
 
         indexed_items.sort(key=lambda pair: pair[0])
         items = [item for _, item in indexed_items]
 
-        if actor is not None:
-            record_audit_log(
-                worker_db,
-                actor,
-                action="Nhập hàng loạt ảnh khuôn mặt sinh viên",
-                target=f"{total_files_seen} tệp ảnh",
-                detail=(
-                    f"Thành công: {success_count} | Bỏ qua đã có: {skipped_existing_count} | "
-                    f"Không khớp MSSV: {not_found_count} | Không thấy mặt: {no_face_count} | Lỗi tệp: {error_count}."
-                ),
-            )
+        record_audit_log(
+            worker_db,
+            actor,
+            action="Nhập hàng loạt ảnh khuôn mặt sinh viên",
+            target=f"{total_files_seen} tệp ảnh",
+            detail=(
+                f"Thành công: {success_count} | Bỏ qua đã có: {skipped_existing_count} | "
+                f"Không khớp MSSV: {not_found_count} | Không thấy mặt: {no_face_count} | Lỗi tệp: {error_count}."
+            ),
+        )
         worker_db.commit()
 
         resp = BulkFaceUploadResponse(

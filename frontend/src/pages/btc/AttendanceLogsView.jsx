@@ -147,8 +147,8 @@ export default function AttendanceLogsView({
                         }}
                       >
                         {row.liveness_passed
-                          ? `Live ✓ (${row.liveness_score}%)`
-                          : `Liveness ${row.liveness_score}%`}
+                          ? `Người thật ✓ (${row.liveness_score}%)`
+                          : `Xác thực thật ${row.liveness_score}%`}
                       </div>
                     )}
                   </td>
@@ -311,7 +311,7 @@ export default function AttendanceLogsView({
                   </strong>
                 </div>
                 <div>
-                  <span className="kma-mobile-kv-label">Khuôn mặt &amp; Liveness</span>
+                  <span className="kma-mobile-kv-label">Khuôn mặt</span>
                   <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
                     <strong
                       style={{
@@ -335,8 +335,8 @@ export default function AttendanceLogsView({
                         style={{ fontSize: 11, padding: '2px 7px' }}
                       >
                         {row.liveness_passed
-                          ? `Live ✓ (${row.liveness_score}%)`
-                          : `Liveness ${row.liveness_score}%`}
+                          ? `Người thật ✓ (${row.liveness_score}%)`
+                          : `Xác thực thật ${row.liveness_score}%`}
                       </span>
                     )}
                   </div>

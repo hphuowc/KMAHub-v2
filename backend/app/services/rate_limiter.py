@@ -10,6 +10,7 @@ from threading import Lock
 import time
 from typing import Any, Deque, Dict, Hashable, Optional
 from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
@@ -175,7 +176,15 @@ class TokenDenylist:
         try:
             existing = session.query(RevokedToken).filter(RevokedToken.jti == jti).first()
             if existing is None:
-                session.add(RevokedToken(jti=jti, expires_at=exp_dt, revoked_at=now_dt))
+                try:
+                    with session.begin_nested():
+                        session.add(RevokedToken(jti=jti, expires_at=exp_dt, revoked_at=now_dt))
+                        session.flush()
+                except IntegrityError:
+                    existing_dup = session.query(RevokedToken).filter(RevokedToken.jti == jti).first()
+                    if existing_dup is not None:
+                        existing_dup.expires_at = exp_dt
+                        existing_dup.revoked_at = now_dt
             else:
                 existing.expires_at = exp_dt
                 existing.revoked_at = now_dt

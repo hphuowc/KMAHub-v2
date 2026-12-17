@@ -142,8 +142,8 @@ export default function AccountInfoPage({ roleOverride }) {
       toast.error(msg);
       return;
     }
-    if (newPassword.length < 6) {
-      const msg = 'Mật khẩu mới phải có ít nhất 6 ký tự.';
+    if (newPassword.length < 8) {
+      const msg = 'Mật khẩu mới phải có ít nhất 8 ký tự.';
       setPwError(msg);
       toast.error(msg);
       return;
@@ -206,9 +206,7 @@ export default function AccountInfoPage({ roleOverride }) {
   const email = user.email || '';
   const cohort = user.cohort || 'Chưa cập nhật';
   const classCode = user.classCode || 'Chưa cập nhật';
-  const department =
-    user.department ||
-    (role === 'btc' ? 'Đoàn Thanh Niên Học viện KMA' : role === 'admin' ? 'Phòng Đào tạo & CNTT' : 'Chưa cập nhật');
+  const department = user.department || 'Chưa cập nhật';
   const avatarChar =
     role === 'btc'
       ? 'BTC'
@@ -592,7 +590,7 @@ export default function AccountInfoPage({ roleOverride }) {
         open={passwordModalOpen}
         onClose={closePasswordModal}
         title="Đổi mật khẩu tài khoản"
-        subtitle="Mật khẩu mới cần tối thiểu 6 ký tự"
+        subtitle="Mật khẩu mới cần tối thiểu 8 ký tự"
         maxWidth={460}
       >
         <form noValidate onSubmit={handlePasswordSubmit}>
@@ -637,7 +635,7 @@ export default function AccountInfoPage({ roleOverride }) {
                 className="form-input"
                 autoComplete="new-password"
                 placeholder="Nhập mật khẩu mới"
-                minLength={6}
+                minLength={8}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 required
@@ -663,7 +661,7 @@ export default function AccountInfoPage({ roleOverride }) {
                 className="form-input"
                 autoComplete="new-password"
                 placeholder="Xác nhận mật khẩu mới"
-                minLength={6}
+                minLength={8}
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 required

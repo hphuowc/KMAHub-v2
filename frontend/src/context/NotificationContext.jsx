@@ -11,11 +11,22 @@ const DEFAULT_ROUTE_BY_ROLE = {
   admin: '/admin/events',
 };
 
+const ALLOWED_ROUTE_PREFIXES_BY_ROLE = {
+  student: ['/student/'],
+  btc: ['/btc/'],
+  admin: ['/admin/', '/btc/events/'],
+};
+
 export function resolveNotificationRoute(rawRoute, role) {
   const fallback = DEFAULT_ROUTE_BY_ROLE[role] || '/student/home';
   if (!rawRoute || typeof rawRoute !== 'string') return fallback;
   const trimmed = rawRoute.trim();
-  if (!trimmed || /^\/\//.test(trimmed) || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+  if (
+    !trimmed ||
+    trimmed.includes('\\') ||
+    /^\/\//.test(trimmed) ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  ) {
     return fallback;
   }
   let cleaned = trimmed
@@ -24,7 +35,12 @@ export function resolveNotificationRoute(rawRoute, role) {
   if (!cleaned.startsWith('/')) {
     cleaned = '/' + cleaned;
   }
-  if (/^\/\//.test(cleaned)) {
+  if (/^\/\//.test(cleaned) || cleaned.includes('\\')) {
+    return fallback;
+  }
+  const pathname = cleaned.split(/[?#]/)[0];
+  const allowedPrefixes = ALLOWED_ROUTE_PREFIXES_BY_ROLE[role];
+  if (!allowedPrefixes || !allowedPrefixes.some((prefix) => pathname.startsWith(prefix))) {
     return fallback;
   }
   return cleaned;

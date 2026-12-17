@@ -175,6 +175,9 @@ export default function EventsPage() {
       broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể nhân bản sự kiện.');
+      if (err?.status === 404 || err?.status === 409) {
+        loadEvents(true);
+      }
     } finally {
       setBusyEventIds((prev) => {
         const next = new Set(prev);
@@ -196,6 +199,9 @@ export default function EventsPage() {
       broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể thay đổi trạng thái đăng ký.');
+      if (err?.status === 404 || err?.status === 409) {
+        loadEvents(true);
+      }
     } finally {
       setBusyEventIds((prev) => {
         const next = new Set(prev);
@@ -228,6 +234,9 @@ export default function EventsPage() {
       broadcastEventsChanged();
     } catch (err) {
       toast.error(err.message || 'Không thể xóa sự kiện.');
+      if (err?.status === 404 || err?.status === 409) {
+        loadEvents(true);
+      }
     } finally {
       setBusyEventIds((prev) => {
         const next = new Set(prev);
@@ -505,7 +514,7 @@ export default function EventsPage() {
                         <div style={{ fontSize: 12, color: 'var(--color-text-muted)', marginTop: 2, lineHeight: 1.35 }}>
                           {ev.location_name || 'Học viện KMA'} | +{ev.drl_points ?? 0} ĐRL |{' '}
                           <span style={{ color: 'var(--color-primary)', fontWeight: 600 }}>
-                            {ev.attendance_mode === 'gps_only' ? 'GPS ngoài trời' : 'Kiosk QR 5s'}
+                            {ev.attendance_mode === 'gps_only' ? 'GPS ngoài trời' : 'QR hội trường'}
                           </span>
                         </div>
                       </td>
@@ -572,7 +581,10 @@ export default function EventsPage() {
                           >
                             Điểm danh
                           </Link>
-                          {ev.attendance_mode !== 'gps_only' && ev.moderation_status !== 'locked' && ev.status !== 'ended' && (
+                          {ev.attendance_mode !== 'gps_only' &&
+                            ev.moderation_status !== 'locked' &&
+                            ev.status !== 'ended' &&
+                            ev.status !== 'cancelled' && (
                             <Link
                               to={`/btc/events/${encodeURIComponent(ev.id)}/kiosk`}
                               className="btn btn-primary btn-sm"
@@ -687,12 +699,17 @@ export default function EventsPage() {
                     <div>
                       {ev.location_name || 'Học viện KMA'} | +{ev.drl_points ?? 0} ĐRL |{' '}
                       <strong style={{ color: 'var(--color-primary)' }}>
-                        {ev.attendance_mode === 'gps_only' ? 'GPS ngoài trời' : 'Kiosk QR'}
+                        {ev.attendance_mode === 'gps_only' ? 'GPS ngoài trời' : 'QR hội trường'}
                       </strong>
                     </div>
                     <div>{formatEventTimeRange(ev.start_time, ev.end_time)}</div>
                     <div>
                       Đăng ký: <strong>{ev.current_seats ?? 0}</strong>/{ev.max_seats ?? 0}
+                      {(ev.waitlist_count ?? 0) > 0 && (
+                        <span style={{ color: 'var(--color-warning)', fontWeight: 600, marginLeft: 6 }}>
+                          (+{ev.waitlist_count} chờ)
+                        </span>
+                      )}
                       {ev.registration_open === false && ev.status !== 'ended' && (
                         <span style={{ color: 'var(--color-warning)', marginLeft: 6 }}>(Đã đóng ĐK)</span>
                       )}
@@ -719,7 +736,10 @@ export default function EventsPage() {
                     >
                       Điểm danh
                     </Link>
-                    {ev.attendance_mode !== 'gps_only' && ev.moderation_status !== 'locked' && ev.status !== 'ended' && (
+                    {ev.attendance_mode !== 'gps_only' &&
+                      ev.moderation_status !== 'locked' &&
+                      ev.status !== 'ended' &&
+                      ev.status !== 'cancelled' && (
                       <Link
                         to={`/btc/events/${encodeURIComponent(ev.id)}/kiosk`}
                         className="btn btn-primary btn-sm"

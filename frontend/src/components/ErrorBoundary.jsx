@@ -14,7 +14,9 @@ export default class ErrorBoundary extends Component {
   }
 
   componentDidCatch(error, info) {
-    console.error('[KMA Hub ErrorBoundary]', error, info);
+    if (import.meta.env.DEV) {
+      console.error('[KMA Hub ErrorBoundary]', error, info);
+    }
   }
 
   componentDidUpdate(prevProps) {

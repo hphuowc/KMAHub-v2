@@ -1,4 +1,6 @@
 import { useState, useMemo } from 'react';
+import { useClientPagination } from '../../hooks/useClientPagination.js';
+import Pagination from '../../components/Pagination.jsx';
 import LoadErrorState from '../../components/LoadErrorState.jsx';
 
 export default function AnalyticsTab({
@@ -7,6 +9,10 @@ export default function AnalyticsTab({
   loadError,
   onRetry,
   categories,
+  isAdmin = false,
+  organizerOptions = [],
+  organizerFilter = 'all',
+  onOrganizerChange,
   semesters,
   availableYears,
   semesterFilter,
@@ -48,6 +54,14 @@ export default function AnalyticsTab({
     if (orgDimension === 'class') return Array.isArray(data.by_class) ? data.by_class : [];
     return Array.isArray(data.by_faculty) ? data.by_faculty : [];
   }, [data, orgDimension]);
+
+  const {
+    page: orgPage,
+    setPage: setOrgPage,
+    pageSize: orgPageSize,
+    setPageSize: setOrgPageSize,
+    pagedItems: pagedOrgRows,
+  } = useClientPagination(orgRows, { initialPageSize: 10 });
 
   const maxMonthlyValue = useMemo(() => {
     const m = Math.max(
@@ -108,6 +122,23 @@ export default function AnalyticsTab({
                 </option>
               ))}
             </select>
+
+            {isAdmin && organizerOptions.length > 0 && onOrganizerChange && (
+              <select
+                className="form-select"
+                style={{ width: 220 }}
+                aria-label="Lọc thống kê theo Đơn vị tổ chức (BTC)"
+                value={organizerFilter}
+                onChange={(e) => onOrganizerChange(e.target.value)}
+              >
+                <option value="all">Tất cả đơn vị tổ chức (BTC)</option>
+                {organizerOptions.map((org) => (
+                  <option key={org.id} value={org.id}>
+                    {org.name}
+                  </option>
+                ))}
+              </select>
+            )}
 
             {MonthYearFilterComponent && (
               <MonthYearFilterComponent
@@ -179,7 +210,7 @@ export default function AnalyticsTab({
               </div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Tỷ lệ vắng (No-show)</div>
+              <div className="stat-label">Tỷ lệ vắng mặt</div>
               <div
                 className="stat-value"
                 style={{
@@ -309,7 +340,10 @@ export default function AnalyticsTab({
                       type="button"
                       className={`filter-tab${orgDimension === d.key ? ' active' : ''}`}
                       style={{ padding: '4px 10px', fontSize: 12 }}
-                      onClick={() => setOrgDimension(d.key)}
+                      onClick={() => {
+                        setOrgDimension(d.key);
+                        setOrgPage(1);
+                      }}
                     >
                       {d.label}
                     </button>
@@ -331,8 +365,8 @@ export default function AnalyticsTab({
                         </tr>
                       </thead>
                       <tbody>
-                        {orgRows.slice(0, 20).map((r) => (
-                          <tr key={r.name}>
+                        {pagedOrgRows.map((r, idx) => (
+                          <tr key={`${r.name}-${idx}`}>
                             <td>
                               <div style={{ fontWeight: 700, fontSize: 13 }}>{r.name}</div>
                               <div style={{ fontSize: 11.5, color: 'var(--color-text-muted)' }}>
@@ -359,6 +393,16 @@ export default function AnalyticsTab({
                       </tbody>
                     </table>
                   </div>
+                )}
+                {orgRows.length > 0 && (
+                  <Pagination
+                    page={orgPage}
+                    totalItems={orgRows.length}
+                    pageSize={orgPageSize}
+                    onPageChange={setOrgPage}
+                    onPageSizeChange={setOrgPageSize}
+                    itemLabel={orgDimensionLabel.toLowerCase()}
+                  />
                 )}
               </div>
             </div>
@@ -450,7 +494,7 @@ export default function AnalyticsTab({
 
             <div className="card">
               <div className="card-header">
-                <h3 style={{ fontSize: 16, margin: 0 }}>4b. Cảnh báo tỷ lệ vắng mặt (No-show) cao</h3>
+                <h3 style={{ fontSize: 16, margin: 0 }}>4b. Cảnh báo tỷ lệ vắng mặt cao</h3>
               </div>
               <div className="card-body" style={{ padding: 0 }}>
                 {highNoShowEvents.length === 0 ? (
@@ -462,7 +506,7 @@ export default function AnalyticsTab({
                         <tr>
                           <th>Sự kiện</th>
                           <th style={{ textAlign: 'center' }}>Vắng / ĐK</th>
-                          <th style={{ textAlign: 'right' }}>No-show</th>
+                          <th style={{ textAlign: 'right' }}>Vắng mặt</th>
                         </tr>
                       </thead>
                       <tbody>

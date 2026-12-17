@@ -13,6 +13,7 @@ import LoadErrorState from '../../components/LoadErrorState.jsx';
 import ProtectedImage from '../../components/ProtectedImage.jsx';
 import UserFormModal from './users/UserFormModal.jsx';
 import UserImportModal from './users/UserImportModal.jsx';
+import UserExportModal from './users/UserExportModal.jsx';
 import FaceUploadModal from './system/FaceUploadModal.jsx';
 
 const ROLE_LABELS = {
@@ -97,6 +98,7 @@ export default function UsersPage() {
   const [userModalOpen, setUserModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState(null);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [exportModalState, setExportModalState] = useState(null); // null | { scope: 'filtered' | 'selected' }
 
   const [credentialModal, setCredentialModal] = useState(null);
   const [copiedCredential, setCopiedCredential] = useState(false);
@@ -141,6 +143,7 @@ export default function UsersPage() {
     enabled:
       !userModalOpen &&
       !importModalOpen &&
+      !exportModalState &&
       !credentialModal &&
       !faceUser &&
       !faceUploadTarget &&
@@ -156,6 +159,16 @@ export default function UsersPage() {
           (u.id && currentUser.userId && u.id.toLowerCase() === currentUser.userId.toLowerCase())
       ),
     [currentUser.dbUserId, currentUser.email, currentUser.userId]
+  );
+
+  const activeBtcCount = useMemo(
+    () => users.filter((u) => u.role === 'btc' && u.status === 'active').length,
+    [users]
+  );
+
+  const isLastActiveBtc = useCallback(
+    (u) => Boolean(u && u.role === 'btc' && u.status === 'active' && activeBtcCount <= 1),
+    [activeBtcCount]
   );
 
   const roleCounts = useMemo(
@@ -347,17 +360,28 @@ export default function UsersPage() {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
 
+    const selectedActiveBtcCount = users.filter(
+      (u) => selectedIds.has(u.dbId) && u.role === 'btc' && u.status === 'active'
+    ).length;
+    const willRetainLastBtc =
+      (action === 'lock' || action === 'delete') &&
+      activeBtcCount > 0 &&
+      selectedActiveBtcCount >= activeBtcCount;
+    const btcRetentionNote = willRetainLastBtc
+      ? ' Hệ thống sẽ tự động giữ lại 1 tài khoản Ban Tổ Chức đang hoạt động.'
+      : '';
+
     const actionMeta = {
       delete: {
         title: `Xóa ${ids.length} tài khoản đã chọn`,
-        message: `Bạn có chắc chắn muốn xóa vĩnh viễn ${ids.length} tài khoản đã chọn khỏi hệ thống? Ảnh khuôn mặt liên kết với các tài khoản này cũng sẽ bị xóa theo.`,
+        message: `Bạn có chắc chắn muốn xóa vĩnh viễn ${ids.length} tài khoản đã chọn khỏi hệ thống? Ảnh khuôn mặt liên kết với các tài khoản này cũng sẽ bị xóa theo.${btcRetentionNote}`,
         confirmText: 'Xóa đã chọn',
         danger: true,
         verb: 'xóa',
       },
       lock: {
         title: `Khóa ${ids.length} tài khoản đã chọn`,
-        message: `${ids.length} tài khoản đã chọn sẽ bị khóa và không thể đăng nhập hay điểm danh. Bạn muốn tiếp tục?`,
+        message: `${ids.length} tài khoản đã chọn sẽ bị khóa và không thể đăng nhập hay điểm danh.${btcRetentionNote} Bạn muốn tiếp tục?`,
         confirmText: 'Khóa đã chọn',
         danger: true,
         verb: 'khóa',
@@ -382,6 +406,7 @@ export default function UsersPage() {
     setBulkBusy(true);
     let totalSucceeded = 0;
     let totalSkipped = 0;
+    const skippedReasons = new Set();
     try {
       const CHUNK = 500;
       for (let i = 0; i < ids.length; i += CHUNK) {
@@ -392,19 +417,30 @@ export default function UsersPage() {
         });
         totalSucceeded += Number(res?.succeeded_count ?? 0);
         totalSkipped += Number(res?.skipped_count ?? 0);
+        if (Array.isArray(res?.skipped)) {
+          res.skipped.forEach((item) => {
+            const reason = item?.reason || item?.message;
+            if (reason && typeof reason === 'string') skippedReasons.add(reason.trim());
+          });
+        }
       }
 
       await loadUsersFromBackend();
       handleClearSelection();
 
+      const reasonDetail =
+        skippedReasons.size > 0 ? ` (${Array.from(skippedReasons).slice(0, 2).join('; ')})` : '';
+
       if (totalSucceeded > 0 && totalSkipped > 0) {
         toast.warning(
-          `Đã ${actionMeta.verb} thành công ${totalSucceeded} tài khoản (bỏ qua ${totalSkipped} tài khoản).`
+          `Đã ${actionMeta.verb} thành công ${totalSucceeded} tài khoản (bỏ qua ${totalSkipped} tài khoản)${reasonDetail}.`
         );
       } else if (totalSucceeded > 0) {
         toast.success(`Đã ${actionMeta.verb} thành công ${totalSucceeded} tài khoản.`);
       } else {
-        toast.warning(`Không có tài khoản nào được ${actionMeta.verb} (bỏ qua ${totalSkipped}).`);
+        toast.warning(
+          `Không có tài khoản nào được ${actionMeta.verb} (bỏ qua ${totalSkipped})${reasonDetail}.`
+        );
       }
     } catch (err) {
       if (totalSucceeded > 0) {
@@ -468,6 +504,10 @@ export default function UsersPage() {
       return;
     }
     const isLocked = u.status === 'locked';
+    if (!isLocked && isLastActiveBtc(u)) {
+      toast.warning('Cần giữ lại ít nhất 1 tài khoản Ban Tổ Chức đang hoạt động.');
+      return;
+    }
     const ok = await confirm({
       title: isLocked ? 'Mở khóa tài khoản' : 'Khóa tài khoản',
       message: isLocked
@@ -488,6 +528,9 @@ export default function UsersPage() {
       toast.info(isLocked ? `Đã mở khóa tài khoản ${u.id}.` : `Đã khóa tài khoản ${u.id}.`);
     } catch (err) {
       toast.error(err.message || 'Không thể cập nhật trạng thái tài khoản.');
+      if (err?.status === 404 || err?.status === 409) {
+        loadUsersFromBackend(true);
+      }
     } finally {
       removeBusyUser(u.dbId);
     }
@@ -531,6 +574,9 @@ export default function UsersPage() {
       }
     } catch (err) {
       toast.error(err.message || 'Không thể đặt lại mật khẩu.');
+      if (err?.status === 404 || err?.status === 409) {
+        loadUsersFromBackend(true);
+      }
     } finally {
       removeBusyUser(u.dbId);
     }
@@ -540,6 +586,10 @@ export default function UsersPage() {
     if (busyUserIds.has(u.dbId)) return;
     if (isSelfUser(u)) {
       toast.error('Không thể tự xóa tài khoản đang đăng nhập.');
+      return;
+    }
+    if (isLastActiveBtc(u)) {
+      toast.warning('Cần giữ lại ít nhất 1 tài khoản Ban Tổ Chức đang hoạt động.');
       return;
     }
 
@@ -566,6 +616,9 @@ export default function UsersPage() {
       toast.success(res?.message || `Đã xóa tài khoản ${u.id} (${u.name}).`);
     } catch (err) {
       toast.error(err.message || 'Không thể xóa tài khoản khỏi hệ thống.');
+      if (err?.status === 404 || err?.status === 409) {
+        loadUsersFromBackend(true);
+      }
     } finally {
       removeBusyUser(u.dbId);
     }
@@ -598,7 +651,15 @@ export default function UsersPage() {
             Quản lý tài khoản &amp; Phân quyền
           </h1>
         </div>
-        <div style={{ display: 'flex', gap: 10 }}>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            disabled={visibleUsers.length === 0}
+            onClick={() => setExportModalState({ scope: 'filtered' })}
+          >
+            Xuất danh sách
+          </button>
           <button
             type="button"
             className="btn btn-outline btn-sm"
@@ -781,6 +842,14 @@ export default function UsersPage() {
         >
           <button
             type="button"
+            className="btn btn-primary btn-sm"
+            disabled={bulkBusy}
+            onClick={() => setExportModalState({ scope: 'selected' })}
+          >
+            Xuất đã chọn
+          </button>
+          <button
+            type="button"
             className="btn btn-outline btn-sm"
             disabled={bulkBusy}
             onClick={() => handleBulkAction('lock')}
@@ -842,6 +911,7 @@ export default function UsersPage() {
                   const roleInfo = ROLE_LABELS[u.role] || ROLE_LABELS.student;
                   const isLocked = u.status === 'locked';
                   const selfAccount = isSelfUser(u);
+                  const lastActiveBtc = isLastActiveBtc(u);
                   const isBusy = busyUserIds.has(u.dbId);
                   const isSelected = selectedIds.has(u.dbId);
                   return (
@@ -930,8 +1000,16 @@ export default function UsersPage() {
                             type="button"
                             className="btn btn-outline btn-sm"
                             style={compactBtn}
-                            disabled={selfAccount || isBusy}
-                            title={selfAccount ? 'Không thể tự khóa tài khoản đang đăng nhập' : isLocked ? 'Mở khóa tài khoản' : 'Khóa tài khoản'}
+                            disabled={selfAccount || isBusy || (!isLocked && lastActiveBtc)}
+                            title={
+                              selfAccount
+                                ? 'Không thể tự khóa tài khoản đang đăng nhập'
+                                : !isLocked && lastActiveBtc
+                                ? 'Cần giữ lại ít nhất 1 tài khoản Ban Tổ Chức đang hoạt động'
+                                : isLocked
+                                ? 'Mở khóa tài khoản'
+                                : 'Khóa tài khoản'
+                            }
                             onClick={() => handleToggleLock(u)}
                           >
                             {isLocked ? 'Mở khóa' : 'Khóa'}
@@ -940,8 +1018,14 @@ export default function UsersPage() {
                             type="button"
                             className="btn btn-danger btn-sm"
                             style={compactBtn}
-                            disabled={selfAccount || isBusy}
-                            title={selfAccount ? 'Không thể tự xóa tài khoản đang đăng nhập' : 'Xóa tài khoản'}
+                            disabled={selfAccount || isBusy || lastActiveBtc}
+                            title={
+                              selfAccount
+                                ? 'Không thể tự xóa tài khoản đang đăng nhập'
+                                : lastActiveBtc
+                                ? 'Cần giữ lại ít nhất 1 tài khoản Ban Tổ Chức đang hoạt động'
+                                : 'Xóa tài khoản'
+                            }
                             onClick={() => handleDeleteUser(u)}
                           >
                             Xóa
@@ -979,6 +1063,7 @@ export default function UsersPage() {
               const roleInfo = ROLE_LABELS[u.role] || ROLE_LABELS.student;
               const isLocked = u.status === 'locked';
               const selfAccount = isSelfUser(u);
+              const lastActiveBtc = isLastActiveBtc(u);
               const isBusy = busyUserIds.has(u.dbId);
               const isSelected = selectedIds.has(u.dbId);
               return (
@@ -1047,7 +1132,16 @@ export default function UsersPage() {
                       type="button"
                       className="btn btn-outline btn-sm"
                       style={compactBtn}
-                      disabled={selfAccount || isBusy}
+                      disabled={selfAccount || isBusy || (!isLocked && lastActiveBtc)}
+                      title={
+                        selfAccount
+                          ? 'Không thể tự khóa tài khoản đang đăng nhập'
+                          : !isLocked && lastActiveBtc
+                          ? 'Cần giữ lại ít nhất 1 tài khoản Ban Tổ Chức đang hoạt động'
+                          : isLocked
+                          ? 'Mở khóa tài khoản'
+                          : 'Khóa tài khoản'
+                      }
                       onClick={() => handleToggleLock(u)}
                     >
                       {isLocked ? 'Mở khóa' : 'Khóa'}
@@ -1056,7 +1150,14 @@ export default function UsersPage() {
                       type="button"
                       className="btn btn-danger btn-sm"
                       style={compactBtn}
-                      disabled={selfAccount || isBusy}
+                      disabled={selfAccount || isBusy || lastActiveBtc}
+                      title={
+                        selfAccount
+                          ? 'Không thể tự xóa tài khoản đang đăng nhập'
+                          : lastActiveBtc
+                          ? 'Cần giữ lại ít nhất 1 tài khoản Ban Tổ Chức đang hoạt động'
+                          : 'Xóa tài khoản'
+                      }
                       onClick={() => handleDeleteUser(u)}
                     >
                       Xóa
@@ -1083,9 +1184,34 @@ export default function UsersPage() {
         open={userModalOpen}
         editingUser={editingUser}
         isEditingSelf={Boolean(editingUser && isSelfUser(editingUser))}
+        isLastActiveBtc={Boolean(editingUser && isLastActiveBtc(editingUser))}
         onClose={() => setUserModalOpen(false)}
         onSaved={handleUserSaved}
         onShowCredential={openOneTimeCredentialModal}
+      />
+
+      {/* Modal Xuất danh sách / Phiếu bàn giao */}
+      <UserExportModal
+        open={Boolean(exportModalState)}
+        scope={exportModalState?.scope || 'filtered'}
+        targetUsers={
+          exportModalState?.scope === 'selected'
+            ? visibleUsers.filter((u) => selectedIds.has(u.dbId))
+            : visibleUsers
+        }
+        filters={{
+          role: roleFilter,
+          cohort: cohortFilter,
+          className: classFilter,
+          faculty: facultyFilter,
+          status: statusFilter,
+          face: faceFilter,
+          search: searchTerm,
+          sortBy,
+        }}
+        isSelfUser={isSelfUser}
+        onClose={() => setExportModalState(null)}
+        onResetCompleted={() => loadUsersFromBackend(true)}
       />
 
       {/* Modal Nhập Excel (.xlsx) / CSV */}

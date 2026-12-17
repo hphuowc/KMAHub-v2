@@ -384,7 +384,7 @@ export default function LocationsPage() {
               <Suspense
                 fallback={
                   <div style={{ padding: 20, textAlign: 'center', color: 'var(--color-text-muted)' }}>
-                    Đang tải bản đồ TrackAsia...
+                    Đang tải bản đồ...
                   </div>
                 }
               >

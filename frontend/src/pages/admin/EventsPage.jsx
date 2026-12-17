@@ -100,7 +100,7 @@ export default function EventsPage() {
 
   useLiveSync(() => loadEvents(true), {
     intervalMs: 30000,
-    enabled: !reasonModal && !bulkBusy,
+    enabled: !reasonModal && !bulkBusy && busyEventIds.size === 0 && !detailEvent,
   });
 
   const filtered = useMemo(() => {
@@ -265,6 +265,7 @@ export default function EventsPage() {
           { moderation_status: 'approved', reason: 'Admin mở khóa sự kiện.' }
         );
         setEvents((prev) => prev.map((item) => (item.id === ev.id ? updated : item)));
+        setDetailEvent((prev) => (prev?.id === ev.id ? updated : prev));
         broadcastEventsChanged();
         toast.success(`Đã mở khóa sự kiện "${ev.title}".`);
       } catch (err) {
@@ -303,7 +304,7 @@ export default function EventsPage() {
         warningBody:
           (ev.delete_block_reason || 'Sự kiện đã phát sinh dữ liệu điểm danh hoặc đang diễn ra.') +
           ` Hiện có ${regCount} sinh viên đăng ký (${attCount} SV đã điểm danh hợp lệ). Xóa cưỡng bức sẽ xóa sạch toàn bộ bản ghi điểm danh, đơn bù, ảnh minh chứng và điểm rèn luyện liên quan — không thể hoàn tác!`,
-        message: 'Nhập lý do xóa cưỡng bức (ví dụ: Dọn sự kiện test hệ thống) để ghi nhật ký kiểm toán:',
+        message: 'Nhập lý do xóa sự kiện:',
         placeholder: 'Nhập lý do xóa cưỡng bức...',
         confirmText: 'Xóa cưỡng bức vĩnh viễn',
         danger: true,
@@ -355,6 +356,7 @@ export default function EventsPage() {
             { moderation_status: 'locked', reason: trimmed }
           );
           setEvents((prev) => prev.map((item) => (item.id === ev.id ? updated : item)));
+          setDetailEvent((prev) => (prev?.id === ev.id ? updated : prev));
           broadcastEventsChanged();
           toast.warning(`Đã tạm khóa sự kiện "${ev.title}".`);
           setReasonModal(null);
@@ -723,12 +725,15 @@ export default function EventsPage() {
                             alignItems: 'center',
                           }}
                         >
-                          {ev.attendance_mode === 'kiosk_qr' && (
+                          {ev.attendance_mode === 'kiosk_qr' &&
+                            !isLocked &&
+                            ev.status !== 'ended' &&
+                            ev.status !== 'cancelled' && (
                             <Link
                               to={`/btc/events/${encodeURIComponent(ev.id)}/kiosk`}
                               className="btn btn-outline btn-sm"
                               style={compactBtn}
-                              title="Mở màn hình chiếu Kiosk QR"
+                              title="Mở màn hình QR điểm danh"
                             >
                               QR
                             </Link>
@@ -840,6 +845,11 @@ export default function EventsPage() {
                       <span className="kma-mobile-kv-label">Đăng ký</span>
                       <strong>
                         {ev.current_seats ?? 0} / {ev.max_seats ?? 0} SV
+                        {(ev.waitlist_count ?? 0) > 0 && (
+                          <span style={{ color: 'var(--color-warning)', fontWeight: 600, marginLeft: 4 }}>
+                            (+{ev.waitlist_count} chờ)
+                          </span>
+                        )}
                       </strong>
                     </div>
                     <div>
@@ -851,7 +861,10 @@ export default function EventsPage() {
                   </div>
 
                   <div className="kma-mobile-card-actions">
-                    {ev.attendance_mode === 'kiosk_qr' && (
+                    {ev.attendance_mode === 'kiosk_qr' &&
+                      !isLocked &&
+                      ev.status !== 'ended' &&
+                      ev.status !== 'cancelled' && (
                       <Link
                         to={`/btc/events/${encodeURIComponent(ev.id)}/kiosk`}
                         className="btn btn-outline btn-sm"
@@ -912,7 +925,10 @@ export default function EventsPage() {
         maxWidth={580}
         footer={
           <>
-            {detailEvent?.attendance_mode === 'kiosk_qr' && (
+            {detailEvent?.attendance_mode === 'kiosk_qr' &&
+              detailEvent.moderation_status !== 'locked' &&
+              detailEvent.status !== 'ended' &&
+              detailEvent.status !== 'cancelled' && (
               <Link
                 to={`/btc/events/${encodeURIComponent(detailEvent.id)}/kiosk`}
                 className="btn btn-outline btn-sm"
