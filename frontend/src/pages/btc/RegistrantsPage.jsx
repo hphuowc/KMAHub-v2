@@ -382,7 +382,16 @@ export default function RegistrantsPage() {
     if (!selectedId || busyWaitlistUserId) return;
     const ok = await confirm({
       title: 'Đôn sinh viên vào danh sách chính thức',
-      message: `Xác nhận đôn ${entry.full_name} (${entry.student_code}) từ vị trí #${entry.position} sang danh sách tham gia chính thức?`,
+      message: (
+        <>
+          Xác nhận đôn{' '}
+          <strong style={{ color: 'var(--color-text-primary)' }}>{entry.full_name}</strong>{' '}
+          (<strong style={{ color: 'var(--color-text-primary)' }}>{entry.student_code}</strong>) từ
+          vị trí{' '}
+          <strong style={{ color: 'var(--color-text-primary)' }}>#{entry.position}</strong> sang
+          danh sách tham gia chính thức?
+        </>
+      ),
       confirmText: 'Đôn chính thức',
       cancelText: 'Hủy',
     });
@@ -407,7 +416,14 @@ export default function RegistrantsPage() {
     if (!selectedId || busyWaitlistUserId) return;
     const ok = await confirm({
       title: 'Gỡ khỏi danh sách chờ',
-      message: `Bạn có chắc muốn gỡ ${entry.full_name} (${entry.student_code}) khỏi danh sách chờ sự kiện này?`,
+      message: (
+        <>
+          Bạn có chắc muốn gỡ{' '}
+          <strong style={{ color: 'var(--color-text-primary)' }}>{entry.full_name}</strong>{' '}
+          (<strong style={{ color: 'var(--color-text-primary)' }}>{entry.student_code}</strong>) khỏi
+          danh sách chờ sự kiện này?
+        </>
+      ),
       confirmText: 'Gỡ khỏi chờ',
       cancelText: 'Đóng',
       danger: true,

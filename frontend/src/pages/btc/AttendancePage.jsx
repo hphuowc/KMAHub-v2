@@ -319,7 +319,18 @@ export default function AttendancePage() {
     if (reviewBusy || isEventLocked) return;
     const ok = await confirm({
       title: 'Phê duyệt điểm danh ngoại lệ',
-      message: `Xác nhận duyệt lượt ${phaseLabelVN(row.check_type, { short: true, fallback: row.check_type || '—' })} cho sinh viên ${row.student_name} (${row.student_code}) thành HỢP LỆ?`,
+      message: (
+        <>
+          Xác nhận duyệt lượt{' '}
+          <strong style={{ color: 'var(--color-text-primary)' }}>
+            {phaseLabelVN(row.check_type, { short: true, fallback: row.check_type || '—' })}
+          </strong>{' '}
+          cho sinh viên{' '}
+          <strong style={{ color: 'var(--color-text-primary)' }}>{row.student_name}</strong>{' '}
+          (<strong style={{ color: 'var(--color-text-primary)' }}>{row.student_code}</strong>) thành
+          HỢP LỆ?
+        </>
+      ),
       confirmText: 'Phê duyệt',
     });
     if (!ok) return;
@@ -383,7 +394,15 @@ export default function AttendancePage() {
     } else {
       const ok = await confirm({
         title: 'Duyệt hàng loạt điểm danh',
-        message: `Xác nhận phê duyệt ${ids.length} lượt điểm danh đã chọn thành HỢP LỆ? Các lượt đã xử lý trước đó sẽ tự động được bỏ qua.`,
+        message: (
+          <>
+            Xác nhận phê duyệt{' '}
+            <strong style={{ color: 'var(--color-text-primary)' }}>
+              {ids.length} lượt điểm danh
+            </strong>{' '}
+            đã chọn thành HỢP LỆ? Các lượt đã xử lý trước đó sẽ tự động được bỏ qua.
+          </>
+        ),
         confirmText: `Duyệt ${ids.length} lượt`,
       });
       if (!ok) return;
@@ -461,7 +480,15 @@ export default function AttendancePage() {
     } else {
       const ok = await confirm({
         title: 'Duyệt hàng loạt đơn điểm danh bù',
-        message: `Xác nhận phê duyệt ${ids.length} đơn điểm danh bù đã chọn? Các đơn đã xử lý trước đó sẽ tự động được bỏ qua.`,
+        message: (
+          <>
+            Xác nhận phê duyệt{' '}
+            <strong style={{ color: 'var(--color-text-primary)' }}>
+              {ids.length} đơn điểm danh bù
+            </strong>{' '}
+            đã chọn? Các đơn đã xử lý trước đó sẽ tự động được bỏ qua.
+          </>
+        ),
         confirmText: `Duyệt ${ids.length} đơn`,
       });
       if (!ok) return;
@@ -534,7 +561,16 @@ export default function AttendancePage() {
     } else {
       const ok = await confirm({
         title: 'Phê duyệt đơn điểm danh bù',
-        message: `Chấp thuận đơn bổ sung ${phaseLabelVN(mk.check_type, { short: true, fallback: mk.check_type || '—' })} của ${mk.student_name} (${mk.student_code})?`,
+        message: (
+          <>
+            Chấp thuận đơn bổ sung{' '}
+            <strong style={{ color: 'var(--color-text-primary)' }}>
+              {phaseLabelVN(mk.check_type, { short: true, fallback: mk.check_type || '—' })}
+            </strong>{' '}
+            của <strong style={{ color: 'var(--color-text-primary)' }}>{mk.student_name}</strong>{' '}
+            (<strong style={{ color: 'var(--color-text-primary)' }}>{mk.student_code}</strong>)?
+          </>
+        ),
         confirmText: 'Phê duyệt',
       });
       if (!ok) return;

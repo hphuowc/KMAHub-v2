@@ -153,7 +153,13 @@ export default function NotificationPopover({ role = 'student' }) {
     setOpen(false);
     const confirmed = await confirm({
       title: 'Xóa toàn bộ thông báo',
-      message: `Xóa toàn bộ ${items.length} thông báo của bạn?`,
+      message: (
+        <>
+          Xóa toàn bộ{' '}
+          <strong style={{ color: 'var(--color-text-primary)' }}>{items.length} thông báo</strong>{' '}
+          của bạn?
+        </>
+      ),
       confirmText: 'Xóa tất cả',
       danger: true,
     });

@@ -134,7 +134,12 @@ export default function LocationsPage() {
     }
     const ok = await confirm({
       title: 'Xóa địa điểm GPS',
-      message: `Xóa "${loc.name}" khỏi danh sách địa điểm chuẩn của Học viện?`,
+      message: (
+        <>
+          Xóa &quot;<strong style={{ color: 'var(--color-text-primary)' }}>{loc.name}</strong>&quot;
+          khỏi danh sách địa điểm chuẩn của Học viện?
+        </>
+      ),
       confirmText: 'Xóa địa điểm',
       danger: true,
     });

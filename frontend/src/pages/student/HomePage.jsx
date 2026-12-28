@@ -265,7 +265,12 @@ export default function HomePage() {
     if (busyEventIds.has(ev.id)) return;
     const ok = await confirm({
       title: 'Hủy đăng ký sự kiện',
-      message: `Bạn có chắc muốn hủy đăng ký tham gia "${ev.title}"?`,
+      message: (
+        <>
+          Bạn có chắc muốn hủy đăng ký tham gia{' '}
+          &quot;<strong style={{ color: 'var(--color-text-primary)' }}>{ev.title}</strong>&quot;?
+        </>
+      ),
       confirmText: 'Xác nhận hủy đăng ký',
       cancelText: 'Đóng',
       danger: true,
@@ -346,7 +351,12 @@ export default function HomePage() {
     if (busyEventIds.has(ev.id)) return;
     const ok = await confirm({
       title: 'Rời khỏi danh sách chờ',
-      message: `Bạn có chắc muốn rời khỏi danh sách chờ sự kiện "${ev.title}"?`,
+      message: (
+        <>
+          Bạn có chắc muốn rời khỏi danh sách chờ sự kiện{' '}
+          &quot;<strong style={{ color: 'var(--color-text-primary)' }}>{ev.title}</strong>&quot;?
+        </>
+      ),
       confirmText: 'Rời danh sách chờ',
       cancelText: 'Đóng',
       danger: true,

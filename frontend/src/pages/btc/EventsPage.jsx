@@ -220,7 +220,13 @@ export default function EventsPage() {
     if (busyEventIds.has(ev.id)) return;
     const ok = await confirm({
       title: 'Xóa / Hủy sự kiện',
-      message: `Bạn có chắc muốn xóa sự kiện "${ev.title}"? Thao tác này không thể hoàn tác.`,
+      message: (
+        <>
+          Bạn có chắc muốn xóa sự kiện{' '}
+          &quot;<strong style={{ color: 'var(--color-text-primary)' }}>{ev.title}</strong>&quot;?
+          Thao tác này không thể hoàn tác.
+        </>
+      ),
       confirmText: 'Xóa sự kiện',
       danger: true,
     });
@@ -258,21 +264,40 @@ export default function EventsPage() {
     const metaMap = {
       delete: {
         title: 'Xóa hàng loạt sự kiện',
-        message: `Bạn có chắc muốn xóa ${ids.length} sự kiện đã chọn? Các sự kiện đang diễn ra, đã có điểm danh hoặc bị Admin khóa sẽ tự động được bỏ qua.`,
+        message: (
+          <>
+            Bạn có chắc muốn xóa{' '}
+            <strong style={{ color: 'var(--color-text-primary)' }}>{ids.length} sự kiện</strong> đã
+            chọn? Các sự kiện đang diễn ra, đã có điểm danh hoặc bị Admin khóa sẽ tự động được bỏ
+            qua.
+          </>
+        ),
         confirmText: `Xóa ${ids.length} sự kiện`,
         actionLabel: 'xóa',
         danger: true,
       },
       open_reg: {
         title: 'Mở đăng ký hàng loạt',
-        message: `Xác nhận mở đăng ký cho ${ids.length} sự kiện đã chọn? Các sự kiện đã kết thúc hoặc bị khóa sẽ được bỏ qua.`,
+        message: (
+          <>
+            Xác nhận mở đăng ký cho{' '}
+            <strong style={{ color: 'var(--color-text-primary)' }}>{ids.length} sự kiện</strong> đã
+            chọn? Các sự kiện đã kết thúc hoặc bị khóa sẽ được bỏ qua.
+          </>
+        ),
         confirmText: 'Mở đăng ký',
         actionLabel: 'mở đăng ký',
         danger: false,
       },
       close_reg: {
         title: 'Đóng đăng ký hàng loạt',
-        message: `Xác nhận đóng đăng ký cho ${ids.length} sự kiện đã chọn?`,
+        message: (
+          <>
+            Xác nhận đóng đăng ký cho{' '}
+            <strong style={{ color: 'var(--color-text-primary)' }}>{ids.length} sự kiện</strong> đã
+            chọn?
+          </>
+        ),
         confirmText: 'Đóng đăng ký',
         actionLabel: 'đóng đăng ký',
         danger: false,

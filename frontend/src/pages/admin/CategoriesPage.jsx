@@ -133,7 +133,13 @@ export default function CategoriesPage() {
     if (deletingId === c.id) return;
     const ok = await confirm({
       title: 'Xóa danh mục sự kiện',
-      message: `Bạn có chắc chắn muốn xóa danh mục "${c.name}" (${c.code}) khỏi hệ thống?`,
+      message: (
+        <>
+          Bạn có chắc chắn muốn xóa danh mục &quot;
+          <strong style={{ color: 'var(--color-text-primary)' }}>{c.name}</strong>&quot; (
+          <strong style={{ color: 'var(--color-text-primary)' }}>{c.code}</strong>) khỏi hệ thống?
+        </>
+      ),
       confirmText: 'Xóa danh mục',
       danger: true,
     });

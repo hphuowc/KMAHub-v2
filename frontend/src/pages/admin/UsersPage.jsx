@@ -379,21 +379,45 @@ export default function UsersPage() {
     const actionMeta = {
       delete: {
         title: `Xóa ${ids.length} tài khoản đã chọn`,
-        message: `Xóa vĩnh viễn ${ids.length} tài khoản đã chọn cùng dữ liệu khuôn mặt liên quan?${btcRetentionNote}`,
+        message: (
+          <>
+            Xóa vĩnh viễn{' '}
+            <strong style={{ color: 'var(--color-text-primary)' }}>
+              {ids.length} tài khoản
+            </strong>{' '}
+            đã chọn cùng dữ liệu khuôn mặt liên quan?{btcRetentionNote}
+          </>
+        ),
         confirmText: 'Xóa đã chọn',
         danger: true,
         verb: 'xóa',
       },
       lock: {
         title: `Khóa ${ids.length} tài khoản đã chọn`,
-        message: `${ids.length} tài khoản đã chọn sẽ bị khóa và không thể đăng nhập hay điểm danh.${btcRetentionNote} Bạn muốn tiếp tục?`,
+        message: (
+          <>
+            <strong style={{ color: 'var(--color-text-primary)' }}>
+              {ids.length} tài khoản
+            </strong>{' '}
+            đã chọn sẽ bị khóa và không thể đăng nhập hay điểm danh.{btcRetentionNote} Bạn muốn
+            tiếp tục?
+          </>
+        ),
         confirmText: 'Khóa đã chọn',
         danger: true,
         verb: 'khóa',
       },
       unlock: {
         title: `Mở khóa ${ids.length} tài khoản đã chọn`,
-        message: `Cho phép ${ids.length} tài khoản đã chọn hoạt động trở lại?`,
+        message: (
+          <>
+            Cho phép{' '}
+            <strong style={{ color: 'var(--color-text-primary)' }}>
+              {ids.length} tài khoản
+            </strong>{' '}
+            đã chọn hoạt động trở lại?
+          </>
+        ),
         confirmText: 'Mở khóa đã chọn',
         danger: false,
         verb: 'mở khóa',
@@ -515,9 +539,20 @@ export default function UsersPage() {
     }
     const ok = await confirm({
       title: isLocked ? 'Mở khóa tài khoản' : 'Khóa tài khoản',
-      message: isLocked
-        ? `Cho phép tài khoản ${u.id} (${u.name}) đăng nhập lại vào hệ thống?`
-        : `Tài khoản ${u.id} (${u.name}) sẽ không thể đăng nhập hay điểm danh. Bạn chắc chắn muốn khóa?`,
+      message: isLocked ? (
+        <>
+          Cho phép tài khoản{' '}
+          <strong style={{ color: 'var(--color-text-primary)' }}>{u.id}</strong> (
+          <strong style={{ color: 'var(--color-text-primary)' }}>{u.name}</strong>) đăng nhập lại
+          vào hệ thống?
+        </>
+      ) : (
+        <>
+          Tài khoản <strong style={{ color: 'var(--color-text-primary)' }}>{u.id}</strong> (
+          <strong style={{ color: 'var(--color-text-primary)' }}>{u.name}</strong>) sẽ không thể
+          đăng nhập hay điểm danh. Bạn chắc chắn muốn khóa?
+        </>
+      ),
       confirmText: isLocked ? 'Mở khóa' : 'Khóa tài khoản',
       danger: !isLocked,
     });
@@ -549,7 +584,13 @@ export default function UsersPage() {
     }
     const ok = await confirm({
       title: 'Đặt lại mật khẩu',
-      message: `Đặt lại mật khẩu cho ${u.id} (${u.name})?`,
+      message: (
+        <>
+          Đặt lại mật khẩu cho{' '}
+          <strong style={{ color: 'var(--color-text-primary)' }}>{u.id}</strong> (
+          <strong style={{ color: 'var(--color-text-primary)' }}>{u.name}</strong>)?
+        </>
+      ),
       confirmText: 'Đặt lại mật khẩu',
     });
     if (!ok) return;
@@ -609,9 +650,20 @@ export default function UsersPage() {
 
     const ok = await confirm({
       title: 'Xóa tài khoản',
-      message: u.faceEnrolled
-        ? `Xóa vĩnh viễn tài khoản ${u.id} (${u.name}) và ảnh xác minh liên quan?`
-        : `Xóa vĩnh viễn tài khoản ${u.id} (${u.name})?`,
+      message: u.faceEnrolled ? (
+        <>
+          Xóa vĩnh viễn tài khoản{' '}
+          <strong style={{ color: 'var(--color-text-primary)' }}>{u.id}</strong> (
+          <strong style={{ color: 'var(--color-text-primary)' }}>{u.name}</strong>) và ảnh xác minh
+          liên quan?
+        </>
+      ) : (
+        <>
+          Xóa vĩnh viễn tài khoản{' '}
+          <strong style={{ color: 'var(--color-text-primary)' }}>{u.id}</strong> (
+          <strong style={{ color: 'var(--color-text-primary)' }}>{u.name}</strong>)?
+        </>
+      ),
       confirmText: 'Xóa tài khoản',
       danger: true,
     });

@@ -269,7 +269,6 @@ export default function LoginPage() {
         open={forgotOpen}
         onClose={() => setForgotOpen(false)}
         title="Cấp lại mật khẩu"
-        subtitle="Phòng Đào tạo · Học viện Kỹ thuật Mật mã"
         maxWidth={440}
         footer={
           <button
@@ -281,29 +280,9 @@ export default function LoginPage() {
           </button>
         }
       >
-        <p style={{ fontSize: 13.5, color: 'var(--color-text-secondary)', lineHeight: 1.6, marginBottom: 12 }}>
-          Để đặt lại mật khẩu, vui lòng liên hệ:
+        <p style={{ fontSize: 14, color: 'var(--color-text-secondary)', lineHeight: 1.6, margin: 0 }}>
+          Liên hệ phòng Đào tạo để được cấp lại mật khẩu của tài khoản.
         </p>
-        <div
-          style={{
-            padding: '12px 14px',
-            borderRadius: 'var(--radius-md)',
-            background: 'var(--color-bg-muted)',
-            border: '1px solid var(--color-border)',
-            fontSize: 13.5,
-            lineHeight: 1.65,
-            color: 'var(--color-text-primary)',
-          }}
-        >
-          <ul style={{ margin: 0, paddingLeft: 18 }}>
-            <li>
-              <strong>Sinh viên:</strong> Mang thẻ sinh viên liên hệ <strong>Phòng Đào tạo (P.201 - Nhà A1)</strong> trong giờ hành chính.
-            </li>
-            <li>
-              <strong>Ban Tổ chức / Cán bộ:</strong> Liên hệ trực tiếp <strong>Quản trị viên hệ thống (Admin)</strong> để được cấp lại mật khẩu tạm thời.
-            </li>
-          </ul>
-        </div>
       </Modal>
     </div>
   );

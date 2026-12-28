@@ -449,7 +449,13 @@ export default function EventsPage() {
     if (action === 'unlock') {
       const ok = await confirm({
         title: `Mở khóa ${ids.length} sự kiện đã chọn`,
-        message: `Công khai trở lại ${ids.length} sự kiện đã chọn trên toàn hệ thống?`,
+        message: (
+          <>
+            Công khai trở lại{' '}
+            <strong style={{ color: 'var(--color-text-primary)' }}>{ids.length} sự kiện</strong> đã
+            chọn trên toàn hệ thống?
+          </>
+        ),
         confirmText: 'Mở khóa đã chọn',
       });
       if (!ok) return;
