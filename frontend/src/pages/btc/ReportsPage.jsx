@@ -755,7 +755,11 @@ export default function ReportsPage() {
                   type="text"
                   className="form-input"
                   style={{ width: 280, maxWidth: '100%' }}
-                  placeholder="Tìm theo tên sự kiện, địa điểm"
+                  placeholder={
+                    isAdmin
+                      ? 'Tìm theo tên sự kiện, địa điểm, đơn vị tổ chức'
+                      : 'Tìm theo tên sự kiện, địa điểm'
+                  }
                   value={eventSearch}
                   onChange={(e) => {
                     setEventSearch(e.target.value);

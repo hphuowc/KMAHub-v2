@@ -1,9 +1,10 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { KmaApi } from '../../../core/api.js';
 import { useFeedback } from '../../../context/FeedbackContext.jsx';
 import Modal from '../../../components/Modal.jsx';
 
 const MAX_RESET_HANDOVER_USERS = 500;
+const MAX_EXPLICIT_USER_IDS = 2000;
 
 const ROLE_LABELS = {
   student: 'Sinh viên',
@@ -22,23 +23,53 @@ export default function UserExportModal({
 }) {
   const { toast } = useFeedback();
 
-  const [mode, setMode] = useState('directory'); // 'directory' | 'reset_handover'
+  const [mode, setMode] = useState('handover_initial'); // 'handover_initial' | 'reset_handover'
   const [format, setFormat] = useState('xlsx'); // 'xlsx' | 'csv'
   const [confirmReset, setConfirmReset] = useState(false);
+  const [skipActivated, setSkipActivated] = useState(true);
   const [exporting, setExporting] = useState(false);
+
+  const statusBreakdown = useMemo(() => {
+    let readyInitialCount = 0;
+    let activatedCount = 0;
+    let legacyMissingCount = 0;
+    for (let i = 0; i < targetUsers.length; i += 1) {
+      const u = targetUsers[i];
+      if (u.role === 'admin') {
+        continue;
+      }
+      if (u.hasInitialPassword) {
+        readyInitialCount += 1;
+      } else if (u.mustChangePassword) {
+        legacyMissingCount += 1;
+      } else {
+        activatedCount += 1;
+      }
+    }
+    return { readyInitialCount, activatedCount, legacyMissingCount };
+  }, [targetUsers]);
+
+  const { readyInitialCount, activatedCount, legacyMissingCount } = statusBreakdown;
+  const activatedCountRef = useRef(activatedCount);
+  activatedCountRef.current = activatedCount;
+  const affectedResetCount = skipActivated
+    ? Math.max(0, targetUsers.length - activatedCount)
+    : targetUsers.length;
+  const selectedExceedsLimit = scope === 'selected' && targetUsers.length > MAX_EXPLICIT_USER_IDS;
+  const resetHasNoAffectedUsers = mode === 'reset_handover' && affectedResetCount === 0;
 
   const resetDisabledReason = useMemo(() => {
     if (targetUsers.length === 0) {
       return 'Không có tài khoản nào trong phạm vi xuất.';
     }
     if (targetUsers.length > MAX_RESET_HANDOVER_USERS) {
-      return `Chế độ đặt lại mật khẩu chỉ hỗ trợ tối đa ${MAX_RESET_HANDOVER_USERS} tài khoản mỗi lần (hiện có ${targetUsers.length}). Hãy lọc theo lớp/khóa nhỏ hơn.`;
+      return `Chế độ cấp lại mật khẩu chỉ hỗ trợ tối đa ${MAX_RESET_HANDOVER_USERS} tài khoản mỗi lần (hiện có ${targetUsers.length}). Hãy lọc theo lớp/khóa nhỏ hơn.`;
     }
     if (targetUsers.some((u) => u.role === 'admin')) {
-      return 'Phạm vi xuất có chứa tài khoản Quản trị viên (Admin). Vui lòng bỏ chọn hoặc lọc riêng Sinh viên / Ban Tổ Chức để đặt lại mật khẩu hàng loạt.';
+      return 'Phạm vi xuất có chứa tài khoản Quản trị viên (Admin). Vui lòng bỏ chọn hoặc lọc riêng Sinh viên / Ban Tổ Chức để cấp lại mật khẩu hàng loạt.';
     }
     if (isSelfUser && targetUsers.some((u) => isSelfUser(u))) {
-      return 'Phạm vi xuất có chứa tài khoản đang đăng nhập nên không thể đặt lại mật khẩu hàng loạt.';
+      return 'Phạm vi xuất có chứa tài khoản đang đăng nhập nên không thể cấp lại mật khẩu hàng loạt.';
     }
     return '';
   }, [targetUsers, isSelfUser]);
@@ -47,15 +78,16 @@ export default function UserExportModal({
 
   useEffect(() => {
     if (open) {
-      setMode('directory');
+      setMode('handover_initial');
       setFormat('xlsx');
       setConfirmReset(false);
+      setSkipActivated(activatedCountRef.current > 0);
     }
   }, [open, scope]);
 
   useEffect(() => {
     if (!canUseResetMode && mode === 'reset_handover') {
-      setMode('directory');
+      setMode('handover_initial');
       setConfirmReset(false);
     }
   }, [canUseResetMode, mode]);
@@ -88,14 +120,19 @@ export default function UserExportModal({
   }, [scope, filters]);
 
   const handleExport = async () => {
-    if (exporting || targetUsers.length === 0) return;
-    if (mode === 'reset_handover' && (!canUseResetMode || !confirmReset)) return;
+    if (exporting || targetUsers.length === 0 || selectedExceedsLimit) return;
+    if (mode === 'reset_handover' && (!canUseResetMode || !confirmReset || resetHasNoAffectedUsers)) return;
 
-    const useExplicitIds = scope === 'selected' || mode === 'reset_handover';
+    const useExplicitIds =
+      (scope === 'selected' ||
+        mode === 'reset_handover' ||
+        (Boolean(filters.cohort) && filters.cohort !== 'all')) &&
+      targetUsers.length <= MAX_EXPLICIT_USER_IDS;
     const payload = {
       mode,
       format,
       confirm_reset: mode === 'reset_handover' && confirmReset,
+      skip_activated: mode === 'reset_handover' ? Boolean(skipActivated) : false,
       user_ids: useExplicitIds ? targetUsers.map((u) => u.dbId) : null,
       role: !useExplicitIds && filters.role && filters.role !== 'all' ? filters.role : null,
       cohort: !useExplicitIds && filters.cohort && filters.cohort !== 'all' ? filters.cohort : null,
@@ -123,23 +160,24 @@ export default function UserExportModal({
     };
 
     const ext = format === 'csv' ? 'csv' : 'xlsx';
-    const fallbackName =
-      mode === 'reset_handover'
-        ? `phieu_ban_giao_tai_khoan_kma.${ext}`
-        : `danh_sach_tai_khoan_kma.${ext}`;
+    const fallbackName = `phieu_ban_giao_tai_khoan_kma.${ext}`;
 
     setExporting(true);
     try {
       await KmaApi.downloadPostFile('/admin/users/export', payload, fallbackName);
       if (mode === 'reset_handover') {
         toast.success(
-          `Đã đặt lại mật khẩu và xuất phiếu bàn giao cho ${targetUsers.length} tài khoản.`
+          skipActivated && activatedCount > 0
+            ? `Đã cấp lại mật khẩu tạm cho ${affectedResetCount} tài khoản và xuất phiếu bàn giao (${targetUsers.length} tài khoản).`
+            : `Đã cấp lại mật khẩu tạm mới và xuất phiếu bàn giao cho ${targetUsers.length} tài khoản.`
         );
         if (onResetCompleted) {
           await onResetCompleted();
         }
       } else {
-        toast.success(`Đã xuất danh sách ${targetUsers.length} tài khoản (${ext.toUpperCase()}).`);
+        toast.success(
+          `Đã xuất phiếu bàn giao kèm mật khẩu cho ${targetUsers.length} tài khoản (${ext.toUpperCase()}).`
+        );
       }
       onClose?.();
     } catch (err) {
@@ -152,7 +190,8 @@ export default function UserExportModal({
   const submitDisabled =
     exporting ||
     targetUsers.length === 0 ||
-    (mode === 'reset_handover' && (!canUseResetMode || !confirmReset));
+    selectedExceedsLimit ||
+    (mode === 'reset_handover' && (!canUseResetMode || !confirmReset || resetHasNoAffectedUsers));
 
   return (
     <Modal
@@ -179,8 +218,8 @@ export default function UserExportModal({
             {exporting
               ? 'Đang tạo tệp...'
               : mode === 'reset_handover'
-              ? `Đặt lại MK & Xuất (${targetUsers.length})`
-              : `Xuất danh sách (${targetUsers.length})`}
+              ? `Cấp lại MK & Xuất (${targetUsers.length})`
+              : `Xuất phiếu bàn giao (${targetUsers.length})`}
           </button>
         </>
       }
@@ -200,6 +239,29 @@ export default function UserExportModal({
               ? `Theo danh sách đã chọn (${targetUsers.length} tài khoản)`
               : `Theo bộ lọc hiện tại (${targetUsers.length} tài khoản)`}
           </div>
+          {targetUsers.length > 0 && (
+            <div
+              style={{
+                marginTop: 6,
+                fontSize: 12,
+                color: 'var(--color-text-secondary)',
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: 6,
+                alignItems: 'center',
+              }}
+            >
+              <span>
+                Chưa kích hoạt (xuất kèm MK):{' '}
+                <strong style={{ color: 'var(--color-success)' }}>{readyInitialCount + legacyMissingCount}</strong>
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                Đã tự đổi mật khẩu:{' '}
+                <strong style={{ color: 'var(--color-text-primary)' }}>{activatedCount}</strong>
+              </span>
+            </div>
+          )}
           {activeFilterTags.length > 0 && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
               {activeFilterTags.map((tag) => (
@@ -207,6 +269,24 @@ export default function UserExportModal({
                   {tag}
                 </span>
               ))}
+            </div>
+          )}
+          {selectedExceedsLimit && (
+            <div
+              style={{
+                marginTop: 8,
+                padding: '8px 10px',
+                borderRadius: 'var(--radius-sm, 6px)',
+                background: 'var(--color-error-bg)',
+                border: '1px solid #FECACA',
+                fontSize: 12.5,
+                fontWeight: 600,
+                color: 'var(--color-error)',
+                lineHeight: 1.45,
+              }}
+            >
+              Chỉ hỗ trợ xuất trực tiếp tối đa 2.000 tài khoản đã chọn cùng lúc (hiện đang chọn{' '}
+              {targetUsers.length.toLocaleString('vi-VN')}). Vui lòng giảm số tài khoản chọn hoặc xuất theo bộ lọc.
             </div>
           )}
         </div>
@@ -225,30 +305,30 @@ export default function UserExportModal({
               padding: '12px 14px',
               borderRadius: 'var(--radius-md)',
               border: `1.5px solid ${
-                mode === 'directory' ? 'var(--color-primary)' : 'var(--color-border)'
+                mode === 'handover_initial' ? 'var(--color-primary)' : 'var(--color-border)'
               }`,
-              background: mode === 'directory' ? 'var(--color-bg-rose)' : '#FFFFFF',
+              background: mode === 'handover_initial' ? 'var(--color-bg-rose)' : '#FFFFFF',
               cursor: exporting ? 'not-allowed' : 'pointer',
             }}
           >
             <input
               type="radio"
               name="exportMode"
-              value="directory"
-              checked={mode === 'directory'}
+              value="handover_initial"
+              checked={mode === 'handover_initial'}
               disabled={exporting}
               onChange={() => {
-                setMode('directory');
+                setMode('handover_initial');
                 setConfirmReset(false);
               }}
               style={{ marginTop: 3, accentColor: 'var(--color-primary)' }}
             />
             <div>
               <div style={{ fontWeight: 700, fontSize: 13.5, color: 'var(--color-text-primary)' }}>
-                Xuất danh sách lớp (Mặc định — An toàn)
+                Phiếu bàn giao kèm mật khẩu (Mặc định — An toàn)
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--color-text-secondary)', marginTop: 2, lineHeight: 1.45 }}>
-                Xuất thông tin tài khoản (MSSV, Họ tên, Email, Lớp, Khóa, Khoa, trạng thái tài khoản &amp; ảnh khuôn mặt). Không thay đổi mật khẩu.
+                Xuất gọn 7 cột (<strong>STT, Họ và tên, Mã sinh viên, Khoa, Lớp, Vai trò, Mật khẩu</strong>) kèm mật khẩu dùng 1 lần cho mọi tài khoản chưa kích hoạt; không làm gián đoạn tài khoản đã tự đổi mật khẩu riêng.
               </div>
             </div>
           </label>
@@ -284,10 +364,10 @@ export default function UserExportModal({
             />
             <div>
               <div style={{ fontWeight: 700, fontSize: 13.5, color: 'var(--color-text-primary)' }}>
-                Đặt lại mật khẩu &amp; xuất phiếu bàn giao (1 lần)
+                Cấp lại mật khẩu tạm mới &amp; xuất phiếu bàn giao
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--color-text-secondary)', marginTop: 2, lineHeight: 1.45 }}>
-                Đặt lại mật khẩu (SV = MSSV, BTC = mật khẩu tạm), bắt buộc đổi ở lần đăng nhập kế tiếp, thu hồi phiên cũ và kèm cột mật khẩu trong file xuất.
+                Sinh mật khẩu dùng 1 lần mới (12 ký tự), ép đổi ở lần đăng nhập kế tiếp, thu hồi phiên cũ và kèm cột mật khẩu trong tệp xuất.
               </div>
               {resetDisabledReason && (
                 <div
@@ -306,34 +386,81 @@ export default function UserExportModal({
           </label>
         </div>
 
-        {/* Explicit confirmation checkbox for reset_handover */}
+        {/* Smart skip-activated option & explicit confirmation for reset_handover */}
         {mode === 'reset_handover' && canUseResetMode && (
-          <label
-            style={{
-              display: 'flex',
-              alignItems: 'flex-start',
-              gap: 8,
-              padding: '10px 12px',
-              borderRadius: 'var(--radius-md)',
-              background: 'var(--color-warning-bg)',
-              border: '1px solid #FDE68A',
-              fontSize: 13,
-              color: '#92400E',
-              fontWeight: 600,
-              cursor: exporting ? 'not-allowed' : 'pointer',
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={confirmReset}
-              disabled={exporting}
-              onChange={(e) => setConfirmReset(e.target.checked)}
-              style={{ marginTop: 2, width: 16, height: 16, accentColor: 'var(--color-error)', flexShrink: 0 }}
-            />
-            <span>
-              Tôi xác nhận đặt lại mật khẩu và đăng xuất các phiên hiện có của {targetUsers.length} tài khoản trong danh sách này.
-            </span>
-          </label>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 8,
+                padding: '10px 12px',
+                borderRadius: 'var(--radius-md)',
+                background: 'var(--color-bg-muted)',
+                border: '1px solid var(--color-border)',
+                fontSize: 13,
+                color: 'var(--color-text-primary)',
+                fontWeight: 600,
+                cursor: exporting ? 'not-allowed' : 'pointer',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={skipActivated}
+                disabled={exporting}
+                onChange={(e) => setSkipActivated(e.target.checked)}
+                style={{ marginTop: 2, width: 16, height: 16, accentColor: 'var(--color-primary)', flexShrink: 0 }}
+              />
+              <span>
+                Bỏ qua tài khoản đã tự đổi mật khẩu (chỉ cấp lại cho tài khoản chưa kích hoạt / tài khoản cũ)
+              </span>
+            </label>
+
+            {resetHasNoAffectedUsers && (
+              <div
+                style={{
+                  padding: '9px 12px',
+                  borderRadius: 'var(--radius-md)',
+                  background: 'var(--color-bg-muted)',
+                  border: '1px solid var(--color-border)',
+                  fontSize: 12.5,
+                  color: 'var(--color-text-secondary)',
+                  lineHeight: 1.45,
+                }}
+              >
+                Tất cả tài khoản trong phạm vi này đều đã tự đổi mật khẩu nên không có tài khoản nào cần cấp lại. Bạn có thể bỏ chọn &ldquo;Bỏ qua tài khoản đã tự đổi mật khẩu&rdquo; hoặc chuyển sang chế độ <strong>Phiếu bàn giao kèm mật khẩu (Mặc định)</strong>.
+              </div>
+            )}
+
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: 8,
+                padding: '10px 12px',
+                borderRadius: 'var(--radius-md)',
+                background: 'var(--color-warning-bg)',
+                border: '1px solid #FDE68A',
+                fontSize: 13,
+                color: '#92400E',
+                fontWeight: 600,
+                cursor: exporting ? 'not-allowed' : 'pointer',
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={confirmReset}
+                disabled={exporting}
+                onChange={(e) => setConfirmReset(e.target.checked)}
+                style={{ marginTop: 2, width: 16, height: 16, accentColor: 'var(--color-error)', flexShrink: 0 }}
+              />
+              <span>
+                {skipActivated && activatedCount > 0
+                  ? `Tôi xác nhận cấp lại mật khẩu tạm mới và đăng xuất phiên hiện có của ${affectedResetCount} tài khoản chưa kích hoạt (giữ nguyên ${activatedCount} tài khoản đã tự đổi mật khẩu).`
+                  : `Tôi xác nhận cấp lại mật khẩu tạm mới và đăng xuất các phiên hiện có của ${targetUsers.length} tài khoản trong danh sách này.`}
+              </span>
+            </label>
+          </div>
         )}
 
         {/* Format Selector */}

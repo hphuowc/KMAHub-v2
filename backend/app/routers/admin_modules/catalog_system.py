@@ -458,30 +458,36 @@ def _persist_home_banner_sync(
     clean_mode: str,
 ) -> str:
     db = SessionLocal()
+    old_url = ""
     try:
-        actor = db.query(User).filter(User.id == actor_id, User.is_active == True, User.role == "admin").first()  # noqa: E712
-        if not actor:
-            raise HTTPException(status_code=403, detail="Tài khoản quản trị viên không còn hợp lệ.")
-        old_url = get_runtime_config(db).get("home_banner_url") or ""
-        now = vn_now()
-        upsert_system_config_key(db, "home_banner_url", new_url, actor.id, now)
-        upsert_system_config_key(db, "home_banner_mode", clean_mode, actor.id, now)
-        mode_label = "Chỉ ảnh bìa" if clean_mode == "image_only" else "Ảnh nền + Chữ nổi"
-        record_audit_log(
-            db,
-            actor,
-            action="Cập nhật banner trang chủ",
-            target="Banner trang chủ sinh viên",
-            detail=f"Tệp: {orig_name} | Chế độ: {mode_label}",
-        )
-        db.commit()
-        invalidate_runtime_config_cache()
+        try:
+            actor = db.query(User).filter(User.id == actor_id, User.is_active == True, User.role == "admin").first()  # noqa: E712
+            if not actor:
+                raise HTTPException(status_code=403, detail="Tài khoản quản trị viên không còn hợp lệ.")
+            old_url = get_runtime_config(db).get("home_banner_url") or ""
+            now = vn_now()
+            upsert_system_config_key(db, "home_banner_url", new_url, actor.id, now)
+            upsert_system_config_key(db, "home_banner_mode", clean_mode, actor.id, now)
+            mode_label = "Chỉ ảnh bìa" if clean_mode == "image_only" else "Ảnh nền + Chữ nổi"
+            record_audit_log(
+                db,
+                actor,
+                action="Cập nhật banner trang chủ",
+                target="Banner trang chủ sinh viên",
+                detail=f"Tệp: {orig_name} | Chế độ: {mode_label}",
+            )
+            db.commit()
+            invalidate_runtime_config_cache()
+        except Exception:
+            db.rollback()
+            raise
+
         if old_url and old_url != new_url:
-            safe_delete_event_banner(db, old_url)
+            try:
+                safe_delete_event_banner(db, old_url)
+            except Exception:
+                pass
         return old_url
-    except Exception:
-        db.rollback()
-        raise
     finally:
         db.close()
 

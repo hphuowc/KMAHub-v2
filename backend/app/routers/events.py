@@ -315,7 +315,7 @@ def register_event(
         .order_by(EventRegistration.waitlisted_at.asc(), EventRegistration.id.asc())
         .all()
     )
-    has_eligible_waiter = False
+    eligible_waiter_count = 0
     if waitlisted_candidates:
         cand_uids = [r[0] for r in waitlisted_candidates]
         conflicting_uids = (
@@ -338,9 +338,9 @@ def register_event(
             if (ev.start_time is not None and ev.end_time is not None)
             else set()
         )
-        has_eligible_waiter = any(uid not in conflicting_uids for uid in cand_uids)
+        eligible_waiter_count = sum(1 for uid in cand_uids if uid not in conflicting_uids)
 
-    if has_eligible_waiter:
+    if eligible_waiter_count > 0 and (live_count + eligible_waiter_count) >= ev.max_seats:
         ev_id_promote = ev.id
         db.rollback()
         promote_waitlist_for_events(db, [ev_id_promote])

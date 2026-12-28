@@ -80,7 +80,10 @@ export default function EventsPage() {
       all: events.length,
       upcoming: events.filter((e) => (e.status || '').toLowerCase() === 'upcoming').length,
       ongoing: events.filter((e) => (e.status || '').toLowerCase() === 'ongoing').length,
-      ended: events.filter((e) => (e.status || '').toLowerCase() === 'ended').length,
+      ended: events.filter((e) => {
+        const st = (e.status || '').toLowerCase();
+        return st === 'ended' || st === 'cancelled';
+      }).length,
     }),
     [events]
   );
@@ -89,7 +92,9 @@ export default function EventsPage() {
     const q = searchTerm.trim().toLowerCase();
     return events.filter((ev) => {
       const st = (ev.status || '').toLowerCase();
-      const matchStatus = filterStatus === 'all' || st === filterStatus;
+      const matchStatus =
+        filterStatus === 'all' ||
+        (filterStatus === 'ended' ? st === 'ended' || st === 'cancelled' : st === filterStatus);
       const matchSearch =
         !q ||
         (ev.title || '').toLowerCase().includes(q) ||
@@ -528,7 +533,9 @@ export default function EventsPage() {
                             +{ev.waitlist_count} chờ
                           </div>
                         )}
-                        {ev.registration_open === false && ev.status !== 'ended' && (
+                        {ev.registration_open === false &&
+                          ev.status !== 'ended' &&
+                          ev.status !== 'cancelled' && (
                           <div style={{ fontSize: 11.5, color: 'var(--color-warning)' }}>Đã đóng ĐK</div>
                         )}
                       </td>
@@ -551,13 +558,15 @@ export default function EventsPage() {
                           }}
                         >
                           {ev.moderation_status === 'locked' ? (
-                            <span
-                              className="btn btn-ghost btn-sm disabled"
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
                               style={compactBtnStyle}
+                              disabled
                               title="Sự kiện đang bị Admin tạm khóa kiểm duyệt"
                             >
                               Sửa
-                            </span>
+                            </button>
                           ) : (
                             <Link
                               to={`/btc/events/${encodeURIComponent(ev.id)}/edit`}
@@ -604,7 +613,7 @@ export default function EventsPage() {
                               Nhân bản
                             </button>
                           )}
-                          {ev.status !== 'ended' && (
+                          {ev.status !== 'ended' && ev.status !== 'cancelled' && (
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
@@ -710,7 +719,9 @@ export default function EventsPage() {
                           (+{ev.waitlist_count} chờ)
                         </span>
                       )}
-                      {ev.registration_open === false && ev.status !== 'ended' && (
+                      {ev.registration_open === false &&
+                        ev.status !== 'ended' &&
+                        ev.status !== 'cancelled' && (
                         <span style={{ color: 'var(--color-warning)', marginLeft: 6 }}>(Đã đóng ĐK)</span>
                       )}
                     </div>
@@ -757,7 +768,7 @@ export default function EventsPage() {
                         Nhân bản
                       </button>
                     )}
-                    {ev.status !== 'ended' && (
+                    {ev.status !== 'ended' && ev.status !== 'cancelled' && (
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"

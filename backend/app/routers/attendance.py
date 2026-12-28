@@ -514,6 +514,32 @@ def create_attendance_session(
     )
 
 
+def _verify_auth_and_rate_limit_sync(
+    *,
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> str:
+    """
+    Fast short-lived DB authentication, student role check, and per-user rate limit
+    executed BEFORE reading, validating, or decoding uploaded camera frames.
+    """
+    db = SessionLocal()
+    try:
+        current_user = get_current_user(request=request, credentials=credentials, db=db)
+        if current_user.role != "student":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Chỉ tài khoản Sinh viên mới có thể thực hiện điểm danh.",
+            )
+        _ATT_VERIFY_LIMITER.consume(
+            current_user.id,
+            "Bạn gửi yêu cầu điểm danh quá nhiều lần liên tiếp. Vui lòng chờ một lát rồi thử lại.",
+        )
+        return current_user.id
+    finally:
+        db.close()
+
+
 def _verify_phase1_precheck(
     *,
     request: Request,
@@ -530,7 +556,7 @@ def _verify_phase1_precheck(
 ) -> Dict[str, Any]:
     """
     Phase 1 (Short-lived DB session closed BEFORE _FACE_AI_SEMAPHORE / ONNX):
-    - Authenticates user & enforces per-user rate limit.
+    - Re-validates authenticated student (rate limit already consumed prior to image decoding).
     - Verifies event, registration, live window, idempotency, and session_nonce.
     - Does NOT increment `attempt_count` (so 503 overload burns 0 attempts).
     - Evaluates GPS geofence (with indoor uncertainty allowance for kiosk_qr).
@@ -539,11 +565,6 @@ def _verify_phase1_precheck(
     db = SessionLocal()
     try:
         current_user = get_current_user(request=request, credentials=credentials, db=db)
-
-        _ATT_VERIFY_LIMITER.consume(
-            current_user.id,
-            "Bạn gửi yêu cầu điểm danh quá nhiều lần liên tiếp. Vui lòng chờ một lát rồi thử lại.",
-        )
 
         event = _assert_student_event_ready(db, event_id, current_user)
         mode = event.attendance_mode or "kiosk_qr"
@@ -901,7 +922,15 @@ def _verify_phase3_commit(
                 detail="Phiên xác thực đã hết lượt thử, hết hạn hoặc đã được sử dụng. Vui lòng tạo phiên mới.",
             )
 
-        locked_challenge.attempt_count = int(locked_challenge.attempt_count or 0) + 1
+        next_attempt_num = int(locked_challenge.attempt_count or 0) + 1
+        if gps_fast_fail_retry and next_attempt_num >= 3:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Yêu cầu điểm danh đang được xử lý song song, vui lòng thử lại.",
+            )
+
+        locked_challenge.attempt_count = next_attempt_num
         attempt_num = max(1, min(3, int(locked_challenge.attempt_count)))
 
         fas_score = getattr(outcome, "fas_score", None) if outcome is not None else None
@@ -1261,12 +1290,12 @@ async def verify_attendance(
       increment attempt_count, extend nonce (+15s capped 90s) on RETRY without disk writes,
       or save sanitized JPEGs and commit FINAL verdict (VALID / PENDING_REVIEW / INVALID).
     """
-    if not credentials or not decode_access_token(credentials.credentials):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Yêu cầu đăng nhập hoặc phiên làm việc đã hết hạn.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    # Pre-decode fast DB auth + student role check + per-user rate-limit BEFORE Pillow/OpenCV decoding
+    await run_in_threadpool(
+        _verify_auth_and_rate_limit_sync,
+        request=request,
+        credentials=credentials,
+    )
 
     _assert_mobile_client(request)
 

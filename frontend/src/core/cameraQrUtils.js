@@ -12,7 +12,7 @@ export function detectInAppBrowser() {
   return m ? m[0] : '';
 }
 
-export function detectMobileOs() {
+function detectMobileOs() {
   if (typeof navigator === 'undefined') return 'other';
   const ua = navigator.userAgent || '';
   if (/iPad|iPhone|iPod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {

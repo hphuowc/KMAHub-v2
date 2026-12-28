@@ -106,7 +106,7 @@ export function downloadEventIcs(event) {
     'METHOD:PUBLISH',
     'X-WR-TIMEZONE:Asia/Ho_Chi_Minh',
     'BEGIN:VEVENT',
-    `UID:kma-hub-${uidBase}@kmahub.edu.vn`,
+    `UID:kma-hub-${uidBase}@kmahub.id.vn`,
     `DTSTAMP:${dtStamp}`,
     `DTSTART:${formatUtcIcsDate(times.start)}`,
     `DTEND:${formatUtcIcsDate(times.end)}`,

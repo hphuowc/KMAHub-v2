@@ -66,6 +66,7 @@ CREATE TABLE `users` (
   `is_active` TINYINT(1) NOT NULL DEFAULT 1 COMMENT 'Trạng thái hoạt động (1: Hoạt động, 0: Khóa)',
   `token_version` INT NOT NULL DEFAULT 1 COMMENT 'Phiên bản JWT (tăng khi đổi/reset MK, khóa, hạ quyền hoặc đăng xuất tất cả)',
   `must_change_password` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '1: Bắt buộc đổi mật khẩu ở lần đăng nhập đầu tiên',
+  `initial_password_enc` VARCHAR(255) DEFAULT NULL COMMENT 'Mật khẩu tạm thời mã hóa AES-256-GCM (xóa về NULL ngay khi người dùng tự đổi mật khẩu)',
   `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_users_role` (`role`)

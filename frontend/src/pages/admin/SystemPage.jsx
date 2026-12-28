@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { useLocation, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { KmaApi } from '../../core/api.js';
 import { useFeedback } from '../../context/FeedbackContext.jsx';
 import SystemConfigPanel from './system/SystemConfigPanel.jsx';
@@ -17,15 +17,17 @@ const VALID_TABS = new Set(SYSTEM_TABS.map((t) => t.key));
 export default function SystemPage() {
   const { toast } = useFeedback();
   const location = useLocation();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
-  const resolveTabFromUrl = () => {
-    if (location.hash === '#student-faces') return 'faces';
-    const raw = searchParams.get('tab') || 'config';
-    return VALID_TABS.has(raw) ? raw : 'config';
-  };
+  const rawTab = searchParams.get('tab') || 'config';
+  const activeTab =
+    location.hash === '#student-faces'
+      ? 'faces'
+      : VALID_TABS.has(rawTab)
+      ? rawTab
+      : 'config';
 
-  const [activeTab, setActiveTab] = useState(resolveTabFromUrl);
   const [config, setConfig] = useState(null);
   const [loadingCfg, setLoadingCfg] = useState(true);
   const [cfgLoaded, setCfgLoaded] = useState(false);
@@ -53,29 +55,37 @@ export default function SystemPage() {
     loadConfig();
   }, [loadConfig]);
 
-  // Handle legacy #student-faces hash and URL ?tab= changes cleanly
+  // Strip legacy #student-faces hash cleanly into ?tab=faces so tab switching never snaps back
   useEffect(() => {
     if (location.hash === '#student-faces') {
-      setActiveTab('faces');
       const next = new URLSearchParams(searchParams);
       next.set('tab', 'faces');
-      setSearchParams(next, { replace: true });
-      return;
+      const nextStr = next.toString();
+      navigate(
+        {
+          pathname: location.pathname,
+          search: nextStr ? `?${nextStr}` : '',
+          hash: '',
+        },
+        { replace: true }
+      );
     }
-    const raw = searchParams.get('tab') || 'config';
-    const normalized = VALID_TABS.has(raw) ? raw : 'config';
-    if (normalized !== activeTab) {
-      setActiveTab(normalized);
-    }
-  }, [location.hash, searchParams, activeTab, setSearchParams]);
+  }, [location.hash, location.pathname, searchParams, navigate]);
 
   const handleSelectTab = (tabKey) => {
     if (!VALID_TABS.has(tabKey)) return;
-    setActiveTab(tabKey);
     const next = new URLSearchParams(searchParams);
     if (tabKey === 'config') next.delete('tab');
     else next.set('tab', tabKey);
-    setSearchParams(next, { replace: true });
+    const nextStr = next.toString();
+    navigate(
+      {
+        pathname: location.pathname,
+        search: nextStr ? `?${nextStr}` : '',
+        hash: '',
+      },
+      { replace: true }
+    );
   };
 
   return (

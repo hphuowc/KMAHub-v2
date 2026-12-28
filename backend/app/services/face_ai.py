@@ -750,7 +750,7 @@ def verify_attendance_faces_onnx(
             raw_cosine=None,
             liveness_passed=False,
             liveness_score=None,
-            reason="Tài khoản chưa có ảnh xác minh khuôn mặt 1:1 (liên hệ Admin cập nhật).",
+            reason="Tài khoản chưa có ảnh khuôn mặt gốc (liên hệ Quản trị viên cập nhật).",
         )
 
     if frame1_bytes is None and not frame1_url:
@@ -784,7 +784,7 @@ def verify_attendance_faces_onnx(
             raw_cosine=None,
             liveness_passed=False,
             liveness_score=None,
-            reason="Ảnh đã lưu — máy chủ chưa sẵn sàng model ONNX nên chuyển BTC kiểm tra thủ công.",
+            reason="Ảnh đã lưu — hệ thống nhận diện đang bận, đã chuyển Ban Tổ Chức kiểm tra thủ công.",
         )
 
     img1 = _decode_bgr_bytes(frame1_bytes) if frame1_bytes is not None else _load_bgr_image(frame1_url)
@@ -1010,14 +1010,14 @@ def verify_attendance_faces_onnx(
         if not liveness_fail_reason:
             liveness_retry_code = liveness_retry_code or "GENERIC"
             liveness_fail_reason = (
-                "Không thể đánh giá chống giả mạo MiniFASNet (thiếu điểm FAS). "
-                "Vui lòng chụp lại rõ mặt đủ sáng hoặc chờ BTC đối chiếu."
+                "Không thể xác thực ảnh người thật tự động. "
+                "Vui lòng chụp lại rõ mặt đủ sáng hoặc chờ Ban Tổ Chức đối chiếu."
             )
     elif passive_strong_spoof:
         liveness_passed = False
         liveness_fail_reason = (
-            f"Cảnh báo chống giả mạo MiniFASNet ({liveness_score_pct}%): "
-            "phát hiện dấu hiệu chụp lại từ màn hình/ảnh in hoặc ánh sáng bất thường; cần BTC kiểm tra."
+            f"Cảnh báo nghi vấn ảnh không phải người thật ({liveness_score_pct}%): "
+            "phát hiện dấu hiệu chụp lại từ màn hình/ảnh in hoặc ánh sáng bất thường; cần Ban Tổ Chức kiểm tra."
         )
     elif not active_ok:
         liveness_passed = False
@@ -1025,7 +1025,7 @@ def verify_attendance_faces_onnx(
         liveness_passed = False
         borderline_liveness = True
         liveness_fail_reason = (
-            f"Điểm chống giả mạo MiniFASNet ở vùng nghi ngờ ({liveness_score_pct}% < 50%), cần BTC đối chiếu nhanh."
+            f"Độ tin cậy xác thực người thật ở vùng nghi ngờ ({liveness_score_pct}%), cần Ban Tổ Chức đối chiếu nhanh."
         )
     else:
         liveness_passed = True
@@ -1041,8 +1041,8 @@ def verify_attendance_faces_onnx(
             liveness_passed=liveness_passed,
             liveness_score=liveness_score_pct,
             reason=(
-                "Ảnh mẫu 1:1 trong hồ sơ chưa trích xuất được khuôn mặt chuẩn 512-D (Admin cần thay ảnh chân dung rõ mặt); "
-                "đã chuyển BTC đối chiếu thủ công."
+                "Ảnh khuôn mặt gốc trong hồ sơ chưa đạt chuẩn nhận diện (Quản trị viên cần thay ảnh chân dung rõ mặt); "
+                "đã chuyển Ban Tổ Chức đối chiếu thủ công."
             ),
             fas_score=fas_combined,
             frame1_dhash=frame1_dhash,

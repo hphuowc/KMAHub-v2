@@ -320,7 +320,7 @@ class SecurityAndSizeGuardMiddleware:
                 if auth_state == "must_change_password":
                     await send_json_error(
                         403,
-                        "Bạn cần đổi mật khẩu mặc định lần đầu trước khi sử dụng các chức năng khác.",
+                        "Bạn cần đổi mật khẩu tạm thời ở lần đăng nhập đầu tiên trước khi sử dụng các chức năng khác.",
                     )
                     return
                 limit = elevated_limit if auth_state == "ok" else MAX_UNAUTH_BODY_BYTES

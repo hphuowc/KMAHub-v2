@@ -56,6 +56,8 @@ class Settings(BaseSettings):
 
     # JWT & HttpOnly Refresh Cookie Config (SEC-01: Mandatory strong secret from environment)
     JWT_SECRET: str = Field(..., min_length=32)
+    # Optional dedicated >=32-char secret for AES-256-GCM encryption of initial one-time passwords (falls back to JWT_SECRET)
+    INITIAL_PASSWORD_ENC_KEY: Optional[str] = Field(default=None)
     JWT_ALGORITHM: Literal["HS256", "HS384", "HS512"] = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
@@ -115,6 +117,20 @@ class Settings(BaseSettings):
     @classmethod
     def validate_trusted_proxy_ips(cls, ips: List[str]) -> List[str]:
         return [ip.strip() for ip in (ips or []) if isinstance(ip, str) and ip.strip()]
+
+    @field_validator("INITIAL_PASSWORD_ENC_KEY", mode="before")
+    @classmethod
+    def validate_initial_password_enc_key(cls, value):
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        if not cleaned:
+            return None
+        if len(cleaned) < 32:
+            raise ValueError(
+                "INITIAL_PASSWORD_ENC_KEY nếu được cấu hình phải có độ dài tối thiểu 32 ký tự."
+            )
+        return cleaned
 
     @field_validator("JWT_SECRET")
     @classmethod

@@ -81,6 +81,24 @@ function safeRevoke(url) {
   }
 }
 
+function evictProtectedCacheKey(cacheKey) {
+  const cachedUrl = _blobUrlCache.get(cacheKey);
+  if (cachedUrl) {
+    _blobUrlCache.delete(cacheKey);
+    safeRevoke(cachedUrl);
+  }
+  const controller = _inFlightControllers.get(cacheKey);
+  if (controller) {
+    _inFlightControllers.delete(cacheKey);
+    try {
+      controller.abort();
+    } catch {
+      // ignore abort errors
+    }
+  }
+  _inFlightFetches.delete(cacheKey);
+}
+
 export function clearProtectedImageCache() {
   _cacheEpoch += 1;
   while (_pendingFetchQueue.length > 0) {
@@ -100,7 +118,6 @@ export function clearProtectedImageCache() {
     safeRevoke(url);
   }
   _blobUrlCache.clear();
-  _activeRefs.clear();
 }
 
 function retainKey(cacheKey) {
@@ -221,12 +238,16 @@ export default function ProtectedImage({
   useEffect(() => {
     if (!failed || typeof window === 'undefined') return undefined;
     const handleOnline = () => {
+      if (isProtected) {
+        evictProtectedCacheKey(`${src}|${thumbSize ?? ''}`);
+        setResolvedUrl('');
+      }
       setFailed(false);
       setRetryNonce((n) => n + 1);
     };
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
-  }, [failed]);
+  }, [failed, isProtected, src, thumbSize]);
 
   useEffect(() => {
     if (!src || !isProtectedMediaUrl(src)) return undefined;
@@ -321,6 +342,9 @@ export default function ProtectedImage({
           title="Nhấn để tải lại ảnh"
           onClick={(e) => {
             e.stopPropagation();
+            evictProtectedCacheKey(`${src}|${thumbSize ?? ''}`);
+            autoRetriedRef.current = false;
+            setResolvedUrl('');
             setFailed(false);
             setRetryNonce((n) => n + 1);
           }}
@@ -328,6 +352,9 @@ export default function ProtectedImage({
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
               e.stopPropagation();
+              evictProtectedCacheKey(`${src}|${thumbSize ?? ''}`);
+              autoRetriedRef.current = false;
+              setResolvedUrl('');
               setFailed(false);
               setRetryNonce((n) => n + 1);
             }
@@ -398,7 +425,13 @@ export default function ProtectedImage({
       loading="lazy"
       decoding="async"
       onClick={onClick}
-      onError={() => setFailed(true)}
+      onError={() => {
+        if (isProtected) {
+          evictProtectedCacheKey(`${src}|${thumbSize ?? ''}`);
+          setResolvedUrl('');
+        }
+        setFailed(true);
+      }}
     />
   );
 }

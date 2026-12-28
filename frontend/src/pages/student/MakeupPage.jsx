@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { KMA_CONFIG, KmaTimeRules } from '../../core/config.js';
-import { KmaApi } from '../../core/api.js';
+import { KmaApi, isAbortError } from '../../core/api.js';
 import { formatDateTimeVN, formatEventTimeRange } from '../../core/dataStore.js';
 import { phaseLabelVN, findConflictingPeerEvent } from '../../core/listUtils.js';
 import { useClientPagination } from '../../hooks/useClientPagination.js';
@@ -148,6 +148,7 @@ export default function MakeupPage() {
   const [files, setFiles] = useState([]);
   const [formErrors, setFormErrors] = useState([]);
   const filesRef = useRef([]);
+  const mountedRef = useRef(true);
   const [submitting, setSubmitting] = useState(false);
 
   filesRef.current = files;
@@ -164,6 +165,8 @@ export default function MakeupPage() {
   const [submitNetworkUncertain, setSubmitNetworkUncertain] = useState(false);
   const [modalDetail, setModalDetail] = useState(null);
   const lastSyncedSearchRef = useRef(searchParams.toString());
+  const loadAbortRef = useRef(null);
+  const loadReqSeqRef = useRef(0);
 
   useEffect(() => {
     const current = searchParams.toString();
@@ -196,15 +199,29 @@ export default function MakeupPage() {
   }, [activeTab, historyStatus, historySearch, historyMonth, historyYear, setSearchParams]);
 
   const loadData = useCallback(async () => {
+    if (loadAbortRef.current) {
+      loadAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const reqId = ++loadReqSeqRef.current;
+
     setLoading(true);
     setLoadError('');
     try {
       const [evRes, reqRes, cfgRes, summaryRes] = await Promise.all([
-        KmaApi.get('/events?registered_only=true'),
-        KmaApi.get('/makeup/my-requests'),
-        KmaApi.get('/attendance/window-config').catch(() => null),
-        KmaApi.get('/attendance/my-summary').catch(() => []),
+        KmaApi.get('/events?registered_only=true', { signal: controller.signal }),
+        KmaApi.get('/makeup/my-requests', { signal: controller.signal }),
+        KmaApi.get('/attendance/window-config', { signal: controller.signal }).catch((err) => {
+          if (isAbortError(err)) throw err;
+          return null;
+        }),
+        KmaApi.get('/attendance/my-summary', { signal: controller.signal }).catch((err) => {
+          if (isAbortError(err)) throw err;
+          return [];
+        }),
       ]);
+      if (loadReqSeqRef.current !== reqId || controller.signal.aborted) return;
       const evList = Array.isArray(evRes) ? evRes : [];
       const summaryList = Array.isArray(summaryRes) ? summaryRes : [];
       const nextSummaryMap = new Map();
@@ -262,17 +279,25 @@ export default function MakeupPage() {
         setSelectedEventId('');
       }
     } catch (err) {
+      if (isAbortError(err) || loadReqSeqRef.current !== reqId) return;
       const msg = err.message || 'Không thể tải dữ liệu điểm danh bù.';
       setLoadError(msg);
       toast.error(msg);
     } finally {
-      setLoading(false);
+      if (loadReqSeqRef.current === reqId) setLoading(false);
+      if (loadAbortRef.current === controller) loadAbortRef.current = null;
     }
   }, [toast]);
 
   useEffect(() => {
     document.title = 'Yêu cầu điểm danh bù — KMA Hub';
     loadData();
+    return () => {
+      if (loadAbortRef.current) {
+        loadAbortRef.current.abort();
+        loadAbortRef.current = null;
+      }
+    };
   }, [loadData]);
 
   useEffect(() => {
@@ -306,7 +331,9 @@ export default function MakeupPage() {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       filesRef.current.forEach((f) => URL.revokeObjectURL(f.previewUrl));
     };
   }, []);
@@ -316,7 +343,7 @@ export default function MakeupPage() {
   useEffect(() => {
     if (loading) return;
     try {
-      if (selectedEventId || reasonText.trim()) {
+      if (reasonText.trim()) {
         sessionStorage.setItem(
           makeupDraftKey,
           JSON.stringify({
@@ -399,10 +426,16 @@ export default function MakeupPage() {
     if (!selectedEv?.id) return;
     if (lastAutoEventIdRef.current !== selectedEv.id) {
       lastAutoEventIdRef.current = selectedEv.id;
-      const firstMissing = selectedEventPhases.find((p) => p.status === 'missing');
-      if (firstMissing) {
-        setCheckType(firstMissing.key);
-        return;
+      const draft = initialDraftRef.current;
+      const hasSavedDraftCheckType = Boolean(
+        draft && draft.eventId === selectedEv.id && draft.checkType
+      );
+      if (!hasSavedDraftCheckType) {
+        const firstMissing = selectedEventPhases.find((p) => p.status === 'missing');
+        if (firstMissing) {
+          setCheckType(firstMissing.key);
+          return;
+        }
       }
     }
     if (!selectedEv.midcheck_enabled && checkType === 'MIDCHECK') {
@@ -463,16 +496,31 @@ export default function MakeupPage() {
         continue;
       }
       const compressed = await compressEvidenceImage(rawFile);
+      if (!mountedRef.current) {
+        validItems.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+        return;
+      }
       if (compressed.size > 5 * 1024 * 1024) {
         toast.error(`Ảnh "${rawFile.name}" vượt quá giới hạn 5MB kể cả sau khi nén.`);
         continue;
+      }
+      const previewUrl = URL.createObjectURL(compressed);
+      if (!mountedRef.current) {
+        URL.revokeObjectURL(previewUrl);
+        validItems.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+        return;
       }
       validItems.push({
         file: compressed,
         name: compressed.name,
         size: compressed.size,
-        previewUrl: URL.createObjectURL(compressed),
+        previewUrl,
       });
+    }
+
+    if (!mountedRef.current) {
+      validItems.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+      return;
     }
 
     const prevCount = filesRef.current.length;
@@ -545,6 +593,7 @@ export default function MakeupPage() {
       toast.success(res?.message || 'Đã gửi yêu cầu điểm danh bù kèm minh chứng thành công!');
 
       clearMakeupDraft(makeupDraftKey);
+      initialDraftRef.current = null;
       setFormErrors([]);
       setReasonText('');
       files.forEach((f) => URL.revokeObjectURL(f.previewUrl));

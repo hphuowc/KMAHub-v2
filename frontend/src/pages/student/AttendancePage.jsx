@@ -407,6 +407,7 @@ export default function AttendancePage() {
   // Cleanly close Step 2 if attendance window closes while session is open
   useEffect(() => {
     if (session && currentActivePhase === 'CLOSED' && !verifyingRef.current) {
+      sessionSeqRef.current += 1;
       stopCamera();
       setSession(null);
       clearCapturedFrames();
@@ -798,13 +799,31 @@ export default function AttendancePage() {
   const beginAttendanceSession = useCallback(
     async (qrPayload = null) => {
       if (startingSessionRef.current || !ev || inAppBrowser) return;
-      if (gpsState.status !== 'ready') {
+      const hasCoords =
+        gpsState.status === 'ready' &&
+        Number.isFinite(gpsState.lat) &&
+        Number.isFinite(gpsState.lng) &&
+        gpsState.distance !== null &&
+        gpsState.accuracy != null &&
+        gpsState.accuracy > 0;
+      if (!hasCoords) {
         const msg =
           gpsState.status === 'error'
             ? 'Chưa có tọa độ GPS hợp lệ. Vui lòng bật quyền Vị trí và bấm "Làm mới GPS" trước khi bắt đầu điểm danh.'
             : 'Hệ thống đang định vị GPS của bạn. Vui lòng đợi giây lát hoặc bấm "Làm mới GPS" rồi thử lại.';
         setQrError(msg);
         toast.warning(msg);
+        return;
+      }
+      const gpsAgeNow = gpsState.capturedAt
+        ? Math.max(0, Math.floor((Date.now() - gpsState.capturedAt) / 1000))
+        : null;
+      if (gpsAgeNow === null || gpsAgeNow > 60) {
+        const msg =
+          'Tọa độ GPS đã quá hạn (> 60 giây). Hệ thống đang tự động làm mới GPS, vui lòng đợi giây lát rồi thử lại.';
+        setQrError(msg);
+        toast.warning(msg);
+        requestGps({ manual: true });
         return;
       }
       const curWin = KmaTimeRules.evaluateAttendanceWindow(
@@ -837,7 +856,7 @@ export default function AttendancePage() {
         setShowManualQr(false);
         setRemainingAttempts(typeof res.remaining_attempts === 'number' ? res.remaining_attempts : 3);
         setDoneState(null);
-        const ttlSec = Number(res.ttl_seconds || runtimeCfg?.session_nonce_ttl_seconds || 25);
+        const ttlSec = Number(res.ttl_seconds || runtimeCfg?.session_nonce_ttl_seconds || 45);
         const computedExpiresAtMs =
           typeof res.nonce_expires_at_ms === 'number' && Number.isFinite(res.nonce_expires_at_ms)
             ? res.nonce_expires_at_ms - serverOffsetRef.current
@@ -872,7 +891,22 @@ export default function AttendancePage() {
         if (mountedRef.current) setStartingSession(false);
       }
     },
-    [ev, inAppBrowser, gpsState.status, runtimeCfg, stopQrScanner, clearCapturedFrames, startCamera, toast]
+    [
+      ev,
+      inAppBrowser,
+      gpsState.status,
+      gpsState.lat,
+      gpsState.lng,
+      gpsState.distance,
+      gpsState.accuracy,
+      gpsState.capturedAt,
+      requestGps,
+      runtimeCfg,
+      stopQrScanner,
+      clearCapturedFrames,
+      startCamera,
+      toast,
+    ]
   );
 
   beginSessionRef.current = beginAttendanceSession;
@@ -1103,6 +1137,14 @@ export default function AttendancePage() {
     }
     if (!Number.isFinite(gpsState.lat) || !Number.isFinite(gpsState.lng) || !(gpsState.accuracy > 0)) {
       toast.warning('Chưa có tọa độ GPS hợp lệ. Hãy bấm "Làm mới GPS" trước khi gửi.');
+      return;
+    }
+    const gpsAgeNow = gpsState.capturedAt
+      ? Math.max(0, Math.floor((Date.now() - gpsState.capturedAt) / 1000))
+      : null;
+    if (gpsAgeNow === null || gpsAgeNow > 60) {
+      toast.warning('Tọa độ GPS đã quá hạn (> 60 giây). Vui lòng bấm "Làm mới GPS" trước khi gửi xác thực.');
+      requestGps({ manual: true });
       return;
     }
     if (!cameraState.active || !videoRef.current) {
@@ -1992,7 +2034,7 @@ export default function AttendancePage() {
                   <div style={{ textAlign: 'center' }}>
                     <img
                       src={frame1.previewUrl}
-                      alt="Frame 1 chính diện"
+                      alt="Ảnh bước 1 chính diện"
                       style={{
                         width: 96,
                         height: 96,
@@ -2011,7 +2053,7 @@ export default function AttendancePage() {
                   <div style={{ textAlign: 'center' }}>
                     <img
                       src={frame2.previewUrl}
-                      alt="Frame 2 quay đầu"
+                      alt="Ảnh bước 2 quay đầu"
                       style={{
                         width: 96,
                         height: 96,

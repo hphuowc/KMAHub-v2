@@ -378,7 +378,7 @@ def _commit_bulk_faces_sync(
                                 student_code=stu_code,
                                 full_name=stu_name,
                                 status="skipped_existing",
-                                message="Sinh viên đã có ảnh 1:1 (bỏ qua do không bật ghi đè).",
+                                message="Sinh viên đã có ảnh khuôn mặt (bỏ qua do không bật ghi đè).",
                             ),
                         )
                     )
@@ -594,7 +594,7 @@ async def bulk_upload_student_faces(
             raise HTTPException(status_code=400, detail="Không tìm thấy tệp ảnh hợp lệ nào trong danh sách tải lên.")
 
         now = vn_now()
-        engine_status = get_ai_engine_status()
+        engine_status = await run_in_threadpool(get_ai_engine_status)
         ai_ready = bool(engine_status.get("detector_ready") and engine_status.get("recognizer_ready"))
 
         indexed_items: List[tuple[int, BulkFaceItemResult]] = []
@@ -644,7 +644,7 @@ async def bulk_upload_student_faces(
                             student_code=stu_code,
                             full_name=stu_name,
                             status="skipped_existing",
-                            message="Sinh viên đã có ảnh 1:1 (bỏ qua do không bật ghi đè).",
+                            message="Sinh viên đã có ảnh khuôn mặt (bỏ qua do không bật ghi đè).",
                         ),
                     )
                 )
@@ -681,7 +681,7 @@ async def bulk_upload_student_faces(
                             student_code=stu_code,
                             full_name=stu_name,
                             status="skipped_existing",
-                            message="Sinh viên đã có ảnh 1:1 (bỏ qua do không bật ghi đè).",
+                            message="Sinh viên đã có ảnh khuôn mặt (bỏ qua do không bật ghi đè).",
                         ),
                     )
                 )
@@ -980,7 +980,7 @@ async def upsert_student_face_profile(
     new_url, orig_name = await save_uploaded_image(face_image, "faces")
     old_url: Optional[str] = None
     try:
-        engine_status = get_ai_engine_status()
+        engine_status = await run_in_threadpool(get_ai_engine_status)
         ai_ready = bool(engine_status.get("detector_ready") and engine_status.get("recognizer_ready"))
         extracted_vec = await run_in_threadpool(extract_embedding_from_image_hook, new_url)
         if ai_ready and extracted_vec is None:

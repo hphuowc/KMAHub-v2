@@ -120,7 +120,7 @@ export default function UserImportModal({ open, onClose, onImported }) {
     if (hasUnsavedCreds) {
       const ok = await confirm({
         title: 'Chưa lưu danh sách mật khẩu tạm thời',
-        message: `Có ${importReport.created_credentials.length} tài khoản mới được sinh mật khẩu tạm chỉ hiển thị 1 lần và bạn chưa tải xuống CSV. Bạn có chắc muốn đóng hộp thoại này?`,
+        message: `Có ${importReport.created_credentials.length} tài khoản mới được sinh mật khẩu tạm và bạn chưa tải xuống CSV. Với tài khoản không phải Admin, bạn vẫn có thể xuất lại qua mục Xuất danh sách → Phiếu bàn giao kèm mật khẩu cho đến khi người dùng tự đổi mật khẩu. Bạn có chắc muốn đóng hộp thoại này?`,
         confirmText: 'Vẫn đóng',
         cancelText: 'Quay lại tải CSV',
         danger: true,
@@ -286,7 +286,7 @@ export default function UserImportModal({ open, onClose, onImported }) {
                     Mật khẩu tạm thời cho {importReport.created_credentials.length} tài khoản mới
                   </div>
                   <p style={{ margin: 0, fontSize: 12.5 }}>
-                    Hệ thống đã sinh mật khẩu ngẫu nhiên an toàn và <strong>chỉ hiển thị 1 lần duy nhất</strong>. Hãy tải file CSV ngay để bàn giao cho người dùng.
+                    Hệ thống đã sinh mật khẩu dùng 1 lần ngẫu nhiên an toàn. Hãy tải file CSV ngay để bàn giao cho người dùng (với tài khoản không phải Admin, bạn vẫn có thể xuất lại qua mục <strong>Xuất danh sách → Phiếu bàn giao kèm mật khẩu</strong> cho đến khi người dùng tự đổi mật khẩu).
                   </p>
                 </div>
                 <button
@@ -309,7 +309,7 @@ export default function UserImportModal({ open, onClose, onImported }) {
                     );
                   }}
                 >
-                  Tải CSV mật khẩu tạm (chỉ hiển thị 1 lần)
+                  Tải CSV mật khẩu tạm
                 </button>
               </div>
             )}

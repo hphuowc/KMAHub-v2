@@ -110,7 +110,7 @@ def get_current_user(
     if bool(user.must_change_password) and not _is_allowed_during_pw_reset(request):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Bạn cần đổi mật khẩu mặc định lần đầu trước khi sử dụng các chức năng khác.",
+            detail="Bạn cần đổi mật khẩu tạm thời ở lần đăng nhập đầu tiên trước khi sử dụng các chức năng khác.",
         )
 
     return user

@@ -114,9 +114,6 @@ export default function UserFormModal({
         faculty: facultyVal || null,
         is_active: true,
       };
-      if (effectiveRole === 'student') {
-        payload.password = cleanId.toUpperCase();
-      }
       setSaving(true);
       try {
         const created = await KmaApi.post('/admin/users', payload);
@@ -135,7 +132,7 @@ export default function UserFormModal({
         } else {
           const displayId = created.student_code || created.username;
           toast.success(
-            `Đã tạo tài khoản ${displayId} (${created.email}) thành công! Mật khẩu mặc định theo MSSV viết hoa (yêu cầu đổi mật khẩu ở lần đăng nhập đầu tiên).`
+            `Đã tạo tài khoản ${displayId} (${created.email}) thành công! Hệ thống đã sinh mật khẩu tạm dùng 1 lần và yêu cầu đổi ở lần đăng nhập đầu tiên.`
           );
         }
       } catch (err) {
@@ -320,15 +317,7 @@ export default function UserFormModal({
 
         {!editingUser && (
           <div className="form-hint" style={{ marginBottom: 4 }}>
-            {formState.role === 'student' ? (
-              <>
-                Mật khẩu mặc định theo <strong>{stripDomain(formState.id).toUpperCase() || 'MSSV viết hoa'}</strong>, bắt buộc đổi ở lần đăng nhập đầu tiên.
-              </>
-            ) : (
-              <>
-                Hệ thống tự sinh mật khẩu tạm 1 lần, bắt buộc đổi ở lần đăng nhập đầu tiên.
-              </>
-            )}
+            Hệ thống tự sinh mật khẩu dùng 1 lần (12 ký tự), bắt buộc đổi ở lần đăng nhập đầu tiên và lưu tạm để xuất phiếu bàn giao.
           </div>
         )}
       </form>

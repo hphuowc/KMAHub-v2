@@ -131,6 +131,7 @@ def get_event_kiosk_token(
         location_name=ev.location_name,
         attendance_mode=ev.attendance_mode or "kiosk_qr",
         midcheck_enabled=bool(ev.midcheck_enabled),
+        midcheck_duration_minutes=3,
         qr_payload=qr_payload,
         slot=slot,
         step_seconds=step,
@@ -413,7 +414,10 @@ def export_event_registrants_excel(
     return StreamingResponse(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="danh_sach_tham_gia_{safe_eid}.xlsx"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="danh_sach_tham_gia_{safe_eid}.xlsx"',
+            "Cache-Control": "no-store",
+        },
     )
 
 

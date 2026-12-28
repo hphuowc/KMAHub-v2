@@ -1,12 +1,14 @@
 import { useState, useEffect, useRef } from 'react';
 import { unzip } from 'fflate';
-import { KmaApi } from '../../../core/api.js';
+import { KmaApi, isAbortError } from '../../../core/api.js';
 import { downloadCsv } from '../../../core/dataStore.js';
 import { useFeedback } from '../../../context/FeedbackContext.jsx';
 import Modal from '../../../components/Modal.jsx';
 
 const IMAGE_CHUNK_SIZE = 20;
 const MAX_CLIENT_UNZIP_BYTES = 180 * 1024 * 1024;
+const MAX_CLIENT_UNZIP_TOTAL_BYTES = 250 * 1024 * 1024;
+const MAX_CLIENT_UNZIP_FILES = 5000;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
 function isImageFilename(name) {
@@ -43,16 +45,46 @@ function isIgnoredZipEntry(entryPath) {
 
 async function unpackZipToImageFiles(zipFile) {
   if (zipFile.size > MAX_CLIENT_UNZIP_BYTES) {
-    return { files: [], oversizedItems: [], fallbackToServer: true };
+    return { fallbackToServer: true, files: [], oversizedItems: [], skippedCount: 0 };
   }
   try {
     const arrayBuffer = await zipFile.arrayBuffer();
     const zipBytes = new Uint8Array(arrayBuffer);
+    const oversizedItems = [];
+    let cumulativeUncompressedBytes = 0;
+    let totalEntries = 0;
+    let abortedForLimit = false;
+
     const unzipped = await new Promise((resolve, reject) => {
       unzip(
         zipBytes,
         {
-          filter: (entry) => !isIgnoredZipEntry(entry.name),
+          filter: (entry) => {
+            if (abortedForLimit) return false;
+            totalEntries += 1;
+            if (totalEntries > MAX_CLIENT_UNZIP_FILES) {
+              abortedForLimit = true;
+              return false;
+            }
+            if (isIgnoredZipEntry(entry.name)) return false;
+            const origSize = Number(entry.originalSize) || 0;
+            if (origSize > MAX_IMAGE_BYTES) {
+              const baseName = getBaseFilename(entry.name);
+              oversizedItems.push({
+                file_name: baseName,
+                student_code: baseName.replace(/\.[^.]+$/, '').toUpperCase(),
+                status: 'invalid_file',
+                message: 'Ảnh trong file ZIP vượt quá giới hạn 10MB.',
+              });
+              return false;
+            }
+            cumulativeUncompressedBytes += origSize;
+            if (cumulativeUncompressedBytes > MAX_CLIENT_UNZIP_TOTAL_BYTES) {
+              abortedForLimit = true;
+              return false;
+            }
+            return true;
+          },
         },
         (err, data) => {
           if (err) reject(err);
@@ -61,8 +93,12 @@ async function unpackZipToImageFiles(zipFile) {
       );
     });
 
+    if (abortedForLimit) {
+      return { fallbackToServer: true, files: [], oversizedItems: [], skippedCount: 0 };
+    }
+
     const files = [];
-    const oversizedItems = [];
+    let actualTotalBytes = 0;
     const entries = Object.entries(unzipped);
     for (let i = 0; i < entries.length; i += 1) {
       const [entryPath, bytes] = entries[i];
@@ -78,15 +114,19 @@ async function unpackZipToImageFiles(zipFile) {
         });
         continue;
       }
+      actualTotalBytes += bytes.byteLength;
+      if (actualTotalBytes > MAX_CLIENT_UNZIP_TOTAL_BYTES) {
+        return { fallbackToServer: true, files: [], oversizedItems: [], skippedCount: 0 };
+      }
       files.push(
         new window.File([bytes], baseName, {
           type: getImageMimeType(baseName),
         })
       );
     }
-    return { files, oversizedItems, fallbackToServer: false };
+    return { files, oversizedItems, fallbackToServer: false, skippedCount: oversizedItems.length };
   } catch {
-    return { files: [], oversizedItems: [], fallbackToServer: true };
+    return { fallbackToServer: true, files: [], oversizedItems: [], skippedCount: 0 };
   }
 }
 
@@ -125,6 +165,9 @@ function statusLabelVN(status) {
 export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
   const { toast } = useFeedback();
   const folderInputRef = useRef(null);
+  const bulkUploadingRef = useRef(false);
+  const uploadAbortRef = useRef(null);
+  const mountedRef = useRef(true);
 
   const [bulkFiles, setBulkFiles] = useState([]);
   const [bulkOverwrite, setBulkOverwrite] = useState(true);
@@ -134,6 +177,22 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
   const [bulkReport, setBulkReport] = useState(null);
   const [failedChunks, setFailedChunks] = useState([]);
   const [bulkFilterStatus, setBulkFilterStatus] = useState('all');
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (uploadAbortRef.current) {
+        try {
+          uploadAbortRef.current.abort();
+        } catch {
+          // ignore abort errors
+        }
+        uploadAbortRef.current = null;
+      }
+      bulkUploadingRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (open) {
@@ -210,13 +269,14 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
     setBulkProgressPercent(0);
   };
 
-  const executeChunkBatches = async (chunks, initialReport) => {
+  const executeChunkBatches = async (chunks, initialReport, signal) => {
     let merged = initialReport ? { ...initialReport, items: [...initialReport.items] } : createEmptyReport();
     const nextFailedChunks = [];
     const totalFilesCount = chunks.reduce((sum, b) => sum + b.length, 0);
     let completedFiles = 0;
 
     for (let cIdx = 0; cIdx < chunks.length; cIdx += 1) {
+      if (signal?.aborted || !mountedRef.current) break;
       const batch = chunks[cIdx];
       const isServerZipBatch =
         batch.length === 1 && (batch[0]?.name || '').toLowerCase().endsWith('.zip');
@@ -234,9 +294,11 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
         batch.forEach((f) => {
           fd.append('files', f, f.name);
         });
-        const report = await KmaApi.uploadForm('/admin/faces/bulk', fd);
+        const report = await KmaApi.uploadForm('/admin/faces/bulk', fd, { signal });
+        if (signal?.aborted || !mountedRef.current) break;
         merged = mergeReport(merged, report);
       } catch (err) {
+        if (isAbortError(err) || signal?.aborted || !mountedRef.current) break;
         nextFailedChunks.push({
           chunkIndex: cIdx + 1,
           files: batch,
@@ -244,6 +306,7 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
         });
       }
 
+      if (signal?.aborted || !mountedRef.current) break;
       completedFiles += batch.length;
       const pctDone = totalFilesCount > 0 ? Math.round((completedFiles / totalFilesCount) * 100) : 100;
       setBulkProgressPercent(pctDone);
@@ -254,11 +317,15 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
   };
 
   const handleRunBulkFaceUpload = async () => {
+    if (bulkUploadingRef.current) return;
     if (bulkFiles.length === 0) {
       toast.warning('Vui lòng chọn danh sách ảnh, thư mục ảnh hoặc file .zip trước khi tải lên.');
       return;
     }
 
+    bulkUploadingRef.current = true;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     setBulkUploading(true);
     setFailedChunks([]);
     setBulkProgressPercent(0);
@@ -270,10 +337,12 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
       const fallbackZipFiles = [];
 
       for (let i = 0; i < bulkFiles.length; i += 1) {
+        if (controller.signal.aborted || !mountedRef.current) return;
         const f = bulkFiles[i];
         if ((f.name || '').toLowerCase().endsWith('.zip')) {
           setBulkProgressText(`Đang giải nén tệp ZIP trên trình duyệt (${f.name})...`);
           const unpacked = await unpackZipToImageFiles(f);
+          if (controller.signal.aborted || !mountedRef.current) return;
           if (unpacked.fallbackToServer) {
             fallbackZipFiles.push(f);
           } else {
@@ -305,7 +374,12 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
         chunks.push([zf]);
       });
 
-      const { merged, nextFailedChunks } = await executeChunkBatches(chunks, initialReport);
+      const { merged, nextFailedChunks } = await executeChunkBatches(
+        chunks,
+        initialReport,
+        controller.signal
+      );
+      if (controller.signal.aborted || !mountedRef.current) return;
       setBulkReport(merged);
       setFailedChunks(nextFailedChunks);
       setBulkFiles([]);
@@ -313,6 +387,7 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
       if (onCompleted && merged.items.length > 0) {
         await onCompleted();
       }
+      if (controller.signal.aborted || !mountedRef.current) return;
 
       if (nextFailedChunks.length > 0) {
         const failedFileCount = nextFailedChunks.reduce((sum, c) => sum + c.files.length, 0);
@@ -327,27 +402,43 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
         toast.warning('Hoàn tất quét danh sách ảnh — không có ảnh mới nào được lưu (xem bảng chi tiết).');
       }
     } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted || !mountedRef.current) return;
       toast.error(err.message || 'Không thể xử lý tải ảnh khuôn mặt hàng loạt.');
     } finally {
-      setBulkUploading(false);
-      setBulkProgressText('');
+      bulkUploadingRef.current = false;
+      if (uploadAbortRef.current === controller) {
+        uploadAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setBulkUploading(false);
+        setBulkProgressText('');
+      }
     }
   };
 
   const handleRetryFailedChunks = async () => {
-    if (failedChunks.length === 0 || bulkUploading) return;
+    if (failedChunks.length === 0 || bulkUploadingRef.current) return;
+    bulkUploadingRef.current = true;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     setBulkUploading(true);
     setBulkProgressPercent(0);
     setBulkProgressText('Đang thử lại các đợt gặp lỗi...');
     try {
       const batchesToRetry = failedChunks.map((c) => c.files);
-      const { merged, nextFailedChunks } = await executeChunkBatches(batchesToRetry, bulkReport);
+      const { merged, nextFailedChunks } = await executeChunkBatches(
+        batchesToRetry,
+        bulkReport,
+        controller.signal
+      );
+      if (controller.signal.aborted || !mountedRef.current) return;
       setBulkReport(merged);
       setFailedChunks(nextFailedChunks);
 
       if (onCompleted) {
         await onCompleted();
       }
+      if (controller.signal.aborted || !mountedRef.current) return;
 
       if (nextFailedChunks.length > 0) {
         const remainingFiles = nextFailedChunks.reduce((sum, c) => sum + c.files.length, 0);
@@ -358,10 +449,17 @@ export default function BulkFaceUploadModal({ open, onClose, onCompleted }) {
         toast.success('Đã xử lý lại thành công toàn bộ các đợt gặp lỗi!');
       }
     } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted || !mountedRef.current) return;
       toast.error(err.message || 'Không thể thử lại các đợt tải lên bị lỗi.');
     } finally {
-      setBulkUploading(false);
-      setBulkProgressText('');
+      bulkUploadingRef.current = false;
+      if (uploadAbortRef.current === controller) {
+        uploadAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setBulkUploading(false);
+        setBulkProgressText('');
+      }
     }
   };
 

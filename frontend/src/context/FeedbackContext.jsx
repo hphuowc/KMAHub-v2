@@ -33,8 +33,17 @@ export function FeedbackProvider({ children }) {
     (type, message, durationMs = 3800) => {
       const id = toastSeq++;
       setToasts((prev) => {
-        const next = [...prev.slice(-4), { id, type, message }];
-        return next;
+        if (prev.length >= 5) {
+          const dropped = prev.slice(0, prev.length - 4);
+          dropped.forEach((item) => {
+            const droppedTimerId = toastTimersRef.current.get(item.id);
+            if (droppedTimerId !== undefined) {
+              clearTimeout(droppedTimerId);
+              toastTimersRef.current.delete(item.id);
+            }
+          });
+        }
+        return [...prev.slice(-4), { id, type, message }];
       });
       if (durationMs > 0) {
         const timerId = setTimeout(() => {

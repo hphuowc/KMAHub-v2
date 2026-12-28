@@ -43,7 +43,7 @@ from ..services.login_history_service import (
     parse_device_label,
     record_login_event,
 )
-from ..services.rate_limiter import SlidingWindowLimiter, revoke_jti
+from ..services.rate_limiter import SlidingWindowLimiter, is_jti_revoked, revoke_jti
 from ..services.system_config_service import apply_audit_action_group_filter, escape_like, record_audit_log
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -59,6 +59,7 @@ _USER_IP_LOGIN_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=6
 _ACCOUNT_BURST_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=20, max_keys=25000)
 _CHANGE_PW_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=5, max_keys=25000)
 _REFRESH_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=60, max_keys=25000)
+_LOGOUT_LIMITER = SlidingWindowLimiter(window_seconds=300, max_requests=30, max_keys=25000)
 _REFRESH_RACE_GRACE_SECONDS = 5.0
 
 _LOCAL_DEV_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]", "testserver"}
@@ -357,7 +358,12 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
     canonical_key = f"uid:{user.id}"
     _consume_canonical_login_rate_limit(rate_limit_ip, pre_lookup_key, canonical_key)
 
-    if not verify_password(payload.password, user.password_hash):
+    user_id = user.id
+    orig_hash = user.password_hash
+    orig_tv = int(user.token_version or 1)
+    orig_is_active = bool(user.is_active)
+
+    if not verify_password(payload.password, orig_hash):
         record_login_event(
             db,
             user=user,
@@ -370,6 +376,27 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Tên đăng nhập hoặc mật khẩu không chính xác.",
+        )
+
+    # Close TOCTOU window during bcrypt verification: lock User row and confirm credentials/version unchanged
+    db.rollback()
+    user = (
+        db.query(User)
+        .filter(User.id == user_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if (
+        not user
+        or user.password_hash != orig_hash
+        or int(user.token_version or 1) != orig_tv
+        or (orig_is_active and not bool(user.is_active))
+    ):
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Thông tin xác thực đã thay đổi, vui lòng đăng nhập lại.",
         )
 
     # Checked ONLY AFTER password succeeds (prevents unauthenticated locked-account enumeration)
@@ -692,6 +719,7 @@ def change_password(
     _clear_change_pw_failure(locked_user.id)
     locked_user.password_hash = new_password_hash
     locked_user.must_change_password = False
+    locked_user.initial_password_enc = None
     locked_user.token_version = int(locked_user.token_version or 1) + 1
     fresh_refresh_raw, _ = _create_refresh_token_row(
         db,
@@ -732,8 +760,15 @@ def logout_current_session(
     F-02 / AUTH-02: Revokes the current session JWT (`jti` denylist) and current HttpOnly refresh cookie.
     Works cleanly even when the Bearer access token is missing or expired so logout ALWAYS revokes the cookie.
     """
+    client_ip = extract_client_ip(request)
+    _LOGOUT_LIMITER.consume(
+        normalize_ip_for_rate_limit(client_ip),
+        "Quá nhiều yêu cầu đăng xuất liên tiếp. Vui lòng thử lại sau ít phút.",
+    )
+
     actor: Optional[User] = None
     bearer_payload: Optional[dict] = None
+    newly_revoked = False
     if credentials and credentials.credentials:
         bearer_payload = decode_access_token(credentials.credentials)
 
@@ -743,10 +778,20 @@ def logout_current_session(
         _verify_refresh_csrf(request)
 
     if bearer_payload:
-        revoke_jti(bearer_payload.get("jti"), bearer_payload.get("exp"), db=db)
+        jti = bearer_payload.get("jti")
         uid = bearer_payload.get("sub")
+        token_ver = bearer_payload.get("tv")
         if uid:
             actor = db.query(User).filter(User.id == uid).first()
+        already_revoked = is_jti_revoked(jti, db=db) if jti else True
+        if not already_revoked:
+            revoke_jti(jti, bearer_payload.get("exp"), db=db)
+            if actor is not None and bool(actor.is_active) and token_ver is not None and not isinstance(token_ver, bool):
+                try:
+                    if int(token_ver) == int(actor.token_version or 1):
+                        newly_revoked = True
+                except (TypeError, ValueError):
+                    pass
 
     if raw_cookie:
         now_utc = _utc_now_naive()
@@ -759,10 +804,11 @@ def logout_current_session(
         if cookie_row:
             if cookie_row.revoked_at is None:
                 cookie_row.revoked_at = now_utc
+                newly_revoked = True
             if actor is None:
                 actor = db.query(User).filter(User.id == cookie_row.user_id).first()
 
-    if actor is not None:
+    if actor is not None and newly_revoked:
         record_audit_log(
             db,
             actor,

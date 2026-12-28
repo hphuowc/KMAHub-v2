@@ -63,7 +63,7 @@ def get_protected_media(
         if not authorized:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Bạn cần đổi mật khẩu mặc định trước khi truy cập tài nguyên này.",
+                detail="Bạn cần đổi mật khẩu tạm thời trước khi truy cập tài nguyên này.",
             )
     elif current_user.role == "admin":
         authorized = True

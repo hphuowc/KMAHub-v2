@@ -306,7 +306,10 @@ def export_btc_drl_summary_excel(
     return StreamingResponse(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="tong_hop_drl_{slug}.xlsx"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="tong_hop_drl_{slug}.xlsx"',
+            "Cache-Control": "no-store",
+        },
     )
 
 
@@ -368,7 +371,10 @@ def export_btc_events_report_excel(
     return StreamingResponse(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="bao_cao_su_kien_{slug}.xlsx"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="bao_cao_su_kien_{slug}.xlsx"',
+            "Cache-Control": "no-store",
+        },
     )
 
 
@@ -539,7 +545,6 @@ def _compute_deep_analytics(
     total_regs = 0
     total_attended = 0
     total_drl_awarded = 0
-    unique_attended_students: set[str] = set()
     unique_registered_students: set[str] = set()
 
     for reg in regs:
@@ -561,7 +566,6 @@ def _compute_deep_analytics(
         if is_done:
             total_attended += 1
             total_drl_awarded += drl_val
-            unique_attended_students.add(u.id)
 
         m_key = ev.start_time.strftime("%Y-%m") if ev.start_time else "0000-00"
         monthly_buckets[m_key]["registrations"] += 1
@@ -758,5 +762,8 @@ def export_btc_deep_analytics_excel(
     return StreamingResponse(
         buf,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="thong_ke_chuyen_sau_{slug}.xlsx"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="thong_ke_chuyen_sau_{slug}.xlsx"',
+            "Cache-Control": "no-store",
+        },
     )

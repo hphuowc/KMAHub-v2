@@ -357,7 +357,7 @@ def build_analytics_workbook(
             ["Tổng lượt hoàn thành điểm danh", int(ov.get("total_attended", 0) or 0)],
             ["Tỷ lệ hoàn thành (%)", f"{float(ov.get('completion_rate', 0) or 0):.1f}%"],
             ["Tỷ lệ vắng mặt (%)", f"{float(ov.get('no_show_rate', 0) or 0):.1f}%"],
-            ["Sinh viên tham gia (duy nhất)", int(ov.get("unique_students", 0) or 0)],
+            ["Sinh viên đăng ký (duy nhất)", int(ov.get("unique_students", 0) or 0)],
             ["Tổng ĐRL đã trao", int(ov.get("total_drl_awarded", 0) or 0)],
             ["ĐRL trung bình / SV tham gia", round(float(ov.get("avg_drl_per_student", 0) or 0), 2)],
             ["Tổng sinh viên đang trong danh sách chờ", int(ov.get("total_waitlisted", 0) or 0)],
@@ -437,53 +437,39 @@ def build_users_handover_workbook(
     *,
     include_temp_password: bool = False,
     title_hint: str = "",
+    is_reset_handover: bool = False,
 ) -> io.BytesIO:
     """
-    Builds a CWE-1236-sanitized write-only workbook (.xlsx) for Admin Account Directory
-    or Password-Reset Handover export matching KMA palette (#9B1B1E).
+    Builds a CWE-1236-sanitized write-only workbook (.xlsx) for Admin Account Directory,
+    Initial One-Time Password Handover, or Password-Reset Handover export matching KMA palette (#9B1B1E).
     """
     wb = Workbook(write_only=True)
     try:
         sheet_title = "PhieuBanGiaoTaiKhoan" if include_temp_password else "DanhSachTaiKhoan"
         ws = wb.create_sheet(title=sheet_title)
 
-        last_col_header = "Mật khẩu bàn giao (đổi lần đầu)" if include_temp_password else "Ghi chú"
         headers = [
             "STT",
-            "MSSV / Tên đăng nhập",
             "Họ và tên",
-            "Email học viện",
+            "Mã sinh viên",
+            "Khoa",
             "Lớp",
-            "Khóa",
-            "Khoa / Đơn vị",
             "Vai trò",
-            "Trạng thái TK",
-            "Trạng thái mật khẩu",
-            "Ảnh khuôn mặt",
-            last_col_header,
+            "Mật khẩu",
         ]
 
         data_rows: List[List[Any]] = []
         for idx, item in enumerate(rows, start=1):
-            last_val = (
-                _get_field(item, "temp_password", "")
-                if include_temp_password
-                else _get_field(item, "note", "")
-            )
+            pw_val = _get_field(item, "temp_password", "") if include_temp_password else ""
             data_rows.append(
                 [
                     idx,
-                    _get_field(item, "account_code", ""),
                     _get_field(item, "full_name", ""),
-                    _get_field(item, "email", ""),
-                    _get_field(item, "class_name", ""),
-                    _get_field(item, "cohort", ""),
+                    _get_field(item, "account_code", ""),
                     _get_field(item, "faculty", ""),
+                    _get_field(item, "class_name", ""),
                     _get_field(item, "role_label", ""),
-                    _get_field(item, "account_status", ""),
-                    _get_field(item, "password_status", ""),
-                    _get_field(item, "face_status", ""),
-                    last_val,
+                    pw_val,
                 ]
             )
 
@@ -491,7 +477,7 @@ def build_users_handover_workbook(
             ws,
             headers,
             data_rows,
-            center_cols={1, 2, 5, 6, 8, 9, 10, 11},
+            center_cols={1, 3, 5, 6},
             header_fill=_KMA_HEADER_FILL,
         )
 
@@ -500,13 +486,18 @@ def build_users_handover_workbook(
             guide_rows: List[List[Any]] = []
             if title_hint:
                 guide_rows.append(["Thông tin đợt bàn giao", title_hint])
+            session_note = (
+                "Mọi phiên đăng nhập cũ của các tài khoản được cấp lại mật khẩu trong phiếu này đã bị thu hồi tự động; các dòng ghi 'Đã tự đổi mật khẩu' được giữ nguyên."
+                if is_reset_handover
+                else "Các tài khoản chưa kích hoạt được xuất kèm mật khẩu sử dụng thực tế; các tài khoản đã tự đổi mật khẩu riêng không bị thay đổi hay đăng xuất."
+            )
             guide_rows.extend(
                 [
-                    ["Bước 1 — Truy cập hệ thống", "Đăng nhập cổng KMA Hub bằng MSSV / Tên đăng nhập hoặc Email học viện (@actvn.edu.vn) trong cột B hoặc cột D."],
-                    ["Bước 2 — Nhập mật khẩu bàn giao", "Sử dụng đúng mật khẩu tạm tại cột L (phân biệt chữ hoa, chữ thường, không thừa khoảng trắng)."],
-                    ["Bước 3 — Bắt buộc đổi mật khẩu", "Ngay sau khi đăng nhập lần đầu, hệ thống sẽ yêu cầu đổi sang mật khẩu cá nhân mới (tối thiểu 8 ký tự, không trùng MSSV/tên đăng nhập/email)."],
-                    ["Lưu ý bảo mật phiên đăng nhập", "Mọi phiên đăng nhập cũ của các tài khoản trong phiếu này đã bị thu hồi tự động khi xuất phiếu bàn giao."],
-                    ["Quản lý & bảo mật tệp", "Không chia sẻ công khai tệp bàn giao. Sau khi hoàn tất bàn giao cho sinh viên/BTC, hãy lưu trữ an toàn hoặc xóa bản sao không cần thiết."],
+                    ["Bước 1 — Truy cập hệ thống", "Đăng nhập cổng KMA Hub bằng Mã sinh viên / Tên đăng nhập tại cột C (hoặc email <msv>@actvn.edu.vn)."],
+                    ["Bước 2 — Nhập mật khẩu bàn giao", "Sử dụng đúng mật khẩu tại cột G (phân biệt chữ hoa, chữ thường, không thừa khoảng trắng)."],
+                    ["Bước 3 — Bắt buộc đổi mật khẩu", "Ngay sau khi đăng nhập lần đầu, hệ thống sẽ yêu cầu đổi sang mật khẩu cá nhân mới (tối thiểu 8 ký tự, không trùng mã sinh viên/email). Mật khẩu tạm sẽ tự động xóa vĩnh viễn khỏi hệ thống ngay khi đổi thành công."],
+                    ["Lưu ý phiên đăng nhập", session_note],
+                    ["Bảo mật tệp bàn giao", "Không chia sẻ công khai tệp bàn giao. Sau khi gửi cho lớp/đơn vị, hãy lưu trữ an toàn hoặc xóa bản sao không cần thiết."],
                 ]
             )
             _style_and_autosize_sheet(

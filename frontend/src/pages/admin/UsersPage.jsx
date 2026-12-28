@@ -42,6 +42,8 @@ function mapApiUser(u) {
     faceEnrolled: Boolean(u.has_face_profile),
     faceImageUrl: u.face_image_url || '',
     status: u.is_active === false ? 'locked' : 'active',
+    hasInitialPassword: Boolean(u.has_initial_password),
+    mustChangePassword: Boolean(u.must_change_password),
   };
 }
 
@@ -299,10 +301,13 @@ export default function UsersPage() {
     const current = searchParams.toString();
     if (current === lastSyncedSearchRef.current) return;
     lastSyncedSearchRef.current = current;
-    setRoleFilter(searchParams.get('role') || 'all');
+    const rawRole = searchParams.get('role') || 'all';
+    const rawStatus = searchParams.get('status') || 'all';
+    const rawFace = searchParams.get('face') || 'all';
+    setRoleFilter(['all', 'student', 'btc', 'admin'].includes(rawRole) ? rawRole : 'all');
     setSearchTerm(searchParams.get('q') || '');
-    setStatusFilter(searchParams.get('status') || 'all');
-    setFaceFilter(searchParams.get('face') || 'all');
+    setStatusFilter(['all', 'active', 'locked'].includes(rawStatus) ? rawStatus : 'all');
+    setFaceFilter(['all', 'enrolled', 'missing'].includes(rawFace) ? rawFace : 'all');
     setCohortFilter(searchParams.get('cohort') || 'all');
     setClassFilter(searchParams.get('class') || 'all');
     setFacultyFilter(searchParams.get('faculty') || 'all');
@@ -468,9 +473,9 @@ export default function UsersPage() {
       username,
       fullName: fullName || username,
       email: email || '',
-      role: role || 'btc',
+      role: role || 'student',
       tempPassword,
-      actionTitle: actionTitle || 'Mật khẩu tạm thời (chỉ hiển thị 1 lần)',
+      actionTitle: actionTitle || 'Mật khẩu tạm thời (dùng 1 lần)',
     });
   };
 
@@ -542,13 +547,9 @@ export default function UsersPage() {
       toast.error('Không thể tự đặt lại mật khẩu cho tài khoản đang đăng nhập tại đây. Hãy dùng mục Hồ sơ cá nhân.');
       return;
     }
-    const isStudent = u.role === 'student';
-    const studentCodePw = (u.student_code || u.id || '').toUpperCase();
     const ok = await confirm({
       title: 'Đặt lại mật khẩu',
-      message: isStudent
-        ? `Đặt lại mật khẩu cho ${u.id} (${u.name}) về mặc định theo MSSV viết hoa ("${studentCodePw}")? Người dùng sẽ phải đổi mật khẩu khi đăng nhập lần tiếp theo.`
-        : `Đặt lại mật khẩu cho ${u.id} (${u.name})? Hệ thống sẽ tự sinh mật khẩu ngẫu nhiên 1 lần và yêu cầu người dùng đổi mật khẩu khi đăng nhập lần tiếp theo.`,
+      message: `Đặt lại mật khẩu cho ${u.id} (${u.name})? Hệ thống sẽ tạo mật khẩu dùng 1 lần mới (12 ký tự), bắt buộc đổi ở lần đăng nhập kế tiếp và đăng xuất các phiên cũ của tài khoản này.`,
       confirmText: 'Đặt lại mật khẩu',
     });
     if (!ok) return;
@@ -557,6 +558,19 @@ export default function UsersPage() {
     try {
       const res = await KmaApi.post(`/admin/users/${encodeURIComponent(u.dbId || u.id)}/reset-password`);
       const tempPassword = res?.temp_password || res?.data?.temp_password;
+      setUsers((prev) =>
+        prev.map((item) =>
+          item.dbId === u.dbId
+            ? {
+                ...item,
+                hasInitialPassword: Boolean(
+                  res?.data?.has_initial_password ?? (u.role !== 'admin')
+                ),
+                mustChangePassword: true,
+              }
+            : item
+        )
+      );
       if (tempPassword) {
         openOneTimeCredentialModal({
           username: u.id,
@@ -569,7 +583,7 @@ export default function UsersPage() {
       } else {
         toast.success(
           res?.message ||
-            `Đã đặt lại mật khẩu cho ${u.id} (yêu cầu đổi mật khẩu khi đăng nhập lần đầu).`
+            `Đã đặt lại mật khẩu cho ${u.id} (yêu cầu đổi mật khẩu khi đăng nhập lần kế tiếp).`
         );
       }
     } catch (err) {
@@ -623,6 +637,14 @@ export default function UsersPage() {
       removeBusyUser(u.dbId);
     }
   };
+
+  const exportTargetUsers = useMemo(
+    () =>
+      exportModalState?.scope === 'selected'
+        ? visibleUsers.filter((u) => selectedIds.has(u.dbId))
+        : visibleUsers,
+    [exportModalState?.scope, visibleUsers, selectedIds]
+  );
 
   const compactBtn = { padding: '4px 8px', fontSize: 12, whiteSpace: 'nowrap' };
   const activeSecondaryFilterCount = [
@@ -1194,11 +1216,7 @@ export default function UsersPage() {
       <UserExportModal
         open={Boolean(exportModalState)}
         scope={exportModalState?.scope || 'filtered'}
-        targetUsers={
-          exportModalState?.scope === 'selected'
-            ? visibleUsers.filter((u) => selectedIds.has(u.dbId))
-            : visibleUsers
-        }
+        targetUsers={exportTargetUsers}
         filters={{
           role: roleFilter,
           cohort: cohortFilter,
@@ -1221,12 +1239,16 @@ export default function UsersPage() {
         onImported={loadUsersFromBackend}
       />
 
-      {/* Modal Hiển thị mật khẩu tạm thời 1 lần (BTC / Admin) */}
+      {/* Modal Hiển thị mật khẩu tạm thời 1 lần (mọi vai trò) */}
       <Modal
         open={Boolean(credentialModal)}
         onClose={() => setCredentialModal(null)}
-        title={credentialModal?.actionTitle || 'Mật khẩu tạm thời (chỉ hiển thị 1 lần)'}
-        subtitle={credentialModal ? `${credentialModal.fullName}${credentialModal.email ? ` — ${credentialModal.email}` : ''}` : ''}
+        title={credentialModal?.actionTitle || 'Mật khẩu tạm thời (dùng 1 lần)'}
+        subtitle={
+          credentialModal
+            ? `${credentialModal.fullName}${credentialModal.email ? ` — ${credentialModal.email}` : ''}`
+            : ''
+        }
         maxWidth={480}
         footer={
           <>
@@ -1254,10 +1276,17 @@ export default function UsersPage() {
               style={{ margin: 0, borderColor: '#FDE68A', background: 'var(--color-warning-bg)' }}
             >
               <div className="notice-title" style={{ color: 'var(--color-warning)' }}>
-                Chỉ hiển thị 1 lần duy nhất
+                Mật khẩu tạm thời dùng 1 lần
               </div>
               <p style={{ margin: 0 }}>
-                Hãy sao chép và bàn giao an toàn cho người dùng ngay bây giờ. Hệ thống không lưu mật khẩu dạng văn bản rõ và người dùng sẽ phải đổi mật khẩu ngay ở lần đăng nhập kế tiếp.
+                Hãy sao chép và bàn giao an toàn cho người dùng. Người dùng bắt buộc đổi mật khẩu ở lần đăng nhập kế tiếp.{' '}
+                {credentialModal.role === 'admin' ? (
+                  <>Mật khẩu Quản trị viên chỉ hiển thị một lần tại đây và không bao giờ xuất trong tệp bàn giao.</>
+                ) : (
+                  <>
+                    Bạn cũng có thể xuất lại qua mục <strong>Xuất danh sách → Phiếu bàn giao kèm mật khẩu</strong> cho đến khi tài khoản tự đổi mật khẩu.
+                  </>
+                )}
               </p>
             </div>
 

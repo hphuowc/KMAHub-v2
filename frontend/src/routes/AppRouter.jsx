@@ -54,7 +54,7 @@ function RequireAuth({ allowedRoles, children }) {
     return <ForbiddenPage />;
   }
 
-  // R2-DEC-02: Enforce first-login password change for accounts initialized/reset with default password == MSSV
+  // R2-DEC-02: Enforce first-login password change for accounts initialized/reset with a one-time temporary password
   const accountPath = getAccountPathForRole(user.role);
   if (user.mustChangePassword && location.pathname !== accountPath) {
     return <Navigate to={accountPath} replace />;

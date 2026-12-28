@@ -14,8 +14,10 @@ const DEFAULT_ROUTE_BY_ROLE = {
 const ALLOWED_ROUTE_PREFIXES_BY_ROLE = {
   student: ['/student/'],
   btc: ['/btc/'],
-  admin: ['/admin/', '/btc/events/'],
+  admin: ['/admin/'],
 };
+
+const ADMIN_KIOSK_ROUTE_RE = /^\/btc\/events\/[^/?#]+\/kiosk(?:[?#]|$)/;
 
 export function resolveNotificationRoute(rawRoute, role) {
   const fallback = DEFAULT_ROUTE_BY_ROLE[role] || '/student/home';
@@ -40,7 +42,11 @@ export function resolveNotificationRoute(rawRoute, role) {
   }
   const pathname = cleaned.split(/[?#]/)[0];
   const allowedPrefixes = ALLOWED_ROUTE_PREFIXES_BY_ROLE[role];
-  if (!allowedPrefixes || !allowedPrefixes.some((prefix) => pathname.startsWith(prefix))) {
+  const isAllowedPrefix = Boolean(
+    allowedPrefixes && allowedPrefixes.some((prefix) => pathname.startsWith(prefix))
+  );
+  const isAdminKiosk = role === 'admin' && ADMIN_KIOSK_ROUTE_RE.test(cleaned);
+  if (!isAllowedPrefix && !isAdminKiosk) {
     return fallback;
   }
   return cleaned;

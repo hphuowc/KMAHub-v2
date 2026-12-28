@@ -10,6 +10,7 @@ import {
   clearUserDraftStorage,
   refreshAccessToken,
   broadcastAuthTokenSync,
+  TAB_SENDER_ID,
 } from '../core/api.js';
 import { extractCohort } from '../core/listUtils.js';
 import { clearProtectedImageCache } from '../components/ProtectedImage.jsx';
@@ -100,7 +101,7 @@ function broadcastAuthMessage(payload) {
   if (typeof window === 'undefined' || typeof window.BroadcastChannel === 'undefined') return;
   try {
     const channel = new window.BroadcastChannel(AUTH_CHANNEL_NAME);
-    channel.postMessage(payload);
+    channel.postMessage({ ...payload, senderId: TAB_SENDER_ID });
     channel.close();
   } catch {
     // Ignore unsupported or restricted BroadcastChannel environments
@@ -127,8 +128,16 @@ export function AuthProvider({ children }) {
   const [bootRetryTick, setBootRetryTick] = useState(0);
   const lastExpiredNoticeRef = useRef(0);
   const authEpochRef = useRef(0);
+  const currentDbUserIdRef = useRef('');
+  const userRef = useRef(EMPTY_USER);
   const meAbortRef = useRef(null);
   const loginAbortRef = useRef(null);
+
+  userRef.current = user;
+
+  useEffect(() => {
+    currentDbUserIdRef.current = user.dbUserId || '';
+  }, [user.dbUserId]);
 
   const bumpAuthEpoch = useCallback(() => {
     authEpochRef.current += 1;
@@ -325,8 +334,26 @@ export function AuthProvider({ children }) {
       const nextToken = e?.detail?.access_token;
       const nextProfile = e?.detail?.user;
       if (!nextToken) return;
+      const incomingId = String(
+        nextProfile?.id || nextProfile?.db_user_id || decodeJwtSubject(nextToken) || ''
+      ).trim();
+      const isAccountSwitch = Boolean(
+        currentDbUserIdRef.current &&
+          incomingId &&
+          String(incomingId) !== String(currentDbUserIdRef.current)
+      );
+      if (isAccountSwitch) {
+        bumpAuthEpoch();
+        clearProtectedImageCache();
+        clearUserDraftStorage();
+      }
       if (nextProfile && (nextProfile.id || nextProfile.db_user_id)) {
-        setUser(buildUserState(nextProfile, nextToken));
+        const nextUser = buildUserState(nextProfile, nextToken);
+        currentDbUserIdRef.current = nextUser.dbUserId || '';
+        setUser(nextUser);
+      } else if (isAccountSwitch) {
+        currentDbUserIdRef.current = incomingId;
+        refreshProfile();
       } else {
         setUser((prev) => (prev.isAuthenticated ? { ...prev, token: nextToken } : prev));
       }
@@ -338,6 +365,7 @@ export function AuthProvider({ children }) {
         authChannel = new window.BroadcastChannel(AUTH_CHANNEL_NAME);
         authChannel.onmessage = (event) => {
           const data = event?.data;
+          if (!data || typeof data !== 'object' || data.senderId === TAB_SENDER_ID) return;
           const msgType = data?.type;
           if (msgType === 'logout' || msgType === 'logout-all') {
             bumpAuthEpoch();
@@ -345,6 +373,7 @@ export function AuthProvider({ children }) {
             clearLegacyAuthStorage();
             clearUserDraftStorage();
             clearProtectedImageCache();
+            currentDbUserIdRef.current = '';
             setBootError('');
             setUser(EMPTY_USER);
           } else if (
@@ -353,10 +382,33 @@ export function AuthProvider({ children }) {
             data.access_token.trim()
           ) {
             const syncedToken = data.access_token.trim();
+            const hasSyncedUser = Boolean(data.user && (data.user.id || data.user.db_user_id));
+            const hasActiveSession = Boolean(currentDbUserIdRef.current);
+            if (!hasSyncedUser && !hasActiveSession) {
+              return;
+            }
+            const incomingId = String(
+              data.user?.id || data.user?.db_user_id || decodeJwtSubject(syncedToken) || ''
+            ).trim();
+            const isAccountSwitch = Boolean(
+              currentDbUserIdRef.current &&
+                incomingId &&
+                String(incomingId) !== String(currentDbUserIdRef.current)
+            );
+            if (isAccountSwitch) {
+              bumpAuthEpoch();
+              clearProtectedImageCache();
+              clearUserDraftStorage();
+            }
             setAccessToken(syncedToken);
             setBootError('');
-            if (data.user && (data.user.id || data.user.db_user_id)) {
-              setUser(buildUserState(data.user, syncedToken));
+            if (hasSyncedUser) {
+              const nextUser = buildUserState(data.user, syncedToken);
+              currentDbUserIdRef.current = nextUser.dbUserId || '';
+              setUser(nextUser);
+            } else if (isAccountSwitch) {
+              currentDbUserIdRef.current = incomingId;
+              refreshProfile();
             } else {
               setUser((prev) => (prev.isAuthenticated ? { ...prev, token: syncedToken } : prev));
             }
@@ -382,7 +434,7 @@ export function AuthProvider({ children }) {
         }
       }
     };
-  }, [handleSessionExpired, bumpAuthEpoch]);
+  }, [handleSessionExpired, bumpAuthEpoch, refreshProfile]);
 
   const login = useCallback(
     async (rawUserInput, rawPassword, rememberMe = false) => {
@@ -480,18 +532,41 @@ export function AuthProvider({ children }) {
   );
 
   const updateSessionToken = useCallback(
-    (newToken, mustChangePassword = false) => {
+    (newToken, nextMustChangePassword = false) => {
       bumpAuthEpoch();
+      const nextMustChange = Boolean(nextMustChangePassword);
+      const currentUser = userRef.current;
       if (newToken) {
         setAccessToken(newToken);
-        broadcastAuthTokenSync(newToken, null);
+        const syncedUserPayload =
+          currentUser?.isAuthenticated && currentUser.dbUserId
+            ? {
+                id: currentUser.dbUserId,
+                db_user_id: currentUser.dbUserId,
+                role: currentUser.role,
+                user_id: currentUser.userId,
+                student_code: currentUser.role === 'student' ? currentUser.userId : '',
+                username: currentUser.userId,
+                full_name: currentUser.userName,
+                email: currentUser.email,
+                class_name: currentUser.classCode,
+                cohort: currentUser.cohort,
+                faculty: currentUser.department,
+                avatar_url: currentUser.avatarUrl,
+                face_image_url: currentUser.role === 'student' ? currentUser.avatarUrl : '',
+                has_face_profile: currentUser.hasFaceProfile,
+                face_updated_at: currentUser.faceUpdatedAt,
+                must_change_password: nextMustChange,
+              }
+            : null;
+        broadcastAuthTokenSync(newToken, syncedUserPayload);
       }
       setUser((prev) =>
         prev.isAuthenticated
           ? {
               ...prev,
               token: newToken || prev.token,
-              mustChangePassword: Boolean(mustChangePassword),
+              mustChangePassword: nextMustChange,
             }
           : prev
       );
@@ -499,14 +574,39 @@ export function AuthProvider({ children }) {
     [bumpAuthEpoch]
   );
 
-  const logout = useCallback(() => {
+  const logout = useCallback(async () => {
     bumpAuthEpoch();
-    // Always call /auth/logout so the HttpOnly refresh cookie is revoked even if the in-memory token already cleared
-    KmaApi.post('/auth/logout', {}, { skipAuthEvents: true, skipRefreshRetry: true }).catch(() => {});
+    // Always call /auth/logout and await briefly so a slow Set-Cookie clear cannot race a rapid re-login
+    const controller = new AbortController();
+    const timerId = setTimeout(() => {
+      try {
+        controller.abort();
+      } catch {
+        // ignore abort errors
+      }
+    }, 1500);
+    try {
+      await KmaApi.post(
+        '/auth/logout',
+        {},
+        {
+          skipAuthEvents: true,
+          skipRefreshRetry: true,
+          signal: controller.signal,
+          timeoutMs: 1500,
+        }
+      );
+    } catch {
+      // Ignore network/abort errors and proceed clearing local auth state
+    } finally {
+      clearTimeout(timerId);
+    }
+    bumpAuthEpoch();
     clearAccessToken();
     clearLegacyAuthStorage();
     clearUserDraftStorage();
     clearProtectedImageCache();
+    currentDbUserIdRef.current = '';
     broadcastAuthMessage({ type: 'logout' });
     setBootError('');
     setUser(EMPTY_USER);

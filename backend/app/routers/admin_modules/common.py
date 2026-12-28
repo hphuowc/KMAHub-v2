@@ -24,28 +24,24 @@ MAX_BULK_IMPORT_ROWS = 2000
 MAX_BULK_IMPORT_ITER_ROWS = 5000
 MAX_XLSX_ENTRIES = 50
 MAX_XLSX_UNCOMPRESSED_BYTES = 25 * 1024 * 1024
-MAX_XLSX_COMPRESSION_RATIO = 50
+MAX_XLSX_COMPRESSION_RATIO = 250
 MAX_BULK_ZIP_BYTES = 500 * 1024 * 1024  # 500 MB for ZIP of face photos
 MAX_BULK_ZIP_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1 GB uncompressed safety guard
 MAX_BULK_FACE_FILES = 2000
 COHORT_PREFIX_RE = re.compile(r"^[A-Z]{2}\d{2}")
 
 
-_SAFE_TEMP_PW_ALPHABET = string.ascii_letters + string.digits
+_SAFE_TEMP_PW_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
 
 
 def generate_safe_temp_password(length: int = 12) -> str:
-    """Generates a cryptographically random alphanumeric password safe for Excel/CSV export (no leading formula chars)."""
+    """Generates a cryptographically random 56-char unambiguous alphanumeric password safe for Excel/CSV export."""
     return "".join(secrets.choice(_SAFE_TEMP_PW_ALPHABET) for _ in range(length))
 
 
 def resolve_default_password(role: str, student_code: Optional[str], username: str) -> str:
-    """SEC-01: students -> student_code (>= 6 chars & <= 72 UTF-8 bytes), else random; admin/btc -> random."""
-    if role == "student":
-        candidate = (student_code or username or "").strip().upper()
-        if len(candidate) >= 6 and len(candidate.encode("utf-8")) <= 72:
-            return candidate
-        return generate_safe_temp_password(12)
+    """SEC-01: Uniformly generates a random 12-char readable one-time password for ALL roles."""
+    _ = (role, student_code, username)
     return generate_safe_temp_password(12)
 
 

@@ -94,6 +94,7 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         auth_router._USER_IP_LOGIN_LIMITER.reset_all()
         auth_router._ACCOUNT_BURST_LIMITER.reset_all()
         auth_router._CHANGE_PW_LIMITER.reset_all()
+        auth_router._LOGOUT_LIMITER.reset_all()
         btc_router._EVENT_CREATE_LIMITER.reset_all()
         btc_router._EVENT_NOTIFY_LIMITER.reset_all()
         token_denylist.clear()
@@ -4226,10 +4227,13 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         self.assertEqual(wb.sheetnames, ["DanhSachTaiKhoan"])
         ws = wb["DanhSachTaiKhoan"]
         headers_row = [cell.value for cell in ws[1]]
-        self.assertEqual(headers_row[-1], "Ghi chú")
+        self.assertEqual(
+            headers_row,
+            ["STT", "Họ và tên", "Mã sinh viên", "Khoa", "Lớp", "Vai trò", "Mật khẩu"],
+        )
         data_vals = [[cell.value for cell in row] for row in ws.iter_rows(min_row=2)]
         self.assertEqual(len(data_vals), 2)
-        names_exported = {r[2] for r in data_vals}
+        names_exported = {r[1] for r in data_vals}
         self.assertIn("'=CMD|' /C calc'!A0", names_exported)
         wb.close()
 
@@ -4297,22 +4301,37 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
         wb2 = load_workbook(io.BytesIO(r_reset.content))
         self.assertEqual(wb2.sheetnames, ["PhieuBanGiaoTaiKhoan", "HuongDanDangNhap"])
         ws2 = wb2["PhieuBanGiaoTaiKhoan"]
-        self.assertEqual(ws2[1][11].value, "Mật khẩu bàn giao (đổi lần đầu)")
-        pw_by_code = {row[1].value: row[11].value for row in ws2.iter_rows(min_row=2)}
+        self.assertEqual(
+            [cell.value for cell in ws2[1]],
+            ["STT", "Họ và tên", "Mã sinh viên", "Khoa", "Lớp", "Vai trò", "Mật khẩu"],
+        )
+        pw_by_code = {row[2].value: row[6].value for row in ws2.iter_rows(min_row=2)}
         wb2.close()
 
-        # Normal student (>=6 chars) gets student_code; short-code student & BTC get random temp passwords
-        self.assertEqual(pw_by_code[stu_formula.student_code], stu_formula.student_code)
-        self.assertNotEqual(pw_by_code[stu_short.student_code], stu_short.student_code)
-        self.assertGreaterEqual(len(pw_by_code[stu_short.student_code]), 8)
-        self.assertGreaterEqual(len(pw_by_code[btc_target.username]), 8)
+        # Uniform 12-char readable one-time password for ALL roles (never equals student_code)
+        from app.core.security import decrypt_initial_password
+        from app.routers.admin_modules.common import _SAFE_TEMP_PW_ALPHABET
+        from sqlalchemy.orm import undefer
 
-        # Verify DB password_hash updated, must_change_password=True, token_version incremented, refresh revoked
+        for code_key in (stu_formula.student_code, stu_short.student_code, btc_target.username):
+            otp_val = pw_by_code[code_key]
+            self.assertEqual(len(otp_val), 12)
+            self.assertNotEqual(otp_val, code_key)
+            self.assertTrue(all(ch in _SAFE_TEMP_PW_ALPHABET for ch in otp_val))
+
+        # Verify DB password_hash + initial_password_enc updated, must_change_password=True, token_version incremented, refresh revoked
         self.db.rollback()
-        stu_after = self.db.query(User).filter(User.id == stu_formula.id).first()
+        stu_after = (
+            self.db.query(User)
+            .options(undefer(User.initial_password_enc))
+            .filter(User.id == stu_formula.id)
+            .first()
+        )
         self.assertTrue(stu_after.must_change_password)
         self.assertEqual(int(stu_after.token_version or 1), orig_tv + 1)
-        self.assertTrue(verify_password(stu_formula.student_code, stu_after.password_hash))
+        expected_otp = pw_by_code[stu_formula.student_code]
+        self.assertTrue(verify_password(expected_otp, stu_after.password_hash))
+        self.assertEqual(decrypt_initial_password(stu_after.initial_password_enc, stu_after.id), expected_otp)
         active_rts = (
             self.db.query(RefreshToken)
             .filter(RefreshToken.user_id == stu_formula.id, RefreshToken.revoked_at.is_(None))
@@ -4764,6 +4783,462 @@ class TestSecurityAndAntiCheat(unittest.TestCase):
             json={"midcheck_enabled": True},
         )
         self.assertEqual(r_mid.status_code, 400, r_mid.text)
+
+    def test_initial_password_aes256gcm_and_auto_wipe_on_change_password(self):
+        from sqlalchemy.orm import undefer
+        from app.core.security import decrypt_initial_password, encrypt_initial_password
+        from app.routers.admin_modules.common import _SAFE_TEMP_PW_ALPHABET
+
+        # 1. AES-256-GCM round-trip, unique nonce, per-user AAD tampering & malformed input rejection
+        ct1 = encrypt_initial_password("KmaPass2026!", "user-a")
+        ct2 = encrypt_initial_password("KmaPass2026!", "user-a")
+        self.assertTrue(ct1.startswith("v1:"))
+        self.assertNotEqual(ct1, ct2)
+        self.assertEqual(decrypt_initial_password(ct1, "user-a"), "KmaPass2026!")
+        self.assertIsNone(decrypt_initial_password(ct1, "user-b"))  # AAD mismatch
+        self.assertIsNone(decrypt_initial_password("v2:" + ct1[3:], "user-a"))  # bad prefix
+        self.assertIsNone(decrypt_initial_password("v1:not_valid_base64!!!", "user-a"))
+        self.assertIsNone(decrypt_initial_password(None, "user-a"))
+
+        adm_hdrs = _auth_header(self.admin_user)
+
+        # 2. Single create (Student, BTC, Admin) -> always returns 12-char readable OTP + stores initial_password_enc
+        created_by_role = {}
+        for role_val, uname, scode in (
+            ("student", f"otp_sv_{self.tag}", f"OP{self.tag.upper()[:6]}"),
+            ("btc", f"otp_btc_{self.tag}", None),
+            ("admin", f"otp_adm_{self.tag}", None),
+        ):
+            payload = {
+                "username": uname,
+                "email": f"{uname}@actvn.edu.vn",
+                "full_name": f"OTP {role_val.upper()} {self.tag}",
+                "role": role_val,
+            }
+            if scode:
+                payload["student_code"] = scode
+            r_cr = self.client.post("/api/admin/users", headers=adm_hdrs, json=payload)
+            self.assertEqual(r_cr.status_code, 200, r_cr.text)
+            self.assertEqual(r_cr.headers.get("cache-control"), "no-store")
+            body = r_cr.json()
+            self.created_user_ids.append(body["id"])
+            self.assertNotIn("initial_password_enc", body)
+            if role_val == "admin":
+                self.assertFalse(body["has_initial_password"])
+            else:
+                self.assertTrue(body["has_initial_password"])
+            self.assertTrue(body["must_change_password"])
+            otp = body["temp_password"]
+            self.assertIsNotNone(otp)
+            self.assertEqual(len(otp), 12)
+            self.assertTrue(all(ch in _SAFE_TEMP_PW_ALPHABET for ch in otp))
+            if scode:
+                self.assertNotEqual(otp, scode)
+            created_by_role[role_val] = (body["id"], uname, otp)
+
+            self.db.rollback()
+            db_u = self.db.query(User).options(undefer(User.initial_password_enc)).filter(User.id == body["id"]).first()
+            if role_val == "admin":
+                self.assertIsNone(db_u.initial_password_enc)
+            else:
+                self.assertEqual(decrypt_initial_password(db_u.initial_password_enc, db_u.id), otp)
+
+        # 3. Bulk CSV import -> stores initial_password_enc matching created_credentials
+        imp_code = f"BI{self.tag.upper()[:6]}"
+        csv_body = f"MSSV,Ho ten,Lop,Khoa,Vai tro\n{imp_code},SV Bulk OTP,AT20A,An toan thong tin,student\n".encode("utf-8")
+        r_imp = self.client.post(
+            "/api/admin/users/import",
+            headers=adm_hdrs,
+            files={"file": ("bulk_otp.csv", csv_body, "text/csv")},
+        )
+        self.assertEqual(r_imp.status_code, 200, r_imp.text)
+        imp_data = r_imp.json()
+        self.assertEqual(imp_data["created_count"], 1)
+        imp_cred = imp_data["created_credentials"][0]
+        self.db.rollback()
+        imp_u = self.db.query(User).options(undefer(User.initial_password_enc)).filter(User.username == imp_code.lower()).first()
+        self.assertIsNotNone(imp_u)
+        self.created_user_ids.append(imp_u.id)
+        self.assertEqual(len(imp_cred["temp_password"]), 12)
+        self.assertNotEqual(imp_cred["temp_password"], imp_code)
+        self.assertEqual(decrypt_initial_password(imp_u.initial_password_enc, imp_u.id), imp_cred["temp_password"])
+
+        # 4. Single reset-password -> returns 12-char OTP, updates initial_password_enc, Cache-Control: no-store
+        stu_id, stu_uname, _ = created_by_role["student"]
+        r_rst = self.client.post(f"/api/admin/users/{stu_id}/reset-password", headers=adm_hdrs)
+        self.assertEqual(r_rst.status_code, 200, r_rst.text)
+        self.assertEqual(r_rst.headers.get("cache-control"), "no-store")
+        rst_data = r_rst.json()["data"]
+        self.assertTrue(rst_data["has_initial_password"])
+        self.assertTrue(rst_data["must_change_password"])
+        rst_otp = rst_data["temp_password"]
+        self.assertEqual(len(rst_otp), 12)
+        self.db.rollback()
+        stu_after_rst = self.db.query(User).options(undefer(User.initial_password_enc)).filter(User.id == stu_id).first()
+        self.assertEqual(decrypt_initial_password(stu_after_rst.initial_password_enc, stu_id), rst_otp)
+
+        # 5. User logs in with OTP and calls /auth/change-password -> initial_password_enc MUST be wiped to NULL
+        c_stu = TestClient(app)
+        r_login = c_stu.post("/api/auth/login", json={"username": stu_uname, "password": rst_otp})
+        self.assertEqual(r_login.status_code, 200, r_login.text)
+        stu_tok = r_login.json()["access_token"]
+        r_chg = c_stu.post(
+            "/api/auth/change-password",
+            headers={"Authorization": f"Bearer {stu_tok}"},
+            json={"old_password": rst_otp, "new_password": "MyNewStrongPass#2026"},
+        )
+        self.assertEqual(r_chg.status_code, 200, r_chg.text)
+        self.db.rollback()
+        stu_wiped = self.db.query(User).options(undefer(User.initial_password_enc)).filter(User.id == stu_id).first()
+        self.assertFalse(bool(stu_wiped.must_change_password))
+        self.assertIsNone(stu_wiped.initial_password_enc)
+
+        # 6. Admin manual password create/update stores initial_password_enc for non-admin and keeps None for admin
+        r_man_stu = self.client.post(
+            "/api/admin/users",
+            headers=adm_hdrs,
+            json={
+                "username": f"man_sv_{self.tag}",
+                "email": f"man_sv_{self.tag}@actvn.edu.vn",
+                "full_name": f"Manual SV {self.tag}",
+                "role": "student",
+                "student_code": f"MS{self.tag.upper()[:6]}",
+                "password": "ManualCreate#2026",
+            },
+        )
+        self.assertEqual(r_man_stu.status_code, 200, r_man_stu.text)
+        man_stu_body = r_man_stu.json()
+        self.created_user_ids.append(man_stu_body["id"])
+        self.assertTrue(man_stu_body["has_initial_password"])
+        self.db.rollback()
+        man_stu_db = self.db.query(User).options(undefer(User.initial_password_enc)).filter(User.id == man_stu_body["id"]).first()
+        self.assertEqual(decrypt_initial_password(man_stu_db.initial_password_enc, man_stu_db.id), "ManualCreate#2026")
+
+        r_man_adm = self.client.post(
+            "/api/admin/users",
+            headers=adm_hdrs,
+            json={
+                "username": f"man_adm_{self.tag}",
+                "email": f"man_adm_{self.tag}@actvn.edu.vn",
+                "full_name": f"Manual ADM {self.tag}",
+                "role": "admin",
+                "password": "ManualAdmin#2026",
+            },
+        )
+        self.assertEqual(r_man_adm.status_code, 200, r_man_adm.text)
+        man_adm_body = r_man_adm.json()
+        self.created_user_ids.append(man_adm_body["id"])
+        self.assertFalse(man_adm_body["has_initial_password"])
+        self.db.rollback()
+        man_adm_db = self.db.query(User).options(undefer(User.initial_password_enc)).filter(User.id == man_adm_body["id"]).first()
+        self.assertIsNone(man_adm_db.initial_password_enc)
+
+        btc_id, _, _ = created_by_role["btc"]
+        r_upd = self.client.put(
+            f"/api/admin/users/{btc_id}",
+            headers=adm_hdrs,
+            json={"password": "AdminManualSet#2026"},
+        )
+        self.assertEqual(r_upd.status_code, 200, r_upd.text)
+        self.assertTrue(r_upd.json()["has_initial_password"])
+        self.db.rollback()
+        btc_vaulted = self.db.query(User).options(undefer(User.initial_password_enc)).filter(User.id == btc_id).first()
+        self.assertEqual(decrypt_initial_password(btc_vaulted.initial_password_enc, btc_id), "AdminManualSet#2026")
+
+        adm_created_id, _, _ = created_by_role["admin"]
+        r_upd_adm = self.client.put(
+            f"/api/admin/users/{adm_created_id}",
+            headers=adm_hdrs,
+            json={"password": "AdminManualSet2#2026"},
+        )
+        self.assertEqual(r_upd_adm.status_code, 200, r_upd_adm.text)
+        self.assertFalse(r_upd_adm.json()["has_initial_password"])
+        self.db.rollback()
+        adm_updated = self.db.query(User).options(undefer(User.initial_password_enc)).filter(User.id == adm_created_id).first()
+        self.assertIsNone(adm_updated.initial_password_enc)
+
+    def test_admin_users_export_handover_initial_and_skip_activated(self):
+        from sqlalchemy.orm import undefer
+        from app.core.security import decrypt_initial_password, encrypt_initial_password, verify_password
+        from app.models.models import RefreshToken
+        from app.routers.admin_modules import users as admin_users_mod
+
+        admin_users_mod._USER_EXPORT_LIMITER.reset_all()
+        adm_hdrs = _auth_header(self.admin_user)
+
+        # 1. Create mixed class: unactivated OTP, activated (changed pw), legacy (must_change=True, enc=None), and Admin
+        r_unact = self.client.post(
+            "/api/admin/users",
+            headers=adm_hdrs,
+            json={
+                "username": f"hi_unact_{self.tag}",
+                "email": f"hi_unact_{self.tag}@actvn.edu.vn",
+                "full_name": "SV Chua Kich Hoat",
+                "role": "student",
+                "student_code": f"HU{self.tag.upper()[:6]}",
+                "class_name": "CT09A",
+            },
+        )
+        self.assertEqual(r_unact.status_code, 200, r_unact.text)
+        unact_body = r_unact.json()
+        self.created_user_ids.append(unact_body["id"])
+        unact_otp = unact_body["temp_password"]
+
+        stu_act = self._create_temp_user(
+            "student",
+            f"hi_act_{self.tag}",
+            self.student_user.password_hash,
+            student_code=f"HA{self.tag.upper()[:6]}",
+        )
+        stu_act.must_change_password = False
+        stu_act.initial_password_enc = None
+        stu_act.class_name = "CT09A"
+
+        stu_leg = self._create_temp_user(
+            "student",
+            f"hi_leg_{self.tag}",
+            self.student_user.password_hash,
+            student_code=f"HL{self.tag.upper()[:6]}",
+        )
+        stu_leg.must_change_password = True
+        stu_leg.initial_password_enc = None
+        stu_leg.class_name = "CT09A"
+        self.db.commit()
+
+        # Log in stu_act so they have an active RefreshToken
+        c_act = TestClient(app)
+        self.assertEqual(
+            c_act.post("/api/auth/login", json={"username": stu_act.username, "password": self.pw_plain}).status_code,
+            200,
+        )
+        act_orig_hash = stu_act.password_hash
+        act_orig_tv = int(stu_act.token_version or 1)
+        leg_orig_hash = stu_leg.password_hash
+
+        # 2. Default mode (`handover_initial`) — strictly read-only export with mixed rows
+        r_hi = self.client.post(
+            "/api/admin/users/export",
+            headers=adm_hdrs,
+            json={
+                "format": "xlsx",
+                "user_ids": [unact_body["id"], stu_act.id, stu_leg.id, self.admin_user.id],
+            },
+        )
+        self.assertEqual(r_hi.status_code, 200, r_hi.text)
+        self.assertEqual(r_hi.headers.get("cache-control"), "no-store")
+        wb_hi = load_workbook(io.BytesIO(r_hi.content))
+        self.assertEqual(wb_hi.sheetnames, ["PhieuBanGiaoTaiKhoan", "HuongDanDangNhap"])
+        ws_hi = wb_hi["PhieuBanGiaoTaiKhoan"]
+        self.assertEqual(
+            [cell.value for cell in ws_hi[1]],
+            ["STT", "Họ và tên", "Mã sinh viên", "Khoa", "Lớp", "Vai trò", "Mật khẩu"],
+        )
+        hi_map = {row[2].value: row[6].value for row in ws_hi.iter_rows(min_row=2)}
+        wb_hi.close()
+
+        self.assertEqual(hi_map[unact_body["student_code"]], unact_otp)
+        self.assertEqual(hi_map[stu_act.student_code], "Đã tự đổi mật khẩu")
+        # Legacy unactivated student without vaulted password is NOT mutated in read-only mode
+        self.assertEqual(hi_map[stu_leg.student_code], "Cần dùng chế độ Cấp lại MK")
+        self.assertEqual(hi_map[self.admin_user.username], "Không xuất MK Quản trị viên")
+        self.db.rollback()
+        stu_leg_check = self.db.query(User).options(undefer(User.initial_password_enc)).filter(User.id == stu_leg.id).first()
+        self.assertEqual(stu_leg_check.password_hash, leg_orig_hash)
+        self.assertIsNone(stu_leg_check.initial_password_enc)
+
+        # 3. `reset_handover` with `skip_activated=True` preserves stu_act while resetting unactivated & legacy
+        r_skip = self.client.post(
+            "/api/admin/users/export",
+            headers=adm_hdrs,
+            json={
+                "mode": "reset_handover",
+                "format": "xlsx",
+                "confirm_reset": True,
+                "skip_activated": True,
+                "user_ids": [unact_body["id"], stu_act.id, stu_leg.id],
+            },
+        )
+        self.assertEqual(r_skip.status_code, 200, r_skip.text)
+        wb_sk = load_workbook(io.BytesIO(r_skip.content))
+        ws_sk = wb_sk["PhieuBanGiaoTaiKhoan"]
+        sk_map = {row[2].value: row[6].value for row in ws_sk.iter_rows(min_row=2)}
+        wb_sk.close()
+
+        self.assertEqual(sk_map[stu_act.student_code], "Đã tự đổi mật khẩu")
+        self.assertEqual(len(sk_map[unact_body["student_code"]]), 12)
+        self.assertEqual(len(sk_map[stu_leg.student_code]), 12)
+
+        self.db.rollback()
+        act_after = self.db.query(User).filter(User.id == stu_act.id).first()
+        self.assertEqual(act_after.password_hash, act_orig_hash)
+        self.assertEqual(int(act_after.token_version or 1), act_orig_tv)
+        self.assertGreaterEqual(
+            self.db.query(RefreshToken)
+            .filter(RefreshToken.user_id == stu_act.id, RefreshToken.revoked_at.is_(None))
+            .count(),
+            1,
+        )
+        leg_after = self.db.query(User).options(undefer(User.initial_password_enc)).filter(User.id == stu_leg.id).first()
+        self.assertTrue(verify_password(sk_map[stu_leg.student_code], leg_after.password_hash))
+        self.assertEqual(decrypt_initial_password(leg_after.initial_password_enc, leg_after.id), sk_map[stu_leg.student_code])
+
+    def test_security_audit_and_confirmed_bugfixes(self):
+        import subprocess
+        from unittest.mock import patch
+        from app.models.models import RefreshToken
+        from app.routers import attendance as att_router
+
+        adm_hdrs = _auth_header(self.admin_user)
+        btc_hdrs = _auth_header(self.btc_user)
+        stu_hdrs = _auth_header(self.student_user)
+
+        # 1. POST /api/auth/login TOCTOU guard: concurrent token_version bump during verify_password -> 401 & 0 RefreshTokens
+        real_verify = auth_router.verify_password
+        t_stu = self._create_temp_user(
+            "student",
+            f"toctou_{self.tag}",
+            self.student_user.password_hash,
+            student_code=f"TC{self.tag.upper()[:6]}",
+        )
+        self.db.commit()
+        before_rt = self.db.query(RefreshToken).filter(RefreshToken.user_id == t_stu.id).count()
+
+        def _verify_and_bump(plain, hashed):
+            ok = real_verify(plain, hashed)
+            if ok:
+                s2 = SessionLocal()
+                try:
+                    u2 = s2.query(User).filter(User.id == t_stu.id).first()
+                    u2.token_version = int(u2.token_version or 1) + 1
+                    s2.commit()
+                finally:
+                    s2.close()
+            return ok
+
+        with patch.object(auth_router, "verify_password", side_effect=_verify_and_bump):
+            r_toctou = self.client.post(
+                "/api/auth/login",
+                json={"username": t_stu.username, "password": self.pw_plain},
+            )
+        self.assertEqual(r_toctou.status_code, 401, r_toctou.text)
+        self.assertIn("thay đổi", r_toctou.json()["detail"])
+        self.db.rollback()
+        self.assertEqual(self.db.query(RefreshToken).filter(RefreshToken.user_id == t_stu.id).count(), before_rt)
+
+        # 2. POST /api/attendance/verify enforces DB auth + role + rate-limit BEFORE Pillow/OpenCV image decoding
+        att_router._ATT_VERIFY_LIMITER.reset_all()
+        with patch.object(
+            att_router,
+            "read_and_validate_uploaded_image",
+            side_effect=AssertionError("Image decoder MUST NOT run before auth/role/rate-limit check"),
+        ):
+            r_btc_att = self.client.post(
+                "/api/attendance/verify",
+                headers=btc_hdrs,
+                data={
+                    "event_id": "nonexistent",
+                    "check_type": "CHECKIN",
+                    "user_latitude": "20.9809",
+                    "user_longitude": "105.7962",
+                },
+                files={
+                    "face_image": ("f1.jpg", b"not-an-image", "image/jpeg"),
+                    "face_image_2": ("f2.jpg", b"not-an-image", "image/jpeg"),
+                },
+            )
+            self.assertEqual(r_btc_att.status_code, 403, r_btc_att.text)
+
+            # Exhaust student rate limiter -> 429 BEFORE image decoding
+            for _ in range(att_router._ATT_VERIFY_LIMITER.max_requests):
+                att_router._ATT_VERIFY_LIMITER.check(self.student_user.id)
+            r_429_att = self.client.post(
+                "/api/attendance/verify",
+                headers=stu_hdrs,
+                data={
+                    "event_id": "nonexistent",
+                    "check_type": "CHECKIN",
+                    "user_latitude": "20.9809",
+                    "user_longitude": "105.7962",
+                },
+                files={
+                    "face_image": ("f1.jpg", b"not-an-image", "image/jpeg"),
+                    "face_image_2": ("f2.jpg", b"not-an-image", "image/jpeg"),
+                },
+            )
+            self.assertEqual(r_429_att.status_code, 429, r_429_att.text)
+        att_router._ATT_VERIFY_LIMITER.reset_all()
+
+        # 3. POST /api/auth/logout with already-revoked token must NOT flood audit_logs
+        logout_tok_hdr = _auth_header(self.student_user)
+        before_logs = (
+            self.db.query(AuditLog)
+            .filter(AuditLog.actor_id == self.student_user.id, AuditLog.action == "Đăng xuất hệ thống")
+            .count()
+        )
+        self.assertEqual(self.client.post("/api/auth/logout", headers=logout_tok_hdr).status_code, 200)
+        self.assertEqual(self.client.post("/api/auth/logout", headers=logout_tok_hdr).status_code, 200)
+        self.assertEqual(self.client.post("/api/auth/logout", headers=logout_tok_hdr).status_code, 200)
+        self.db.rollback()
+        after_logs = (
+            self.db.query(AuditLog)
+            .filter(AuditLog.actor_id == self.student_user.id, AuditLog.action == "Đăng xuất hệ thống")
+            .count()
+        )
+        self.assertEqual(after_logs, before_logs + 1)
+
+        # 4. KioskTokenResponse exposes midcheck_duration_minutes == 3
+        ev_kiosk = self._create_temp_event(status_val="ongoing", start_offset_hours=-1)
+        ev_kiosk.midcheck_enabled = True
+        self.db.commit()
+        r_kiosk = self.client.get(f"/api/btc/events/{ev_kiosk.id}/kiosk-token", headers=btc_hdrs)
+        self.assertEqual(r_kiosk.status_code, 200, r_kiosk.text)
+        self.assertEqual(r_kiosk.json().get("midcheck_duration_minutes"), 3)
+
+        # 5. Idempotent moderation (same status) sends zero duplicate notifications
+        ev_mod = self._create_temp_event(status_val="upcoming", start_offset_hours=24)
+        self.db.commit()
+        r_m1 = self.client.patch(
+            f"/api/admin/events/{ev_mod.id}/moderation",
+            headers=adm_hdrs,
+            json={"moderation_status": "locked", "reason": "Test lock"},
+        )
+        self.assertEqual(r_m1.status_code, 200, r_m1.text)
+        self.db.rollback()
+        notif_cnt_after_first = self.db.query(Notification).filter(Notification.event_id == ev_mod.id).count()
+        r_m2 = self.client.patch(
+            f"/api/admin/events/{ev_mod.id}/moderation",
+            headers=adm_hdrs,
+            json={"moderation_status": "locked", "reason": "Repeat lock"},
+        )
+        self.assertEqual(r_m2.status_code, 200, r_m2.text)
+        self.db.rollback()
+        self.assertEqual(
+            self.db.query(Notification).filter(Notification.event_id == ev_mod.id).count(),
+            notif_cnt_after_first,
+        )
+
+        # 6. Register event allows direct registration when open seats remain after accounting for waitlisted students
+        ev_wl_open = self._create_temp_event(status_val="upcoming", start_offset_hours=30)
+        ev_wl_open.max_seats = 3
+        ev_wl_open.current_seats = 1
+        stu_w1 = self._create_temp_user("student", f"wlo1_{self.tag}", self.student_user.password_hash, student_code=f"WO1{self.tag[:5].upper()}")
+        stu_w2 = self._create_temp_user("student", f"wlo2_{self.tag}", self.student_user.password_hash, student_code=f"WO2{self.tag[:5].upper()}")
+        self.db.add_all([
+            EventRegistration(event_id=ev_wl_open.id, user_id=stu_w1.id, status="registered"),
+            EventRegistration(event_id=ev_wl_open.id, user_id=stu_w2.id, status="waitlisted", waitlisted_at=vn_now()),
+        ])
+        self.db.commit()
+        r_reg_open = self.client.post(f"/api/events/{ev_wl_open.id}/register", headers=stu_hdrs)
+        self.assertEqual(r_reg_open.status_code, 200, r_reg_open.text)
+
+        # 7. cleanup_stale_data.py --dry-run exits 0 cleanly
+        proc = subprocess.run(
+            [sys.executable, str(BACKEND_DIR / "scripts" / "cleanup_stale_data.py"), "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

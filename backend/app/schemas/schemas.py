@@ -214,6 +214,7 @@ class UserResponse(UserBase):
     face_image_url: Optional[str] = None
     face_updated_at: Optional[datetime] = None
     must_change_password: bool = False
+    has_initial_password: bool = False
     temp_password: Optional[str] = None
     created_at: datetime
 
@@ -562,6 +563,7 @@ class KioskTokenResponse(BaseModel):
     location_name: str
     attendance_mode: str
     midcheck_enabled: bool = False
+    midcheck_duration_minutes: int = 3
     qr_payload: str
     slot: int
     step_seconds: int = 5
@@ -888,9 +890,10 @@ class AdminFacesBulkDeleteRequest(BaseModel):
 
 
 class AdminUsersExportRequest(BaseModel):
-    mode: Literal["directory", "reset_handover"] = "directory"
+    mode: Literal["handover_initial", "reset_handover", "directory"] = "handover_initial"
     format: Literal["xlsx", "csv"] = "xlsx"
     confirm_reset: bool = False
+    skip_activated: bool = False
     user_ids: Optional[List[str]] = Field(default=None, max_length=2000)
     role: Optional[str] = Field(default=None, max_length=20)
     cohort: Optional[str] = Field(default=None, max_length=30)

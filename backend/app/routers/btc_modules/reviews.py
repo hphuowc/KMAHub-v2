@@ -156,13 +156,15 @@ def _apply_attendance_review(
     role/mutability/anti-cheat INVALID guards, duplicate valid-phase protection,
     and student notification creation.
     """
+    locked_reg: Optional[EventRegistration] = None
     if action == "approve":
-        (
-            db.query(EventRegistration.id)
+        locked_reg = (
+            db.query(EventRegistration)
             .filter(
                 EventRegistration.event_id == event_id,
                 EventRegistration.user_id == user_id,
             )
+            .populate_existing()
             .with_for_update()
             .first()
         )
@@ -222,6 +224,18 @@ def _apply_attendance_review(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Quản trị viên cần nhập lý do cụ thể khi ghi đè phê duyệt bản ghi đã bị từ chối.",
+            )
+
+        target_role = db.query(User.role).filter(User.id == att.user_id).scalar()
+        if target_role != "student":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Tài khoản này không còn là Sinh viên nên không thể phê duyệt điểm danh.",
+            )
+        if not locked_reg or locked_reg.status != "registered":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Sinh viên không còn trạng thái đăng ký hợp lệ cho sự kiện này nên không thể phê duyệt điểm danh.",
             )
 
         dup_valid = (
@@ -769,7 +783,14 @@ def _apply_makeup_review(
                 detail="Đơn xin điểm danh bù này đã được xử lý trước đó.",
             )
 
-    # BUG-02: Verify locked EventRegistration exists AND status == "registered" before approving
+    # Verify target user is still a student & EventRegistration is still "registered" before approving
+    if is_approve:
+        target_role = db.query(User.role).filter(User.id == makeup.user_id).scalar()
+        if target_role != "student":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Tài khoản này không còn là Sinh viên nên không thể phê duyệt điểm danh bù.",
+            )
     if is_approve and (not locked_reg or locked_reg.status != "registered"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

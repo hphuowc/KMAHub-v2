@@ -8,7 +8,7 @@ from datetime import timedelta
 import logging
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from fastapi import HTTPException
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, func, inspect as sa_inspect, or_
 from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
@@ -978,10 +978,20 @@ def serialize_events_batch(
     return results
 
 
-def serialize_user(u: User) -> UserResponse:
-    """Serializes User including 1:1 Admin-managed face profile status & password policy flag."""
+def serialize_user(u: User, *, has_initial_password: Optional[bool] = None) -> UserResponse:
+    """Serializes User including 1:1 Admin-managed face profile status & password policy flags."""
     fp = u.face_profile
     has_face = fp is not None
+    if has_initial_password is None:
+        resolved_has_init_pw = False
+        try:
+            state = sa_inspect(u)
+            if "initial_password_enc" not in state.unloaded:
+                resolved_has_init_pw = bool(u.initial_password_enc)
+        except Exception:
+            resolved_has_init_pw = False
+    else:
+        resolved_has_init_pw = bool(has_initial_password)
     return UserResponse(
         id=u.id,
         username=u.username,
@@ -1002,6 +1012,7 @@ def serialize_user(u: User) -> UserResponse:
         face_image_url=fp.image_url if fp else None,
         face_updated_at=fp.updated_at if fp else u.face_registered_at,
         must_change_password=bool(u.must_change_password),
+        has_initial_password=resolved_has_init_pw,
         created_at=u.created_at,
     )
 

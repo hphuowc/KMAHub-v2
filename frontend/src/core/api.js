@@ -6,6 +6,7 @@
 import { KMA_CONFIG } from './config.js';
 
 const AUTH_CHANNEL_NAME = 'kma-auth';
+export const TAB_SENDER_ID = `${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
 let inMemoryAccessToken = null;
 let refreshInFlightPromise = null;
 let lastTokenSyncAt = 0;
@@ -38,6 +39,7 @@ export function broadcastAuthTokenSync(accessToken, user = null) {
       type: 'token-refreshed',
       access_token: accessToken,
       user: user || null,
+      senderId: TAB_SENDER_ID,
       ts: Date.now(),
     });
     channel.close();
@@ -52,6 +54,7 @@ if (typeof window !== 'undefined' && typeof window.BroadcastChannel !== 'undefin
     syncChannel.onmessage = (event) => {
       const data = event?.data;
       if (!data || typeof data !== 'object') return;
+      if (data.senderId === TAB_SENDER_ID) return;
       if (data.type === 'token-refreshed' && typeof data.access_token === 'string' && data.access_token.trim()) {
         inMemoryAccessToken = data.access_token.trim();
         lastTokenSyncUser = data.user || null;
@@ -142,6 +145,7 @@ export function isProtectedMediaUrl(rawUrl) {
 function isSafeExternalOrRelativeUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
   const trimmed = rawUrl.trim();
+  if (trimmed.includes('\\') || /[\u0000-\u001f]/.test(trimmed)) return false;
   return /^\/(?!\/)/.test(trimmed) || /^https?:\/\//i.test(trimmed);
 }
 
@@ -719,7 +723,9 @@ export const KmaApi = {
   },
   async fetchProtectedBlob(rawUrl, signalOrOptions = null, thumbSizeArg = null, extraOptions = {}, _isRetry = false) {
     const norm = normalizeProtectedMediaUrl(rawUrl);
-    if (!norm) throw new Error('Đường dẫn ảnh không hợp lệ.');
+    if (!norm || !norm.startsWith('/api/media/')) {
+      throw new Error('Đường dẫn ảnh bảo mật không hợp lệ.');
+    }
 
     const isPlainOptions =
       Boolean(signalOrOptions) &&
@@ -821,20 +827,9 @@ export const KmaApi = {
         revoked = true;
         URL.revokeObjectURL(objectUrl);
       };
-      const fallbackTimer = setTimeout(revokeOnce, 300000);
+      // Keep the 5-minute fallback timer so navigating away from about:blank never prematurely revokes the Blob URL
+      setTimeout(revokeOnce, 300000);
       if (popup && !popup.closed) {
-        try {
-          popup.addEventListener(
-            'beforeunload',
-            () => {
-              clearTimeout(fallbackTimer);
-              revokeOnce();
-            },
-            { once: true }
-          );
-        } catch {
-          // ignore cross-context listener restriction; fallback timeout will clean up
-        }
         popup.location.replace(objectUrl);
       } else {
         const a = document.createElement('a');

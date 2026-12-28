@@ -322,8 +322,8 @@ export default function AccountInfoPage({ roleOverride }) {
                 Yêu cầu đổi mật khẩu lần đầu
               </div>
               <p>
-                Tài khoản đang sử dụng mật khẩu mặc định ban đầu (hoặc vừa được đặt lại). Vui lòng đổi
-                mật khẩu mới khác mã đăng nhập để mở khóa toàn bộ chức năng hệ thống.
+                Tài khoản đang sử dụng mật khẩu tạm thời ban đầu (hoặc vừa được cấp lại). Vui lòng đổi
+                mật khẩu mới để mở khóa toàn bộ chức năng hệ thống.
               </p>
             </div>
             <button

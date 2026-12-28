@@ -257,16 +257,16 @@ def run_cleanup(execute: bool = False) -> None:
         ]
 
         # 3c. Aged login history (unauthenticated failed attempts > 30d; general > 180d)
-        anon_login_cutoff = now_vn - timedelta(days=FAILED_ANON_LOGIN_RETENTION_DAYS)
-        general_login_cutoff = now_vn - timedelta(days=LOGIN_HISTORY_RETENTION_DAYS)
+        anon_login_cutoff = now - timedelta(days=FAILED_ANON_LOGIN_RETENTION_DAYS)
+        general_login_cutoff = now - timedelta(days=LOGIN_HISTORY_RETENTION_DAYS)
         stale_login_ids = [
             row[0]
             for row in db.query(LoginHistory.id)
             .filter(
-                (LoginHistory.created_at < general_login_cutoff)
+                (LoginHistory.logged_in_at < general_login_cutoff)
                 | (
                     LoginHistory.user_id.is_(None)
-                    & (LoginHistory.created_at < anon_login_cutoff)
+                    & (LoginHistory.logged_in_at < anon_login_cutoff)
                 )
             )
             .all()
@@ -301,10 +301,10 @@ def run_cleanup(execute: bool = False) -> None:
             return
 
         if stale_challenges_count > 0:
-            challenge_ids = [r[0] for r in challenge_query.with_entities(AttendanceChallenge.id).all()]
-            for batch_ids in _iter_chunks(challenge_ids, DELETE_BATCH_SIZE):
+            challenge_nonces = [r[0] for r in challenge_query.with_entities(AttendanceChallenge.nonce).all()]
+            for batch_nonces in _iter_chunks(challenge_nonces, DELETE_BATCH_SIZE):
                 db.query(AttendanceChallenge).filter(
-                    AttendanceChallenge.id.in_(batch_ids)
+                    AttendanceChallenge.nonce.in_(batch_nonces)
                 ).delete(synchronize_session=False)
 
         if expired_revoked_count > 0:

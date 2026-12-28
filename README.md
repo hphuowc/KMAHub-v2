@@ -1,256 +1,164 @@
-# KMA Hub — Hệ thống Quản lý Sự kiện & Điểm danh Sinh viên
+# KMA Hub — Hệ thống Quản lý Sự kiện, Điểm danh & Điểm rèn luyện
 
-**KMA Hub** là hệ thống web quản lý sự kiện học thuật, hoạt động phong trào, điểm rèn luyện (ĐRL) và điểm danh sinh viên chống gian lận cho **Học viện Kỹ thuật Mật mã (KMA)**. Hệ thống kết hợp **Kiosk QR xoay vòng 5 giây (HMAC-SHA256)**, **GPS Geofencing** và **Nhận diện khuôn mặt AI chạy trực tiếp bằng ONNX** (`SCRFD 500M` + `ArcFace MobileFaceNet 512-D` + `MiniFASNetV2` chống giả mạo + Liveness quay đầu 2 khung hình).
+**KMA Hub** là hệ thống web quản lý sự kiện, điểm danh chống gian lận và tổng hợp điểm rèn luyện (ĐRL) cho **Học viện Kỹ thuật Mật mã (KMA)**. Hệ thống kết hợp mã QR động tại hội trường (HMAC-SHA256), định vị GPS theo bán kính địa điểm, và nhận diện khuôn mặt AI chạy cục bộ bằng ONNX (`SCRFD 500M`, `ArcFace MobileFaceNet 512-D`, `MiniFASNetV2`).
 
 ---
 
-## Tính năng nổi bật
+## Tính năng theo phân quyền
 
-### 1. Phân hệ Sinh viên (`/student/*`)
-- **Khám phá & Đăng ký sự kiện**: Tìm kiếm, lọc theo danh mục/trạng thái, xem chi tiết lịch trình, bán kính GPS hiệu lực, quy định số lượt điểm danh (2 lượt hoặc 3 lượt có giữa giờ), đăng ký / hủy đăng ký trước hạn với kiểm soát chỗ ngồi thời gian thực.
-- **Điểm danh đa lớp (`/student/attendance`)**:
-  - Quét **Kiosk QR xoay vòng mỗi 5 giây** tại hội trường (hoặc bắt đầu phiên GPS ngoài trời) để nhận **phiên xác thực 1 lần dùng (`session_nonce`, TTL 25 giây)**.
-  - Kiểm tra **GPS Geofencing** (tính khoảng cách Haversine + sai số GPS).
-  - Chụp **2 khung hình (chính diện + quay đầu theo hướng `TRÁI` / `PHẢI` ngẫu nhiên từ server)** và đối chiếu **1:1** với ảnh gốc trong hồ sơ bằng ONNX AI.
-  - Phân loại tự động 3 vùng: **Hợp lệ (`VALID`)**, **Thử lại (`RETRY`, tối đa 3 lượt)**, hoặc **Chờ BTC duyệt (`PENDING_REVIEW`)**.
-- **Điểm danh bù & Lịch sử**: Gửi đơn điểm danh bù kèm tối đa 3 ảnh minh chứng trong hạn cho phép; tra cứu lịch sử điểm danh, tiến độ ĐRL, và **lịch sử phiên đăng nhập cá nhân** (IP, thiết bị/trình duyệt, thời gian, lọc theo tháng/năm & tìm kiếm).
-- **Hồ sơ cá nhân**: Đồng bộ ảnh xác minh do Admin tải lên làm ảnh đại diện (thumbnail chống răng cưa Lanczos), trạng thái xác minh khuôn mặt (`Đã xác minh` / `Chưa xác minh`), đổi mật khẩu (thu hồi phiên cũ) và đăng xuất tất cả thiết bị.
+### 1. Sinh viên (`/student/*`)
+- **Khám phá & Đăng ký sự kiện**: Tìm kiếm, lọc theo danh mục và trạng thái, xem trang chi tiết hoặc liên kết xem trước công khai (`/events/:eventId`), xuất lịch `.ics` / Google Calendar. Hệ thống kiểm tra trùng khung giờ để tránh đăng ký đồng thời 2 sự kiện trùng lịch.
+- **Danh sách chờ tự động (Waitlist)**: Khi sự kiện sắp diễn ra đã đủ chỗ, sinh viên không bị trùng lịch có thể vào danh sách chờ, theo dõi vị trí tại mục **Sự kiện của tôi** (tab *Đang chờ*), rời hàng chờ bất cứ lúc nào và được tự động đôn lên danh sách chính thức kèm thông báo khi có chỗ trống.
+- **Điểm danh đa lớp (`/student/attendance`)**: Quét mã QR động chiếu tại hội trường (hoặc định vị GPS đối với sự kiện ngoài trời) kèm xác thực khuôn mặt 2 bước (chính diện + quay đầu theo hướng ngẫu nhiên do máy chủ cấp), hỗ trợ sự kiện 2 lượt (*Check-in / Check-out*) hoặc 3 lượt (có *Giữa giờ*).
+- **Điểm danh bù, Lịch sử & Hồ sơ**: Gửi đơn điểm danh bù kèm tối đa 3 ảnh minh chứng (tối đa 3 lần/sự kiện, hiển thị sẵn trạng thái từng lượt và tự chọn lượt còn thiếu); tra cứu lịch sử tham gia, tổng ĐRL theo học kỳ, lịch sử đăng nhập và nhật ký hoạt động cá nhân; đổi mật khẩu (tối thiểu 8 ký tự) và đăng xuất mọi thiết bị.
 
-### 2. Phân hệ Ban Tổ Chức (`/btc/*`)
-- **Quản lý & Xuất bản sự kiện**: Tạo/chỉnh sửa/nhân bản sự kiện (`POST /api/btc/events/{id}/duplicate`), chọn danh mục (khóa danh sách ĐRL đúng khung `[min_drl, max_drl]`), chọn địa điểm GPS trực quan trên **bản đồ TrackAsia MapLibre** (tìm kiếm địa chỉ & kéo ghim tọa độ), chế độ điểm danh (`kiosk_qr` / `gps_only`), bật/tắt điểm danh giữa giờ (`midcheck`), đóng/mở đăng ký, và xóa sự kiện an toàn (chặn xóa sự kiện đang diễn ra hoặc đã phát sinh dữ liệu điểm danh/ĐRL).
-- **Màn hình chiếu Kiosk QR toàn màn hình (`/btc/events/:eventId/kiosk`)**: Hiển thị mã QR động 5 giây, đồng hồ đếm ngược, nút mở/đóng nhanh pha điểm danh (`Check-in`, `Giữa giờ`, `Check-out` — tự khóa sau khi kết thúc khung điểm danh sự kiện) và thống kê hội trường thời gian thực.
-- **Giám sát điểm danh, Duyệt bù hàng loạt & Báo cáo ĐRL `.xlsx`**: So sánh trực quan 3 ảnh song song (**Ảnh hồ sơ – Ảnh chính diện – Ảnh quay đầu**), duyệt/từ chối ngoại lệ và duyệt hàng loạt đơn điểm danh bù (`POST /api/btc/makeup/bulk-review`), tổng hợp ĐRL sinh viên theo khóa/lớp/thời gian và xuất file **Excel `.xlsx` thật** (dùng `openpyxl`, chống Excel formula injection).
+### 2. Ban Tổ Chức (`/btc/*`)
+- **Không gian vận hành dùng chung**: Tất cả tài khoản BTC đang hoạt động dùng chung danh mục sự kiện và thông báo vận hành, tự đồng bộ dữ liệu trực tiếp giữa nhiều phiên làm việc; mọi thao tác đều ghi nhật ký riêng theo từng tài khoản.
+- **Quản lý sự kiện**: Tạo mới, chỉnh sửa, nhân bản, đóng/mở đăng ký, xóa sự kiện (khi chưa diễn ra và chưa có dữ liệu điểm danh), chọn tọa độ & bán kính GPS trên bản đồ, bật/tắt điểm danh giữa giờ, tải ảnh banner và thiết lập lịch trình.
+- **Màn hình chiếu QR hội trường (`/btc/events/:eventId/kiosk`)**: Hiển thị mã QR tự xoay vòng mỗi 7 giây, nút mở/đóng nhanh phiên thủ công (*Check-in*, *Giữa giờ*, *Check-out*) và bộ đếm điểm danh thời gian thực.
+- **Danh sách đăng ký, Hàng chờ & Thông báo**: Quản lý song song tab *Đã đăng ký chính thức* và tab *Danh sách chờ* (xem thứ tự, cảnh báo trùng lịch, đôn thủ công, gỡ khỏi hàng chờ), gửi thông báo nhanh đến sinh viên đã đăng ký hoặc đang chờ của sự kiện, xuất CSV/Excel danh sách đăng ký.
+- **Giám sát điểm danh, Duyệt bù & Báo cáo Thống kê**: Đối chiếu trực quan ảnh khuôn mặt gốc với ảnh chụp điểm danh (trong giới hạn 90 ngày), duyệt/từ chối đơn lẻ và hàng loạt; xem báo cáo tổng quan sự kiện, tổng hợp ĐRL theo học kỳ và tab **Thống kê** chuyên sâu (xu hướng theo tháng, phân tích theo Khoa/Khóa/Lớp, phân bổ danh mục, top sự kiện và cảnh báo tỷ lệ vắng mặt cao) kèm xuất Excel `.xlsx` nhiều sheet.
 
-### 3. Phân hệ Quản trị viên (`/admin/*`)
-- **Quản lý tài khoản & Nhập hàng loạt Excel/CSV**: Cấp tài khoản, sửa, đặt lại mật khẩu theo chính sách phân vai (**Sinh viên**: mặc định theo mã sinh viên để thuận tiện bàn giao; **Admin & BTC** tạo thủ công/đặt lại: sinh mật khẩu tạm ngẫu nhiên mật mã học `secrets.token_urlsafe(9)`; **nhập hàng loạt Excel/CSV**: sinh mật khẩu tạm ngẫu nhiên — tất cả đều bắt buộc đổi mật khẩu ở lần đăng nhập đầu tiên `must_change_password = True`), khóa/mở khóa, xóa; tải file mẫu `.xlsx`/`.csv` và nhập hàng loạt tới 2.000 tài khoản.
-- **Quản lý ảnh khuôn mặt sinh viên 1:1 & Nhập hàng loạt**: Tải ảnh lẻ hoặc tải hàng loạt nhiều ảnh / thư mục / file `.zip` (tối đa 500MB) đặt tên `<MSSV>.jpg/png/webp` — tự đối chiếu MSSV, kiểm tra khuôn mặt & trích xuất vector ArcFace 512-D, đồng bộ avatar sinh viên và trả báo cáo chi tiết từng tệp.
-- **Giám sát sự kiện toàn trường**: Kiểm tra chi tiết, tạm khóa/mở khóa sự kiện vi phạm (tự chặn BTC chỉnh sửa, cấp QR hay duyệt ĐRL trên sự kiện bị khóa), và xóa sự kiện chưa diễn ra / sự kiện demo chưa có dữ liệu điểm danh.
-- **Danh mục, Địa điểm GPS, Cấu hình AI, Home Banner & Nhật ký hoạt động 3 vai trò**: CRUD danh mục ĐRL & tọa độ GPS tích hợp **TrackAsia MapLibre Picker**, cấu hình ngưỡng Face AI (50%–60%) và khung thời gian, quản lý **Banner trang chủ Sinh viên** (tải ảnh bìa tùy chỉnh, chuyển đổi chế độ hiển thị `overlay` / `image_only`, khôi phục mặc định), theo dõi **Nhật ký hoạt động (Activity Logs) cho cả 3 vai trò (Sinh viên / BTC / Admin)** cùng lịch sử phiên đăng nhập toàn hệ thống (lọc vai trò, nhóm hành động, trạng thái, tháng/năm, tìm kiếm, xuất CSV).
+### 3. Quản trị viên (`/admin/*`)
+- **Quản lý tài khoản & Xuất phiếu bàn giao**: Tạo mới, chỉnh sửa, khóa/mở khóa, đặt lại mật khẩu, phân quyền, xóa tài khoản và nhập hàng loạt từ Excel/CSV (tối đa 2.000 dòng).
+  - Mọi tài khoản tạo mới hoặc đặt lại mật khẩu đều tự sinh **mật khẩu dùng 1 lần 12 ký tự dễ đọc** (loại bỏ `0/O/o/1/l/I`), bắt buộc đổi khi đăng nhập lần đầu, mã hóa lưu tạm bằng **AES-256-GCM** và tự xóa vĩnh viễn ngay khi người dùng tự đổi mật khẩu (tài khoản Admin không lưu bản mã hóa).
+  - **Xuất tài khoản (Excel `.xlsx` / CSV)** theo bộ lọc Lớp/Khóa/Khoa hoặc danh sách đã tick chọn gồm đúng 7 cột (`STT`, `Họ và tên`, `Mã sinh viên`, `Khoa`, `Lớp`, `Vai trò`, `Mật khẩu`), hỗ trợ chế độ bàn giao mật khẩu hiện có hoặc cấp lại mật khẩu tạm mới (có tùy chọn bỏ qua tài khoản đã tự đổi mật khẩu, luôn chặn Admin và tài khoản đang đăng nhập).
+  - Hệ thống luôn bảo vệ nguyên tử ít nhất **1 Quản trị viên** và **1 Ban Tổ Chức** đang hoạt động (không thể khóa, xóa hay đổi vai trò tài khoản cuối cùng).
+- **Quản lý ảnh khuôn mặt sinh viên**: Tải ảnh lẻ hoặc tải hàng loạt nhiều ảnh / thư mục / tệp `.zip` (tối đa 500MB, đặt tên `<MSSV>.jpg/.png/.webp`), tự trích xuất đặc trưng nhận diện và đồng bộ ảnh hồ sơ.
+- **Giám sát sự kiện & Dữ liệu nền**: Hậu kiểm khóa/mở khóa sự kiện vi phạm, xóa sự kiện (kể cả xóa cưỡng bức kèm xác nhận nghiêm ngặt để dọn sự kiện sai sót), quản lý Danh mục & khung ĐRL, Địa điểm & tọa độ GPS, Banner trang chủ, Cấu hình hệ thống (ngưỡng khuôn mặt 0–100%, bán kính/sai số GPS, khung giờ điểm danh, mốc học kỳ 1 & 2) và tra cứu Nhật ký hệ thống toàn trường.
 
 ---
 
 ## Công nghệ sử dụng
 
-| Tầng | Công nghệ chính |
+| Tầng | Công nghệ |
 | :--- | :--- |
-| **Frontend** | React 19, React Router 7 (`React.lazy` code-splitting), Vite 6, `maplibre-gl` (TrackAsia Map Picker), `html5-qrcode`, `qrcode`, CSS chuẩn hóa nhận diện KMA |
-| **Backend** | Python 3.12, FastAPI, Uvicorn, SQLAlchemy 2, PyMySQL, Pydantic v2, PyJWT, `bcrypt` trực tiếp |
-| **AI & Xử lý tệp** | `onnxruntime` (CPU), `opencv-python-headless`, `numpy`, Pillow (thumbnail Lanczos), `openpyxl` + `defusedxml` |
-| **Cơ sở dữ liệu** | MySQL 8.0 (`utf8mb4`), 16 bảng ORM chuẩn hóa 3NF + composite & media authorization indexes tối ưu truy vấn |
+| **Frontend** | React 19, React Router 7 (`React.lazy`), Vite 6, `maplibre-gl`, `html5-qrcode`, `qrcode`, `fflate` |
+| **Backend** | Python 3.12, FastAPI, Uvicorn, SQLAlchemy 2, PyMySQL, Pydantic v2, PyJWT, `bcrypt`, `cryptography` (AES-256-GCM / HKDF) |
+| **AI & Tệp tin** | `onnxruntime` (CPU), `opencv-python-headless`, `numpy`, Pillow, `openpyxl` + `defusedxml` |
+| **Cơ sở dữ liệu** | MySQL 8.0 (`utf8mb4`), chuẩn hóa 3NF kèm composite & media authorization indexes |
 
 ---
 
-## Cấu trúc Dự án
+## Cấu trúc dự án
 
 ```text
 KMA Hub/
 ├── README.md
-├── .gitattributes                      # Chuẩn hóa xuống dòng LF toàn repo
-├── .editorconfig                       # Quy chuẩn thụt lề & mã hóa UTF-8
-├── .gitignore                          # Tự loại trừ .env, ảnh nhạy cảm (faces/evidences/attendance) và seed nội bộ
-├── .gitignore.production.example       # Mẫu .gitignore nghiêm ngặt khi công khai/triển khai Production
-├── docker-compose.yml                  # Triển khai Production 3 dịch vụ (MySQL 8.0 + FastAPI + Nginx)
-├── package.json                        # Script đồng bộ dev / tunnel / build / test từ thư mục gốc
-├── deploy/
-│   └── nginx.conf                      # Cấu hình Nginx Production (CSP, security headers, proxy /api/, SPA fallback)
+├── docker-compose.yml                  # Triển khai 3 dịch vụ (MySQL 8.0 + FastAPI + Nginx)
+├── package.json                        # Script dev / tunnel / build từ thư mục gốc
+├── deploy/nginx.conf                   # Cấu hình Nginx Production (CSP, security headers, proxy /api/)
 ├── scripts/
-│   ├── dev.mjs                         # Bộ điều phối chạy song song Backend + Frontend cục bộ
-│   └── start_tunnel_backend.mjs        # Khởi chạy Backend + Cloudflare HTTPS Tunnel (Named / Quick)
-│
-├── frontend/                           # Ứng dụng React + Vite (SPA)
-│   ├── .env.example
-│   ├── eslint.config.js                # Cấu hình ESLint kiểm tra cú pháp & no-undef
-│   ├── vercel.json                     # SPA rewrite & HTTP security headers cho Vercel
-│   ├── Dockerfile                      # Multi-stage build Node -> Nginx
-│   ├── package.json
-│   ├── vite.config.js                  # Proxy /api & /uploads -> 127.0.0.1:8000 (tiêm dev CSP chỉ khi vite dev)
-│   ├── public/images/                  # Logo & ảnh tĩnh
-│   └── src/
-│       ├── core/                       # api.js, config.js, dataStore.js, listUtils.js
-│       ├── hooks/                      # useLiveClock.js, useTableSelection.js
-│       ├── context/                    # AuthContext, NotificationContext, FeedbackContext
-│       ├── routes/AppRouter.jsx        # Phân tuyến 3 vai trò + React.lazy code-splitting
-│       ├── layouts/                    # DashboardSidebarLayout, StudentLayout, BtcLayout, AdminLayout
-│       ├── components/                 # Modal, Pagination, BulkSelectionBar, BtcEventContextBar, ProtectedImage, TrackAsiaMapPicker...
-│       ├── styles/                     # base.css, components.css, layouts.css, pages.css
-│       └── pages/
-│           ├── auth/                   # LoginPage
-│           ├── common/                 # AccountInfoPage, ActivityLogsPage, ForbiddenPage, NotFoundPage
-│           ├── student/                # Home, MyEvents, EventDetail, Attendance, History, Makeup
-│           ├── btc/                    # Dashboard, Events, EventCreate, Registrants, Attendance, KioskQr, Reports
-│           └── admin/                  # Dashboard, Users (+users/ modals), Events, Categories, Locations, AuditLogs, System (+system/ panels)
-│
-├── backend/                            # API Server (Python FastAPI)
-│   ├── .env.example
-│   ├── Dockerfile
-│   ├── ruff.toml                       # Quy chuẩn lint & format Python (Ruff)
-│   ├── requirements.txt
-│   ├── models/                         # Chứa 3 mô hình ONNX: det_500m.onnx, w600k_mbf.onnx, minifasnet_v2.onnx
-│   ├── uploads/                        # Ảnh tải lên (banners công khai; faces/evidences/attendance bảo mật; .thumbs/)
-│   ├── tests/                          # Bộ kiểm thử bảo mật, chống gian lận & nghiệp vụ (unittest / pytest)
-│   ├── scripts/
-│   │   ├── download_models.py          # Tải tự động 3 mô hình ONNX chính thức
-│   │   ├── cleanup_stale_data.py       # Dọn dẹp nonce hết hạn, thông báo cũ & ảnh banner mồ côi (--dry-run / --execute)
-│   │   ├── dump_seed_data.py           # Xuất dữ liệu seed phục vụ sao lưu/kiểm thử
-│   │   ├── migrate_kiosk_liveness.py   # Migration không mất dữ liệu cho Kiosk QR, Liveness & attempt_count
-│   │   ├── migrate_audit_login_history.py # Migration bảng login_history & cột audit_logs.event_id (FK + index)
-│   │   └── migrate_indexes_perf.py     # Migration bổ sung composite & media authorization indexes MySQL
-│   └── app/
-│       ├── main.py                     # Khởi tạo FastAPI, CORS, ASGI streaming body-size guard (DB pre-auth) & security headers
-│       ├── core/                       # config.py, database.py, security.py, dependencies.py, time_utils.py
-│       ├── models/models.py            # Khai báo 16 bảng SQLAlchemy ORM
-│       ├── schemas/schemas.py          # Pydantic request/response schemas
-│       ├── routers/                    # auth, events, attendance, makeup, btc, admin (+admin_modules/), notifications, media
-│       └── services/                   # face_ai, kiosk_qr, gps_geofence, time_engine, uploads, event_helpers, excel_report_service, rate_limiter, login_history_service, system_config_service
-│
+│   ├── dev.mjs                         # Chạy song song Backend + Frontend cục bộ
+│   └── start_tunnel_backend.mjs        # Chạy Backend kèm Cloudflare HTTPS Tunnel
 ├── database/
-│   ├── schema.sql                      # Script khởi tạo cấu trúc 16 bảng MySQL
-│   ├── seed_data_public_clean.sql      # Dữ liệu mẫu sạch công khai (KHÔNG chứa PII/sinh trắc học thật, bắt buộc đổi MK)
-│   └── seed_data.sql                   # (Tùy chọn cục bộ, đã gitignore) Dữ liệu demo nội bộ
-│
-└── docs/                               # Tài liệu thiết kế, ERD & API contract
+│   ├── schema.sql                      # Cấu trúc toàn bộ bảng MySQL
+│   └── seed_data_public_clean.sql      # Dữ liệu khởi tạo sạch (không chứa PII thật)
+├── docs/
+│   └── api-contract.md                 # Tài liệu đặc tả API
+├── frontend/                           # SPA React + Vite (Vercel / Nginx)
+│   ├── vercel.json                     # SPA rewrite & HTTP security headers
+│   ├── vite.config.js                  # Proxy /api & /uploads -> 127.0.0.1:8000
+│   └── src/
+│       ├── core/                       # api.js, config.js, dataStore.js, listUtils.js, calendarUtils.js, cameraQrUtils.js
+│       ├── hooks/                      # useLiveClock, useLiveSync, useTableSelection, useClientPagination, useBtcEventSelector
+│       ├── context/                    # AuthContext, NotificationContext, FeedbackContext
+│       ├── routes/AppRouter.jsx        # Phân tuyến 3 vai trò + xem trước sự kiện công khai
+│       ├── layouts/                    # DashboardSidebarLayout, StudentLayout, BtcLayout, AdminLayout
+│       ├── components/                 # Modal, Pagination, BulkSelectionBar, ProtectedImage, TrackAsiaMapPicker, PhaseControlBar...
+│       └── pages/                      # auth/, common/, public/, student/, btc/, admin/
+└── backend/                            # API Server Python FastAPI
+    ├── .env.example
+    ├── Dockerfile
+    ├── requirements.txt
+    ├── models/                         # det_500m.onnx, w600k_mbf.onnx, minifasnet_v2.onnx
+    ├── uploads/                        # banners (công khai); faces/evidences/attendance (bảo mật qua /api/media)
+    ├── tests/                          # Bộ kiểm thử bảo mật, chống gian lận & nghiệp vụ (69 unit tests)
+    ├── scripts/
+    │   ├── download_models.py          # Tải & kiểm tra SHA-256 3 mô hình ONNX
+    │   ├── cleanup_stale_data.py       # Dọn token/nonce/thông báo cũ & ảnh mồ côi (--dry-run / --execute)
+    │   ├── dump_seed_data.py           # Xuất dữ liệu mẫu sạch từ cơ sở dữ liệu
+    │   ├── migrate_kiosk_liveness.py
+    │   ├── migrate_audit_login_history.py
+    │   ├── migrate_indexes_perf.py
+    │   ├── migrate_waitlist.py
+    │   └── migrate_initial_password_enc.py
+    └── app/
+        ├── main.py                     # FastAPI app, CORS, streaming body-size guard & security headers
+        ├── core/                       # config.py, database.py, security.py, dependencies.py, time_utils.py
+        ├── models/models.py            # SQLAlchemy ORM models
+        ├── schemas/schemas.py          # Pydantic schemas
+        ├── routers/                    # auth, events, attendance, makeup, media, notifications, btc (+btc_modules/), admin (+admin_modules/)
+        └── services/                   # face_ai, kiosk_qr, gps_geofence, time_engine, uploads, event_helpers, excel_report_service, rate_limiter, login_history_service, system_config_service
 ```
 
 ---
 
-## Cơ chế Bảo mật & Tối ưu đã tích hợp
+## Cơ chế bảo mật chính
 
-- **Xác thực & Phiên làm việc**: JWT kèm `jti` + `token_version` — hỗ trợ thu hồi tức thì phiên hiện tại qua `POST /api/auth/logout` (denylist `jti` phía máy chủ) và thu hồi toàn bộ thiết bị qua `POST /api/auth/logout-all` / đổi hoặc đặt lại mật khẩu / khóa / hạ quyền; chặn cứng phía Backend (`HTTP 403`) với tài khoản chưa đổi mật khẩu mặc định (`must_change_password = True`), kể cả quyền truy cập `/api/media/*` (chỉ cho phép xem ảnh khuôn mặt của chính mình).
-- **Chống brute-force & giả mạo IP**: Bộ giới hạn trượt dùng chung (`SlidingWindowLimiter`) theo IP, `(IP, tài khoản)` (chuẩn hóa theo `user.id` để chặn chia nhỏ hạn mức bằng username/email/MSSV) và giới hạn dồn theo từng tài khoản; giới hạn tốc độ tạo sự kiện, tải banner, gửi phiên điểm danh và đơn điểm danh bù; chỉ đọc `X-Forwarded-For` khi peer IP nằm trong `TRUSTED_PROXY_IPS`.
-- **Chống DoS & Tấn công tệp tin**: Middleware ASGI đếm byte theo luồng (chặn cả `Transfer-Encoding: chunked` vượt ngưỡng) và xác thực trạng thái tài khoản/JWT (`jti` & `token_version`) trực tiếp từ MySQL trước khi mở hạn mức tải lên >64KB; kiểm tra magic bytes, chặn decompression bomb (`<= 16MP`, `<= 4096×4096px`) và **mã hóa lại toàn bộ ảnh tải lên bằng Pillow** (`ImageOps.exif_transpose`) để xóa sạch EXIF GPS/thiết bị và dữ liệu nối đuôi; ràng buộc đường dẫn đọc ảnh nội bộ trong `UPLOAD_ROOT` / `FRONTEND_PUBLIC_DIR`; giải nén `.zip` qua file tạm trên đĩa có kiểm soát tổng dung lượng giải nén; cài `defusedxml` bảo vệ `openpyxl`; tách CSP Production nghiêm ngặt khỏi dev origins (`vite.config.js` + `deploy/nginx.conf`).
-- **Chống gian lận điểm danh**: Nonce 1 lần dùng bắt buộc cho cả `kiosk_qr` và `gps_only`; kiểm tra hợp lệ ảnh tải lên trước khi trừ lượt thử (`attempt_count`), đồng bộ `remaining_attempts` chính xác khi làm mới phiên; chống dùng lại ảnh selfie bằng SHA-256 + perceptual dHash 64-bit; chốt `consumed_at` nguyên tử kèm khóa hàng `EventRegistration` chống race condition; chỉ **Quản trị viên** mới được duyệt ngoại lệ bản ghi đã bị hệ thống chống gian lận đánh dấu `INVALID`; chặn chỉnh sửa hoặc duyệt bổ sung trên sự kiện đã hủy; kiểm tra hướng quay đầu có dấu `TRÁI`/`PHẢI`; phục vụ ảnh nhạy cảm qua `/api/media/{category}/{filename}` có kiểm tra RBAC trước kiểm tra tồn tại tệp.
-- **Hiệu năng**: Batch serialization khử truy vấn N+1 (`serialize_events_batch`), SQL `GROUP BY` + smart polling cho Kiosk QR, 4 index chuyên dụng cho đường dẫn ảnh bảo mật (`student_face_profiles.image_url`, `attendances.captured_image_url`, `attendances.frame2_image_url`, `makeup_evidences.image_url`), `deferred()` cho cột vector JSON trên bảng `users`, bộ nhớ đệm LRU cho vector khuôn mặt, và `React.lazy()` code-splitting.
+- **Phiên đăng nhập & Token**: Access JWT lưu trong bộ nhớ trình duyệt + Refresh Cookie `HttpOnly` xoay vòng có phát hiện tái sử dụng và kiểm tra CSRF `Origin`/`Referer`; hỗ trợ thu hồi phiên tức thì qua `token_version` và bảng `revoked_tokens`; khóa `FOR UPDATE` chống race condition khi đăng nhập/đổi mật khẩu; tự xóa cache ảnh bảo vệ và bản nháp khi đổi tài khoản trên máy dùng chung.
+- **Bảo vệ tệp & Dữ liệu**: Middleware ASGI giới hạn dung lượng theo luồng; mã hóa lại toàn bộ ảnh tải lên qua Pillow (xóa EXIF, chặn ảnh vượt 16MP / 4096×4096px); kiểm tra quyền RBAC trước khi đọc tệp ở `/api/media/*`; chống Excel/CSV Formula Injection (CWE-1236) trên mọi tệp xuất; giải nén `.zip` có kiểm soát tổng dung lượng.
+- **Chống gian lận điểm danh**: Nonce 1 lần dùng (TTL 45s) + QR động HMAC-SHA256 (xoay vòng 7s), chống dùng lại ảnh bằng SHA-256 và perceptual dHash 64-bit (kiểm tra lại sau khóa `User FOR UPDATE`), kiểm tra trùng lịch 2 lớp khi đăng ký và điểm danh.
 
 ---
 
-## Hướng dẫn Cài đặt & Khởi chạy
+## Cài đặt & Khởi chạy
 
-### Yêu cầu môi trường
-- **MySQL 8.0+** đang chạy (mặc định `localhost:3306`)
-- **Python 3.12** (khuyến nghị `3.12.x` để tương thích ổn định với `onnxruntime` và `opencv-python-headless`)
-- **Node.js 18+** & `npm`
+### Yêu cầu
+- MySQL 8.0+
+- Python 3.12+
+- Node.js 18+
 
-### Bước 1 — Khởi tạo Cơ sở dữ liệu MySQL
-Mở MySQL client và chạy lần lượt file cấu trúc bảng và file dữ liệu mẫu công khai sạch:
+### 1. Khởi tạo Cơ sở dữ liệu
 ```sql
 SOURCE database/schema.sql;
 SOURCE database/seed_data_public_clean.sql;
 ```
-*(Nếu chạy bản demo nội bộ cục bộ có sẵn file `database/seed_data.sql`, có thể nạp thay thế cho `seed_data_public_clean.sql`.)*
 
-### Bước 2 — Cài đặt Backend, cấu hình `.env` & tải mô hình AI ONNX
+### 2. Cài đặt Backend
 ```bash
 cd backend
-
-# 1. Tạo môi trường ảo Python 3.12
 python -m venv .venv
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+# Linux / macOS:      source .venv/bin/activate
 
-# Windows PowerShell:
-.\.venv\Scripts\Activate.ps1
-# Linux / macOS:
-# source .venv/bin/activate
-
-# 2. Cài thư viện phụ thuộc
 pip install -r requirements.txt
-
-# 3. Tạo file môi trường từ mẫu (sửa DB_PASSWORD và tạo JWT_SECRET ngẫu nhiên >= 32 ký tự)
 cp .env.example .env
+# Cập nhật DB_PASSWORD, JWT_SECRET (>= 32 ký tự), INITIAL_PASSWORD_ENC_KEY (>= 32 ký tự), CORS_ORIGINS
 
-# 4. Chạy các migration bổ sung (an toàn, chạy lại nhiều lần không mất dữ liệu)
+# Chạy các migration (an toàn khi chạy lại nhiều lần)
 python scripts/migrate_kiosk_liveness.py
 python scripts/migrate_audit_login_history.py
 python scripts/migrate_indexes_perf.py
+python scripts/migrate_waitlist.py
+python scripts/migrate_initial_password_enc.py
 
-# 5. Tải 3 mô hình ONNX (SCRFD 500M, ArcFace MobileFaceNet, MiniFASNetV2) vào backend/models/
+# Tải 3 mô hình ONNX kèm kiểm tra checksum SHA-256
 python scripts/download_models.py
 ```
 
-> **Lưu ý tạo `JWT_SECRET` nhanh:**
-> ```bash
-> python -c "import secrets; print(secrets.token_urlsafe(48))"
-> ```
-
-### Bước 3 — Cài đặt Frontend
+### 3. Cài đặt Frontend
 ```bash
 cd frontend
 cp .env.example .env
 npm install
 ```
 
-### Bước 4 — Khởi chạy Hệ thống
-- **Cách 1 (Khuyên dùng — chạy cả Backend & Frontend cục bộ trong 1 lệnh từ thư mục gốc):**
-  ```bash
-  npm run dev
-  ```
-- **Cách 2 (Mở Backend qua Cloudflare HTTPS Tunnel để kết nối với Frontend triển khai trên Vercel/điện thoại):**
-  ```bash
-  npm run tunnel
-  ```
-- **Cách 3 (Chạy riêng từng dịch vụ):**
-  - Backend: `npm run dev:backend`
-  - Frontend: `npm run dev:frontend`
-- **Build bản Production cho Frontend:**
-  ```bash
-  npm run build
-  ```
+### 4. Khởi chạy
+- Chạy song song Backend + Frontend cục bộ (từ thư mục gốc): `npm run dev`
+- Chạy Backend kèm Cloudflare Tunnel: `npm run tunnel`
+- Build Frontend Production: `npm run build`
+- Chạy bộ kiểm thử Backend: `cd backend && .\.venv\Scripts\python.exe -m unittest discover -s tests -v`
+- Chạy dọn dữ liệu cũ định kỳ: `cd backend && .\.venv\Scripts\python.exe scripts/cleanup_stale_data.py --dry-run` (đổi sang `--execute` để thực thi)
 
-### Địa chỉ truy cập cục bộ
-- **Ứng dụng web:** `http://127.0.0.1:5173`
-- **API Health Check:** `http://127.0.0.1:8000/api/health`
-- **Swagger UI (chỉ bật khi `APP_ENV=development`):** `http://127.0.0.1:8000/api/docs`
-
----
-
-## Quy chuẩn Nhập liệu hàng loạt (Admin)
-
-### 1. File Excel (`.xlsx`) / CSV nhập tài khoản
-Tải trực tiếp file mẫu chuẩn ngay tại giao diện **Quản lý tài khoản → Nhập từ Excel / CSV**. Dòng 1 là tiêu đề, dữ liệu từ dòng 2 gồm 5 cột:
-
-| Cột | Nội dung | Ghi chú |
-| :---: | :--- | :--- |
-| **A** | `MSSV / Tên đăng nhập` | Bắt buộc. Tự tạo email `<mssv>@actvn.edu.vn` và sinh mật khẩu tạm ngẫu nhiên (trả danh sách `created_credentials` cho Admin, bắt buộc đổi ở lần đăng nhập đầu). |
-| **B** | `Họ và tên` | Bắt buộc. |
-| **C** | `Lớp niên chế` | Ví dụ: `CT9A`, `AT20B`. |
-| **D** | `Khoa / Đơn vị` | Ví dụ: `An toàn thông tin`, `Công nghệ thông tin`, `Điện tử viễn thông`. |
-| **E** | `Vai trò` | Tùy chọn (`student` hoặc `btc`; bỏ trống mặc định là `student`; không cho tạo `admin` qua nhập hàng loạt). |
-
-### 2. Tải ảnh khuôn mặt sinh viên hàng loạt
-- Đặt tên từng file ảnh trùng với **Mã sinh viên** (không phân biệt hoa/thường), ví dụ: `CT090236.jpg`, `AT180123.png`, `DT070011.webp`.
-- Admin có thể chọn nhiều ảnh cùng lúc, chọn cả thư mục, hoặc nén thành file `.zip` (tối đa 500MB) tại mục **Hệ thống & Face AI → Nhập ảnh hàng loạt**.
-
----
-
-## Chính sách Mật khẩu Mặc định & Lưu ý Triển khai Production
-
-### Chính sách cấp/đặt lại mật khẩu thủ công (Admin)
-| Vai trò | Khi tạo thủ công (bỏ trống MK) hoặc Đặt lại MK | Yêu cầu đăng nhập đầu tiên |
-| :--- | :--- | :--- |
-| **Sinh viên (`student`)** | Trùng **Mã sinh viên** viết hoa (ví dụ `AT180123`) | Bắt buộc đổi mật khẩu (`must_change_password = True`) |
-| **Ban Tổ Chức (`btc`)** | Sinh mật khẩu tạm ngẫu nhiên (`secrets.token_urlsafe(9)`), hiển thị 1 lần cho Admin | Bắt buộc đổi mật khẩu (`must_change_password = True`) |
-| **Quản trị viên (`admin`)** | Sinh mật khẩu tạm ngẫu nhiên (`secrets.token_urlsafe(9)`), hiển thị 1 lần cho Admin | Bắt buộc đổi mật khẩu (`must_change_password = True`) |
-
-### Kiểm thử tự động (Backend Security & Anti-Cheat)
-Chạy bộ kiểm thử tự động tích hợp sẵn (tự tạo và dọn sạch bản ghi tạm sau mỗi test case):
+### Triển khai Production (Docker Compose)
 ```bash
-cd backend
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-# Hoặc nếu đã cài pytest:
-# pytest -v tests/
-```
-
-### Triển khai Production bằng Docker Compose & Nginx
-Dự án cung cấp sẵn `backend/Dockerfile`, `frontend/Dockerfile`, `deploy/nginx.conf` (tích hợp CSP Production, security headers, proxy `/api/` và SPA fallback) và `docker-compose.yml`:
-```bash
-# Tạo file .env ở thư mục gốc chứa DB_ROOT_PASSWORD, DB_PASSWORD, JWT_SECRET, CORS_ORIGINS
+# Tạo file .env ở thư mục gốc gồm DB_ROOT_PASSWORD, DB_PASSWORD, JWT_SECRET, INITIAL_PASSWORD_ENC_KEY, CORS_ORIGINS
 docker compose up -d --build
 ```
 
-### Tài khoản mẫu trong `database/seed_data_public_clean.sql`
-Tất cả 5 tài khoản mẫu sạch (`admin`, `btc_doantruong`, `clb_ai_kma`, `sv_demo_01`, `sv_demo_02`) đều có `must_change_password = 1` và mật khẩu khởi tạo ghi rõ ở phần đầu file `database/seed_data_public_clean.sql`.
-
-### Checklist trước khi triển khai Production
-1. Đặt `APP_ENV=production` trong `backend/.env` (tự động tắt `/api/docs`, `/api/redoc`, `/api/openapi.json`).
-2. Dùng `JWT_SECRET` ngẫu nhiên tối thiểu 32 ký tự và đổi toàn bộ mật khẩu tài khoản mẫu.
-3. Cấu hình chính xác `CORS_ORIGINS` theo domain thật (tuyệt đối không dùng `*`) và khai báo `TRUSTED_PROXY_IPS` nếu chạy sau Nginx/Caddy (kèm HTTPS/TLS bắt buộc để trình duyệt cấp quyền Camera & GPS trên điện thoại).
-4. Giữ `ALLOW_DEMO_FACE_AUTO_PASS=false`; cân nhắc bật `BLOCK_DESKTOP_ATTENDANCE=true` nếu muốn chỉ cho phép điểm danh từ thiết bị di động.
-5. Kiểm tra `.gitignore` / `.gitignore.production.example` để đảm bảo không đẩy `database/seed_data.sql` hay ảnh nhạy cảm (`faces/`, `evidences/`, `attendance/`) lên kho mã nguồn công khai.
+### Lưu ý khi đưa lên môi trường thật
+1. Đặt `APP_ENV=production` trong `backend/.env` (tự tắt `/api/docs`, `/api/redoc`, `/api/openapi.json` và chặn `ALLOW_DEMO_FACE_AUTO_PASS=true`).
+2. Cấu hình `JWT_SECRET` và `INITIAL_PASSWORD_ENC_KEY` độc lập (mỗi khóa ≥ 32 ký tự ngẫu nhiên), `ACCESS_TOKEN_EXPIRE_MINUTES=30`, `CORS_ORIGINS` đúng domain thật và `TRUSTED_PROXY_IPS` (kèm `TRUST_CF_CONNECTING_IP=true` nếu chạy sau Cloudflare Tunnel).
+3. Cấu hình `VITE_TRACKASIA_API_KEY` riêng ở môi trường build Frontend để tránh giới hạn lượt khi nhiều người mở bản đồ cùng lúc.
+4. Không đưa `backend/.env`, `database/seed_data.sql` hay thư mục ảnh tải lên (`backend/uploads/`) vào Git.

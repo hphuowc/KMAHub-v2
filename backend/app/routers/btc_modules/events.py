@@ -673,6 +673,7 @@ def update_event(
     new_max_seats = int(ev.max_seats or 0)
     new_reg_open = bool(ev.registration_open)
     new_start_time = ev.start_time
+    new_end_time = ev.end_time
     new_deadline = ev.registration_deadline
     new_banner_url = ev.banner_url
     new_mod_status = ev.moderation_status
@@ -703,6 +704,7 @@ def update_event(
             new_max_seats > old_max_seats
             or (not was_reg_open)
             or (new_start_time != old_start_time)
+            or (new_end_time != old_end_time)
             or (new_deadline != old_deadline)
         )
     )

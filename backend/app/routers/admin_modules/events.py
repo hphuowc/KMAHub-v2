@@ -227,6 +227,11 @@ def update_event_moderation(
     if not ev:
         raise HTTPException(status_code=404, detail="Không tìm thấy sự kiện.")
 
+    if ev.moderation_status == payload.moderation_status:
+        serialized = serialize_event(db, ev, include_delete_meta=True)
+        db.commit()
+        return serialized
+
     now = vn_now()
     ev.moderation_status = payload.moderation_status
     pending_notifs: List[Dict[str, Any]] = []

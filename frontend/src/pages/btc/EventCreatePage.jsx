@@ -116,6 +116,7 @@ export default function EventCreatePage() {
   const [loadingInit, setLoadingInit] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [isLockedEvent, setIsLockedEvent] = useState(false);
+  const [eventStatus, setEventStatus] = useState('');
   const [lockedFields, setLockedFields] = useState([]);
   const [hasAttendanceActivity, setHasAttendanceActivity] = useState(false);
   const [currentSeats, setCurrentSeats] = useState(0);
@@ -161,6 +162,7 @@ export default function EventCreatePage() {
     setFormErrors([]);
     setShowMapPicker(false);
     setIsLockedEvent(false);
+    setEventStatus('');
     setLockedFields([]);
     setHasAttendanceActivity(false);
     setCurrentSeats(0);
@@ -187,6 +189,7 @@ export default function EventCreatePage() {
 
       if (isEditMode && ev) {
         setIsLockedEvent(ev.moderation_status === 'locked');
+        setEventStatus(String(ev.status || '').toLowerCase());
         const lf = Array.isArray(ev.locked_fields) ? ev.locked_fields : [];
         setLockedFields(lf);
         setHasAttendanceActivity(
@@ -664,15 +667,21 @@ export default function EventCreatePage() {
   }
 
   const handleBackToEvents = async (e) => {
-    if (!isDirty) return;
+    if (!isDirty) {
+      clearEventDraft(draftKey);
+      return;
+    }
     e.preventDefault();
     const ok = await confirm({
       title: 'Rời khỏi biểu mẫu sự kiện?',
-      message: 'Bạn có thay đổi chưa lưu. Bản nháp đã được lưu tạm trong phiên hiện tại — bạn có muốn quay lại danh sách sự kiện?',
+      message:
+        'Bạn có thay đổi chưa lưu. Nếu rời khỏi trang, bản nháp chưa lưu sẽ bị hủy — bạn có muốn quay lại danh sách sự kiện?',
       confirmText: 'Quay lại danh sách',
       cancelText: 'Ở lại chỉnh sửa',
+      danger: true,
     });
     if (ok) {
+      clearEventDraft(draftKey);
       navigate('/btc/events');
     }
   };
@@ -738,7 +747,12 @@ export default function EventCreatePage() {
           eventId={editId}
           eventTitle={title}
           activeTab="edit"
-          showKiosk={attendanceMode !== 'gps_only' && !isLockedEvent}
+          showKiosk={
+            attendanceMode !== 'gps_only' &&
+            !isLockedEvent &&
+            eventStatus !== 'ended' &&
+            eventStatus !== 'cancelled'
+          }
           canEdit={!isLockedEvent}
         />
       )}
@@ -1390,7 +1404,7 @@ export default function EventCreatePage() {
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
-          <Link to="/btc/events" className="btn btn-ghost">
+          <Link to="/btc/events" className="btn btn-ghost" onClick={handleBackToEvents}>
             Hủy bỏ
           </Link>
           <button type="submit" className="btn btn-primary btn-lg" disabled={submitting || isLockedEvent}>

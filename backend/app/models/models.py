@@ -64,6 +64,7 @@ class User(Base):
     is_active = Column(Boolean, default=True, nullable=False)
     token_version = Column(Integer, default=1, nullable=False)
     must_change_password = Column(Boolean, default=False, nullable=False)
+    initial_password_enc = deferred(Column(String(255), nullable=True))
     created_at = Column(DateTime, default=vn_now, nullable=False)
     updated_at = Column(DateTime, default=vn_now, onupdate=vn_now, nullable=False)
 
