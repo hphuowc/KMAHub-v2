@@ -830,10 +830,9 @@ export default function MakeupPage() {
                 <div className="notice notice-warning" role="alert" style={{ marginBottom: 18 }}>
                   <div className="notice-title">Lưu ý trùng khung giờ sự kiện</div>
                   <p style={{ margin: 0 }}>
-                    Sự kiện đang chọn bị trùng khung giờ với &ldquo;<strong>{selectedConflictEv.title}</strong>&rdquo; (
-                    {formatEventTimeRange(selectedConflictEv.start_time, selectedConflictEv.end_time)}). Hệ thống chỉ
-                    ghi nhận điểm danh / đơn điểm danh bù cho tối đa 1 sự kiện trong cùng khung giờ — nếu bạn đã điểm
-                    danh hoặc gửi đơn ở sự kiện kia, đơn này sẽ không được chấp nhận.
+                    Trùng giờ với &ldquo;<strong>{selectedConflictEv.title}</strong>&rdquo; (
+                    {formatEventTimeRange(selectedConflictEv.start_time, selectedConflictEv.end_time)}). Đơn sẽ không được
+                    duyệt nếu bạn đã điểm danh hoặc gửi đơn cho sự kiện kia.
                   </p>
                 </div>
               )}

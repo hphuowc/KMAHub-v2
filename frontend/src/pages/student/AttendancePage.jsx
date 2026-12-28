@@ -1466,11 +1466,11 @@ export default function AttendancePage() {
           }}
         >
           <div className="notice-title" style={{ color: 'var(--color-error)' }}>
-            Trình duyệt tích hợp ({inAppBrowser}) không hỗ trợ camera ổn định. Vui lòng mở bằng Chrome hoặc Safari.
+            Vui lòng mở bằng Chrome hoặc Safari
           </div>
           <p style={{ marginBottom: 10 }}>
-            Trình duyệt trong Zalo / Messenger / Facebook thường chặn quyền Camera hoặc GPS. Vui lòng bấm biểu tượng{' '}
-            <strong>⋮ / Chia sẻ → Mở bằng Safari (iPhone) hoặc Chrome (Android)</strong> để điểm danh nhanh chóng.
+            Trình duyệt trong {inAppBrowser} thường chặn Camera/GPS. Hãy chọn{' '}
+            <strong>⋮ / Chia sẻ → Mở bằng Safari hoặc Chrome</strong>.
           </p>
           <input
             type="text"
@@ -1585,9 +1585,9 @@ export default function AttendancePage() {
         <div className="notice notice-warning" role="alert" style={{ marginBottom: 20 }}>
           <div className="notice-title">Lưu ý trùng khung giờ sự kiện</div>
           <p style={{ margin: 0 }}>
-            Sự kiện này bị trùng khung giờ với &ldquo;<strong>{conflictPeerEv.title}</strong>&rdquo; (
-            {formatEventTimeRange(conflictPeerEv.start_time, conflictPeerEv.end_time)}) mà bạn cũng đã đăng ký. Hệ
-            thống chỉ cho phép điểm danh &amp; nhận ĐRL tối đa <strong>1 sự kiện</strong> trong cùng khung giờ.
+            Trùng giờ với &ldquo;<strong>{conflictPeerEv.title}</strong>&rdquo; (
+            {formatEventTimeRange(conflictPeerEv.start_time, conflictPeerEv.end_time)}). Chỉ được tính điểm danh và ĐRL
+            cho 1 sự kiện cùng khung giờ.
           </p>
         </div>
       )}

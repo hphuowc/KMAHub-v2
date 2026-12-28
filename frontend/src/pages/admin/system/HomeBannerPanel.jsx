@@ -101,8 +101,7 @@ export default function HomeBannerPanel({
     if (bannerBusy) return;
     const ok = await confirm({
       title: 'Khôi phục banner mặc định',
-      message:
-        'Gỡ bỏ ảnh banner tùy chỉnh hiện tại và khôi phục giao diện banner KMA mặc định trên Trang chủ Sinh viên?',
+      message: 'Gỡ ảnh hiện tại và khôi phục banner mặc định?',
       confirmText: 'Khôi phục mặc định',
       danger: true,
     });

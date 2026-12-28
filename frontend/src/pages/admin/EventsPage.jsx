@@ -301,9 +301,7 @@ export default function EventsPage() {
         event: ev,
         title: `Xóa cưỡng bức sự kiện — ${ev.title}`,
         warningTitle: 'Cảnh báo xóa vĩnh viễn dữ liệu điểm danh & ĐRL',
-        warningBody:
-          (ev.delete_block_reason || 'Sự kiện đã phát sinh dữ liệu điểm danh hoặc đang diễn ra.') +
-          ` Hiện có ${regCount} sinh viên đăng ký (${attCount} SV đã điểm danh hợp lệ). Xóa cưỡng bức sẽ xóa sạch toàn bộ bản ghi điểm danh, đơn bù, ảnh minh chứng và điểm rèn luyện liên quan — không thể hoàn tác!`,
+        warningBody: `Sự kiện có ${regCount} lượt đăng ký (${attCount} đã điểm danh). Xóa cưỡng bức sẽ xóa vĩnh viễn toàn bộ dữ liệu điểm danh, đơn bù và ĐRL liên quan.`,
         message: 'Nhập lý do xóa sự kiện:',
         placeholder: 'Nhập lý do xóa cưỡng bức...',
         confirmText: 'Xóa cưỡng bức vĩnh viễn',
@@ -321,7 +319,7 @@ export default function EventsPage() {
       force: false,
       event: ev,
       title: `Xóa sự kiện — ${ev.title}`,
-      message: `Hành động này sẽ xóa vĩnh viễn sự kiện khỏi hệ thống.${regNote} Nhập lý do xóa để lưu nhật ký và thông báo cho BTC:`,
+      message: `Xóa vĩnh viễn sự kiện này.${regNote} Nhập lý do để thông báo cho BTC:`,
       placeholder: 'Nhập lý do xóa sự kiện...',
       confirmText: 'Xóa vĩnh viễn',
       danger: true,
@@ -441,7 +439,7 @@ export default function EventsPage() {
         ids,
         title: `Xóa ${ids.length} sự kiện đã chọn`,
         message:
-          'Các sự kiện chưa phát sinh dữ liệu điểm danh sẽ bị xóa vĩnh viễn (các sự kiện đã có dữ liệu bảo vệ sẽ được bỏ qua). Nhập lý do xóa:',
+          'Chỉ xóa các sự kiện chưa có dữ liệu điểm danh (các sự kiện khác sẽ được bỏ qua). Nhập lý do xóa:',
         placeholder: 'Nhập lý do xóa...',
         confirmText: 'Xóa đã chọn',
         danger: true,

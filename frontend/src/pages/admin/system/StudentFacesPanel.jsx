@@ -157,7 +157,7 @@ export default function StudentFacesPanel() {
     if (deletingFaceIdsRef.current.has(stu.user_id)) return;
     const ok = await confirm({
       title: 'Xóa ảnh xác minh khuôn mặt',
-      message: `Xóa ảnh xác minh khuôn mặt của ${stu.student_code} (${stu.full_name})? Lưu ý: thao tác này chỉ xóa ảnh xác minh, tài khoản sinh viên vẫn được giữ nguyên.`,
+      message: `Xóa ảnh xác minh của ${stu.student_code} (${stu.full_name})? Tài khoản sinh viên không bị ảnh hưởng.`,
       confirmText: 'Xóa ảnh xác minh',
       danger: true,
     });
@@ -205,7 +205,7 @@ export default function StudentFacesPanel() {
 
     const ok = await confirm({
       title: `Xóa ảnh xác minh của ${ids.length} sinh viên`,
-      message: `Bạn có chắc chắn muốn xóa ảnh khuôn mặt xác minh của ${ids.length} sinh viên đã chọn? Tài khoản sinh viên vẫn được giữ nguyên.`,
+      message: `Xóa ảnh xác minh của ${ids.length} sinh viên đã chọn? Tài khoản vẫn được giữ nguyên.`,
       confirmText: 'Xóa ảnh đã chọn',
       danger: true,
     });

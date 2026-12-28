@@ -126,7 +126,7 @@ export default function PhaseControlBar({
               fontWeight: 500,
             }}
           >
-            <strong>Chế độ hỗ trợ quản trị:</strong> Bạn đang thao tác bằng quyền Admin trên phiên của BTC. Mọi thao tác đều được ghi vào Nhật ký hệ thống.
+            Đang thao tác bằng quyền Quản trị viên (mọi thay đổi được ghi nhật ký).
           </div>
         )}
 

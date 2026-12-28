@@ -59,7 +59,7 @@ export default function OfflineBanner() {
         <span className="kma-offline-banner-dot" aria-hidden="true" />
         <span>
           {isOffline
-            ? 'Mất kết nối mạng — Một số thao tác có thể không hoạt động. Hệ thống sẽ tự phục hồi khi có mạng trở lại.'
+            ? 'Mất kết nối mạng. Hệ thống sẽ tự kết nối lại khi có mạng.'
             : 'Đã khôi phục kết nối mạng'}
         </span>
       </div>

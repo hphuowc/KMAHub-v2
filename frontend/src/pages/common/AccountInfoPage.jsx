@@ -188,8 +188,7 @@ export default function AccountInfoPage({ roleOverride }) {
   const handleLogoutAll = async () => {
     const ok = await confirm({
       title: 'Đăng xuất trên tất cả thiết bị',
-      message:
-        'Toàn bộ phiên đăng nhập của tài khoản này trên mọi thiết bị và trình duyệt sẽ bị thu hồi ngay lập tức. Bạn muốn tiếp tục?',
+      message: 'Đăng xuất tài khoản khỏi tất cả các thiết bị khác?',
       confirmText: 'Đăng xuất tất cả',
       danger: true,
     });
@@ -321,10 +320,7 @@ export default function AccountInfoPage({ roleOverride }) {
               <div className="notice-title" style={{ color: 'var(--color-warning)' }}>
                 Yêu cầu đổi mật khẩu lần đầu
               </div>
-              <p>
-                Tài khoản đang sử dụng mật khẩu tạm thời ban đầu (hoặc vừa được cấp lại). Vui lòng đổi
-                mật khẩu mới để mở khóa toàn bộ chức năng hệ thống.
-              </p>
+              <p>Vui lòng đổi mật khẩu tạm để tiếp tục sử dụng hệ thống.</p>
             </div>
             <button
               type="button"

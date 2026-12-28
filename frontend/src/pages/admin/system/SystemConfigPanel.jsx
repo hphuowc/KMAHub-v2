@@ -107,8 +107,8 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
     if (payload.face_threshold_percent < 35 || payload.face_threshold_percent > 75) {
       const thresholdWarnMsg =
         payload.face_threshold_percent < 35
-          ? `Bạn đang đặt ngưỡng trùng khớp khuôn mặt ở mức rất thấp (${payload.face_threshold_percent}%). Mức dưới 35% có nguy cơ cao cho phép người khác điểm danh hộ. Bạn có chắc chắn muốn lưu cấu hình này không?`
-          : `Mức ngưỡng quá cao (>75%) có thể khiến nhiều sinh viên khó nhận diện khi thiếu sáng. Bạn có chắc chắn muốn lưu mức ${payload.face_threshold_percent}% không?`;
+          ? `Ngưỡng ${payload.face_threshold_percent}% quá thấp (<35%), dễ bị điểm danh hộ. Vẫn lưu?`
+          : `Ngưỡng ${payload.face_threshold_percent}% quá cao (>75%), có thể khó nhận diện khi thiếu sáng. Vẫn lưu?`;
       const proceed = await confirm({
         title: 'Cảnh báo ngưỡng nhận diện khuôn mặt',
         message: thresholdWarnMsg,
@@ -157,7 +157,7 @@ export default function SystemConfigPanel({ config, loading, loaded, onRetryLoad
             <LoadErrorState
               variant="notice"
               title="Không thể tải cấu hình hệ thống hiện tại"
-              message="Nút lưu đã được khóa an toàn để tránh ghi đè các tham số GPS và thời gian điểm danh hiện có."
+              message="Tạm khóa nút lưu cho đến khi tải xong cấu hình hiện tại."
               onRetry={onRetryLoad}
               retryLabel="Thử tải lại"
               style={{ margin: 0, background: 'var(--color-error-bg)' }}

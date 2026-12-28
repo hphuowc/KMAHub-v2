@@ -153,7 +153,7 @@ export default function NotificationPopover({ role = 'student' }) {
     setOpen(false);
     const confirmed = await confirm({
       title: 'Xóa toàn bộ thông báo',
-      message: `Bạn có chắc muốn xóa tất cả ${items.length} thông báo trong hộp thư của mình? Thao tác này không ảnh hưởng đến tài khoản khác.`,
+      message: `Xóa toàn bộ ${items.length} thông báo của bạn?`,
       confirmText: 'Xóa tất cả',
       danger: true,
     });

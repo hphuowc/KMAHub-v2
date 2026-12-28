@@ -553,17 +553,15 @@ export default function EventDetailPage() {
                   <p>
                     {isRegistered ? (
                       <>
-                        Sự kiện bạn đã đăng ký đang bị trùng giờ với &ldquo;
-                        <strong>{conflictEv.title}</strong>&rdquo; (
-                        {formatEventTimeRange(conflictEv.start_time, conflictEv.end_time)}). Hệ thống
-                        chỉ ghi nhận điểm danh &amp; ĐRL cho tối đa 1 sự kiện trong cùng khung giờ —
-                        bạn có thể hủy đăng ký 1 trong 2 sự kiện nếu muốn đổi.
+                        Trùng giờ với &ldquo;<strong>{conflictEv.title}</strong>&rdquo; (
+                        {formatEventTimeRange(conflictEv.start_time, conflictEv.end_time)}). Bạn chỉ
+                        được tính điểm danh cho 1 sự kiện cùng khung giờ.
                       </>
                     ) : (
                       <>
-                        Sự kiện này bị trùng giờ với &ldquo;<strong>{conflictEv.title}</strong>&rdquo; (
-                        {formatEventTimeRange(conflictEv.start_time, conflictEv.end_time)}) mà bạn đã
-                        đăng ký. Nếu muốn tham gia sự kiện này, hãy hủy đăng ký sự kiện cũ trước.
+                        Trùng giờ với &ldquo;<strong>{conflictEv.title}</strong>&rdquo; (
+                        {formatEventTimeRange(conflictEv.start_time, conflictEv.end_time)}). Hãy hủy
+                        đăng ký sự kiện cũ nếu muốn đổi.
                       </>
                     )}
                   </p>

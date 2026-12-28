@@ -674,8 +674,7 @@ export default function EventCreatePage() {
     e.preventDefault();
     const ok = await confirm({
       title: 'Rời khỏi biểu mẫu sự kiện?',
-      message:
-        'Bạn có thay đổi chưa lưu. Nếu rời khỏi trang, bản nháp chưa lưu sẽ bị hủy — bạn có muốn quay lại danh sách sự kiện?',
+      message: 'Bạn có thay đổi chưa lưu. Rời trang và hủy bản nháp?',
       confirmText: 'Quay lại danh sách',
       cancelText: 'Ở lại chỉnh sửa',
       danger: true,
@@ -736,8 +735,7 @@ export default function EventCreatePage() {
             Chưa có danh mục sự kiện khả dụng
           </div>
           <p style={{ margin: 0 }}>
-            Hệ thống hiện chưa có danh mục sự kiện nào đang hoạt động. Vui lòng liên hệ Quản trị viên tạo ít nhất 1 danh
-            mục trong mục Hệ thống trước khi tạo sự kiện mới.
+            Chưa có danh mục sự kiện nào. Vui lòng liên hệ Quản trị viên để cấu hình trước.
           </p>
         </div>
       )}
@@ -769,9 +767,7 @@ export default function EventCreatePage() {
           <div className="notice-title" style={{ color: 'var(--color-error)' }}>
             Sự kiện đang bị Admin tạm khóa (Chỉ xem)
           </div>
-          <p>
-            Quản trị viên đang tạm khóa kiểm duyệt sự kiện này nên Ban Tổ Chức không thể lưu thay đổi cho đến khi được mở khóa.
-          </p>
+          <p>Sự kiện đang bị Quản trị viên tạm khóa, không thể chỉnh sửa.</p>
         </div>
       )}
 
@@ -785,17 +781,17 @@ export default function EventCreatePage() {
           }}
         >
           <div className="notice-title" style={{ color: 'var(--color-warning)' }}>
-            Một số trường thông tin đang được khóa để bảo toàn dữ liệu điểm danh
+            Một số thông tin đã bị khóa
           </div>
           <p style={{ marginBottom: 0 }}>
-            Sự kiện đã bước vào khung giờ diễn ra hoặc đã phát sinh lượt điểm danh nên các mục sau không thể thay đổi:{' '}
+            Không thể sửa{' '}
             <strong>
               {lockedFields
                 .map((f) => LOCKED_FIELD_LABELS[f] || f)
                 .filter((v, idx, arr) => arr.indexOf(v) === idx)
                 .join(', ')}
-            </strong>
-            . Bạn vẫn có thể cập nhật mô tả, ảnh bìa, số lượng chỗ (tăng thêm) và lịch trình.
+            </strong>{' '}
+            vì sự kiện đã bắt đầu hoặc có lượt điểm danh. Bạn vẫn có thể cập nhật mô tả, ảnh bìa và tăng số chỗ.
           </p>
         </div>
       )}

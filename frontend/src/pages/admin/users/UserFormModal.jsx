@@ -131,9 +131,7 @@ export default function UserFormModal({
           });
         } else {
           const displayId = created.student_code || created.username;
-          toast.success(
-            `Đã tạo tài khoản ${displayId} (${created.email}) thành công! Hệ thống đã sinh mật khẩu tạm dùng 1 lần và yêu cầu đổi ở lần đăng nhập đầu tiên.`
-          );
+          toast.success(`Đã tạo tài khoản ${displayId} và sinh mật khẩu tạm.`);
         }
       } catch (err) {
         toast.error(err.message || 'Không thể lưu tài khoản mới vào hệ thống.');
@@ -317,7 +315,7 @@ export default function UserFormModal({
 
         {!editingUser && (
           <div className="form-hint" style={{ marginBottom: 4 }}>
-            Hệ thống tự sinh mật khẩu dùng 1 lần (12 ký tự), bắt buộc đổi ở lần đăng nhập đầu tiên và lưu tạm để xuất phiếu bàn giao.
+            Mật khẩu tạm sẽ được tạo tự động và yêu cầu đổi ở lần đăng nhập đầu tiên.
           </div>
         )}
       </form>

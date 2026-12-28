@@ -507,7 +507,7 @@ export default function KioskQrPage() {
                   Phiên điểm danh đang đóng
                 </div>
                 <p style={{ fontSize: 14, maxWidth: 320, margin: '0 auto' }}>
-                  Bấm nút <strong>Mở Check-in{kiosk.midcheck_enabled ? ' / Giữa giờ' : ''} / Check-out</strong> ở bảng điều khiển phiên điểm danh để hiển thị mã QR cho sinh viên quét.
+                  Mở phiên điểm danh ở bảng điều khiển bên cạnh để hiển thị mã QR.
                 </p>
               </div>
             )}
@@ -577,13 +577,13 @@ export default function KioskQrPage() {
               <div className="card-body">
                 <ol style={{ margin: 0, paddingLeft: 20, display: 'flex', flexDirection: 'column', gap: 10, fontSize: 15, color: 'var(--color-text-secondary)' }}>
                   <li>
-                    Mở <strong>Chrome (Android)</strong> hoặc <strong>Safari (iPhone)</strong>, đăng nhập <strong>KMA Hub</strong> và vào mục <strong>Điểm danh</strong> (không mở trực tiếp trong Zalo / Messenger).
+                    Mở <strong>KMA Hub</strong> bằng <strong>Chrome</strong> hoặc <strong>Safari</strong> (không mở trong Zalo/Messenger) và vào mục <strong>Điểm danh</strong>.
                   </li>
                   <li>
                     Hướng camera điện thoại quét <strong>mã QR điểm danh</strong> trên màn hình này.
                   </li>
                   <li>
-                    Trong <strong>{sessionNonceTtlSec} giây</strong> sau khi quét: chụp <strong>Bước 1 (nhìn thẳng)</strong> → <strong>Bước 2 (quay nhẹ đầu TRÁI/PHẢI theo hướng dẫn)</strong> để hoàn tất điểm danh.
+                    Trong <strong>{sessionNonceTtlSec} giây</strong> sau khi quét: chụp ảnh chính diện, sau đó quay nhẹ đầu theo hướng dẫn.
                   </li>
                 </ol>
               </div>

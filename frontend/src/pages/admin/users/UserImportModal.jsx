@@ -120,7 +120,7 @@ export default function UserImportModal({ open, onClose, onImported }) {
     if (hasUnsavedCreds) {
       const ok = await confirm({
         title: 'Chưa lưu danh sách mật khẩu tạm thời',
-        message: `Có ${importReport.created_credentials.length} tài khoản mới được sinh mật khẩu tạm và bạn chưa tải xuống CSV. Với tài khoản không phải Admin, bạn vẫn có thể xuất lại qua mục Xuất danh sách → Phiếu bàn giao kèm mật khẩu cho đến khi người dùng tự đổi mật khẩu. Bạn có chắc muốn đóng hộp thoại này?`,
+        message: `Bạn chưa tải danh sách mật khẩu tạm của ${importReport.created_credentials.length} tài khoản mới. Vẫn muốn đóng?`,
         confirmText: 'Vẫn đóng',
         cancelText: 'Quay lại tải CSV',
         danger: true,
@@ -204,10 +204,7 @@ export default function UserImportModal({ open, onClose, onImported }) {
             Cấu trúc cột chuẩn trong file Excel (.xlsx) / CSV (dòng 1 là tiêu đề):
           </div>
           <div>
-            <strong>Cột A:</strong> MSSV / Tên đăng nhập (bắt buộc) | <strong>Cột B:</strong> Họ và tên (bắt buộc) |{' '}
-            <strong>Cột C:</strong> Lớp niên chế | <strong>Cột D:</strong> Khoa / Đơn vị |{' '}
-            <strong>Cột E (tùy chọn):</strong> Vai trò (<code>student</code>, <code>btc</code>; để
-            trống mặc định là <code>student</code>, không cho phép tạo <code>admin</code> hàng loạt).
+            Các cột theo thứ tự: MSSV/Tên đăng nhập*, Họ tên*, Lớp, Khoa/Đơn vị, Vai trò (<code>student</code> hoặc <code>btc</code>, mặc định <code>student</code>).
           </div>
         </div>
 
@@ -286,7 +283,7 @@ export default function UserImportModal({ open, onClose, onImported }) {
                     Mật khẩu tạm thời cho {importReport.created_credentials.length} tài khoản mới
                   </div>
                   <p style={{ margin: 0, fontSize: 12.5 }}>
-                    Hệ thống đã sinh mật khẩu dùng 1 lần ngẫu nhiên an toàn. Hãy tải file CSV ngay để bàn giao cho người dùng (với tài khoản không phải Admin, bạn vẫn có thể xuất lại qua mục <strong>Xuất danh sách → Phiếu bàn giao kèm mật khẩu</strong> cho đến khi người dùng tự đổi mật khẩu).
+                    Tải file CSV bên dưới để bàn giao mật khẩu tạm cho người dùng.
                   </p>
                 </div>
                 <button

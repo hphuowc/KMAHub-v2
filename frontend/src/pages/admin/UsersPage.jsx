@@ -379,7 +379,7 @@ export default function UsersPage() {
     const actionMeta = {
       delete: {
         title: `Xóa ${ids.length} tài khoản đã chọn`,
-        message: `Bạn có chắc chắn muốn xóa vĩnh viễn ${ids.length} tài khoản đã chọn khỏi hệ thống? Ảnh khuôn mặt liên kết với các tài khoản này cũng sẽ bị xóa theo.${btcRetentionNote}`,
+        message: `Xóa vĩnh viễn ${ids.length} tài khoản đã chọn cùng dữ liệu khuôn mặt liên quan?${btcRetentionNote}`,
         confirmText: 'Xóa đã chọn',
         danger: true,
         verb: 'xóa',
@@ -549,7 +549,7 @@ export default function UsersPage() {
     }
     const ok = await confirm({
       title: 'Đặt lại mật khẩu',
-      message: `Đặt lại mật khẩu cho ${u.id} (${u.name})? Hệ thống sẽ tạo mật khẩu dùng 1 lần mới (12 ký tự), bắt buộc đổi ở lần đăng nhập kế tiếp và đăng xuất các phiên cũ của tài khoản này.`,
+      message: `Đặt lại mật khẩu cho ${u.id} (${u.name})?`,
       confirmText: 'Đặt lại mật khẩu',
     });
     if (!ok) return;
@@ -610,8 +610,8 @@ export default function UsersPage() {
     const ok = await confirm({
       title: 'Xóa tài khoản',
       message: u.faceEnrolled
-        ? `Xóa vĩnh viễn tài khoản ${u.id} (${u.name}) khỏi hệ thống? Ảnh khuôn mặt xác minh liên kết với tài khoản này cũng sẽ tự động bị xóa theo.`
-        : `Xóa vĩnh viễn tài khoản ${u.id} (${u.name}) khỏi hệ thống?`,
+        ? `Xóa vĩnh viễn tài khoản ${u.id} (${u.name}) và ảnh xác minh liên quan?`
+        : `Xóa vĩnh viễn tài khoản ${u.id} (${u.name})?`,
       confirmText: 'Xóa tài khoản',
       danger: true,
     });
@@ -1279,13 +1279,11 @@ export default function UsersPage() {
                 Mật khẩu tạm thời dùng 1 lần
               </div>
               <p style={{ margin: 0 }}>
-                Hãy sao chép và bàn giao an toàn cho người dùng. Người dùng bắt buộc đổi mật khẩu ở lần đăng nhập kế tiếp.{' '}
+                Sao chép và gửi cho người dùng (bắt buộc đổi khi đăng nhập).{' '}
                 {credentialModal.role === 'admin' ? (
-                  <>Mật khẩu Quản trị viên chỉ hiển thị một lần tại đây và không bao giờ xuất trong tệp bàn giao.</>
+                  <>Mật khẩu Admin chỉ hiển thị một lần tại đây.</>
                 ) : (
-                  <>
-                    Bạn cũng có thể xuất lại qua mục <strong>Xuất danh sách → Phiếu bàn giao kèm mật khẩu</strong> cho đến khi tài khoản tự đổi mật khẩu.
-                  </>
+                  <>Có thể xuất lại trong mục Xuất danh sách cho đến khi người dùng đổi mật khẩu.</>
                 )}
               </p>
             </div>

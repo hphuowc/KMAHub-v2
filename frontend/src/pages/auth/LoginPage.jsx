@@ -282,7 +282,7 @@ export default function LoginPage() {
         }
       >
         <p style={{ fontSize: 13.5, color: 'var(--color-text-secondary)', lineHeight: 1.6, marginBottom: 12 }}>
-          Hệ thống không hỗ trợ tự đặt lại mật khẩu trực tuyến. Vui lòng liên hệ theo đúng đối tượng:
+          Để đặt lại mật khẩu, vui lòng liên hệ:
         </p>
         <div
           style={{

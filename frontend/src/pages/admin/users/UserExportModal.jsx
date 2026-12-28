@@ -325,10 +325,10 @@ export default function UserExportModal({
             />
             <div>
               <div style={{ fontWeight: 700, fontSize: 13.5, color: 'var(--color-text-primary)' }}>
-                Phiếu bàn giao kèm mật khẩu (Mặc định — An toàn)
+                Phiếu bàn giao kèm mật khẩu (Mặc định)
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--color-text-secondary)', marginTop: 2, lineHeight: 1.45 }}>
-                Xuất gọn 7 cột (<strong>STT, Họ và tên, Mã sinh viên, Khoa, Lớp, Vai trò, Mật khẩu</strong>) kèm mật khẩu dùng 1 lần cho mọi tài khoản chưa kích hoạt; không làm gián đoạn tài khoản đã tự đổi mật khẩu riêng.
+                Xuất danh sách kèm mật khẩu tạm cho các tài khoản chưa kích hoạt; giữ nguyên tài khoản đã đổi mật khẩu.
               </div>
             </div>
           </label>
@@ -367,7 +367,7 @@ export default function UserExportModal({
                 Cấp lại mật khẩu tạm mới &amp; xuất phiếu bàn giao
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--color-text-secondary)', marginTop: 2, lineHeight: 1.45 }}>
-                Sinh mật khẩu dùng 1 lần mới (12 ký tự), ép đổi ở lần đăng nhập kế tiếp, thu hồi phiên cũ và kèm cột mật khẩu trong tệp xuất.
+                Tạo mật khẩu tạm mới, yêu cầu đổi khi đăng nhập lại và đăng xuất các phiên cũ.
               </div>
               {resetDisabledReason && (
                 <div
@@ -412,7 +412,7 @@ export default function UserExportModal({
                 style={{ marginTop: 2, width: 16, height: 16, accentColor: 'var(--color-primary)', flexShrink: 0 }}
               />
               <span>
-                Bỏ qua tài khoản đã tự đổi mật khẩu (chỉ cấp lại cho tài khoản chưa kích hoạt / tài khoản cũ)
+                Chỉ cấp lại cho tài khoản chưa tự đổi mật khẩu
               </span>
             </label>
 
@@ -428,7 +428,7 @@ export default function UserExportModal({
                   lineHeight: 1.45,
                 }}
               >
-                Tất cả tài khoản trong phạm vi này đều đã tự đổi mật khẩu nên không có tài khoản nào cần cấp lại. Bạn có thể bỏ chọn &ldquo;Bỏ qua tài khoản đã tự đổi mật khẩu&rdquo; hoặc chuyển sang chế độ <strong>Phiếu bàn giao kèm mật khẩu (Mặc định)</strong>.
+                Không có tài khoản nào cần cấp lại mật khẩu. Hãy bỏ chọn mục trên hoặc chuyển sang xuất phiếu bàn giao mặc định.
               </div>
             )}
 
@@ -456,8 +456,8 @@ export default function UserExportModal({
               />
               <span>
                 {skipActivated && activatedCount > 0
-                  ? `Tôi xác nhận cấp lại mật khẩu tạm mới và đăng xuất phiên hiện có của ${affectedResetCount} tài khoản chưa kích hoạt (giữ nguyên ${activatedCount} tài khoản đã tự đổi mật khẩu).`
-                  : `Tôi xác nhận cấp lại mật khẩu tạm mới và đăng xuất các phiên hiện có của ${targetUsers.length} tài khoản trong danh sách này.`}
+                  ? `Xác nhận cấp lại mật khẩu và đăng xuất ${affectedResetCount} tài khoản chưa kích hoạt.`
+                  : `Xác nhận cấp lại mật khẩu và đăng xuất ${targetUsers.length} tài khoản đã chọn.`}
               </span>
             </label>
           </div>
