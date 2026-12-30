@@ -125,6 +125,7 @@ export default function HistoryPage() {
 
             return {
               id: item.event_id,
+              eventId: item.event_id,
               title: item.title,
               location: item.location_name || 'Học viện KMA',
               startTimeRaw: item.start_time,
@@ -247,7 +248,7 @@ export default function HistoryPage() {
               {[
                 { key: 'all', label: 'Tất cả' },
                 { key: 'valid', label: 'Hợp lệ' },
-                { key: 'pending', label: 'Chờ duyệt bù' },
+                { key: 'pending', label: 'Chờ duyệt' },
                 { key: 'incomplete', label: 'Thiếu lượt' },
                 { key: 'blocked', label: 'Bị khóa/hủy' },
               ].map((t) => (
@@ -344,7 +345,18 @@ export default function HistoryPage() {
                   {paged.map((r) => (
                     <tr key={r.id}>
                       <td>
-                        <div style={{ fontWeight: 700 }}>{r.title}</div>
+                        <div style={{ fontWeight: 700 }}>
+                          {r.eventId ? (
+                            <Link
+                              to={`/student/events/${encodeURIComponent(r.eventId)}`}
+                              style={{ color: 'var(--color-text-primary)' }}
+                            >
+                              {r.title}
+                            </Link>
+                          ) : (
+                            r.title
+                          )}
+                        </div>
                         <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)' }}>{r.location}</div>
                         {r.hasMidcheck && (
                           <div style={{ marginTop: 4 }}>
@@ -416,19 +428,30 @@ export default function HistoryPage() {
                         </span>
                       </td>
                       <td>
-                        <span
-                          className={`badge ${
-                            r.status === 'valid'
-                              ? 'badge-success'
-                              : r.status === 'pending'
-                              ? 'badge-warning'
-                              : r.status === 'blocked'
-                              ? 'badge-neutral'
-                              : 'badge-error'
-                          }`}
-                        >
-                          {r.status === 'blocked' ? r.statusLabel || 'Sự kiện bị khóa/hủy' : r.statusLabel}
-                        </span>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-start' }}>
+                          <span
+                            className={`badge ${
+                              r.status === 'valid'
+                                ? 'badge-success'
+                                : r.status === 'pending'
+                                ? 'badge-warning'
+                                : r.status === 'blocked'
+                                ? 'badge-neutral'
+                                : 'badge-error'
+                            }`}
+                          >
+                            {r.status === 'blocked' ? r.statusLabel || 'Sự kiện bị khóa/hủy' : r.statusLabel}
+                          </span>
+                          {r.status === 'incomplete' && r.eventId && (
+                            <Link
+                              to={`/student/makeup?event_id=${encodeURIComponent(r.eventId)}`}
+                              className="action-link"
+                              style={{ fontSize: 12.5, whiteSpace: 'nowrap' }}
+                            >
+                              Gửi đơn bù
+                            </Link>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -440,7 +463,16 @@ export default function HistoryPage() {
               {paged.map((r) => (
                 <article key={r.id} className="kma-mobile-card">
                   <div className="kma-mobile-card-head">
-                    <div className="kma-mobile-card-title">{r.title}</div>
+                    {r.eventId ? (
+                      <Link
+                        to={`/student/events/${encodeURIComponent(r.eventId)}`}
+                        className="kma-mobile-card-title"
+                      >
+                        {r.title}
+                      </Link>
+                    ) : (
+                      <div className="kma-mobile-card-title">{r.title}</div>
+                    )}
                     <span
                       className={`badge ${
                         r.status === 'valid'
@@ -526,10 +558,21 @@ export default function HistoryPage() {
                     </div>
                   </div>
 
-                  <div className="kma-mobile-card-badges">
+                  <div
+                    className="kma-mobile-card-badges"
+                    style={{ justifyContent: 'space-between', alignItems: 'center' }}
+                  >
                     <span className={`badge ${r.drl > 0 ? 'badge-success' : 'badge-neutral'}`}>
                       {r.drl > 0 ? `+${r.drl} ĐRL` : '0 ĐRL'}
                     </span>
+                    {r.status === 'incomplete' && r.eventId && (
+                      <Link
+                        to={`/student/makeup?event_id=${encodeURIComponent(r.eventId)}`}
+                        className="btn btn-outline btn-sm"
+                      >
+                        Gửi đơn bù
+                      </Link>
+                    )}
                   </div>
                 </article>
               ))}

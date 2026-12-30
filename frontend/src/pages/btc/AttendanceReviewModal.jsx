@@ -49,7 +49,7 @@ export default function AttendanceReviewModal({
           : ''
       }
       subtitle={eventTitle}
-      maxWidth={modalItem?.kind === 'log' ? 860 : 620}
+      maxWidth={modalItem?.kind === 'log' ? 860 : 760}
       footer={
         isLogPending ? (
           <>
@@ -259,39 +259,107 @@ export default function AttendanceReviewModal({
       )}
       {modalItem?.kind === 'makeup' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 14 }}>
-          <div>
-            <strong>Lượt thiếu:</strong>{' '}
-            {phaseLabelVN(modalItem.data.check_type, {
-              short: true,
-              fallback: modalItem.data.check_type || '—',
-            })}{' '}
-            | <strong>Gửi lúc:</strong> {formatDateTimeVN(modalItem.data.submitted_at)}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+            <div>
+              <strong>Lớp:</strong> {modalItem.data.class_name || '—'}
+            </div>
+            <div>
+              <strong>Lượt thiếu:</strong>{' '}
+              {phaseLabelVN(modalItem.data.check_type, {
+                short: true,
+                fallback: modalItem.data.check_type || '—',
+              })}
+            </div>
+            <div>
+              <strong>Gửi lúc:</strong> {formatDateTimeVN(modalItem.data.submitted_at)}
+            </div>
           </div>
+          {modalItem.data.status !== 'PENDING_REVIEW' && (
+            <div
+              style={{
+                border: '1px solid var(--color-border)',
+                borderRadius: 'var(--radius-md)',
+                padding: '10px 12px',
+                background: 'var(--color-bg-muted)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+                fontSize: 13.5,
+              }}
+            >
+              <div>
+                <strong>Kết quả:</strong>{' '}
+                <span
+                  className={`badge ${
+                    modalItem.data.status === 'APPROVED' ? 'badge-success' : 'badge-error'
+                  }`}
+                >
+                  {modalItem.data.status === 'APPROVED' ? 'Đã phê duyệt' : 'Đã từ chối'}
+                </span>
+              </div>
+              <div>
+                <strong>Người duyệt:</strong> {modalItem.data.reviewer_name || '—'}
+              </div>
+              {modalItem.data.reviewed_at && (
+                <div>
+                  <strong>Thời gian duyệt:</strong> {formatDateTimeVN(modalItem.data.reviewed_at)}
+                </div>
+              )}
+              {modalItem.data.review_note && (
+                <div>
+                  <strong>Ghi chú duyệt:</strong>{' '}
+                  <span style={{ color: 'var(--color-text-secondary)' }}>
+                    {modalItem.data.review_note}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
           <div>
             <strong>Lý do giải trình:</strong>
             <p style={{ color: 'var(--color-text-secondary)', marginTop: 4 }}>{modalItem.data.reason}</p>
           </div>
-          {Array.isArray(modalItem.data.evidences) && modalItem.data.evidences.length > 0 && (
-            <div>
-              <strong>Ảnh minh chứng ({modalItem.data.evidences.length}):</strong>
-              <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', justifyContent: 'center', marginTop: 10 }}>
-                {modalItem.data.evidences.map((img) => (
+          <div>
+            <strong style={{ display: 'block', marginBottom: 8 }}>
+              Ảnh đối chiếu (Ảnh hồ sơ &amp; Minh chứng{Array.isArray(modalItem.data.evidences) && modalItem.data.evidences.length > 0 ? ` — ${modalItem.data.evidences.length} ảnh` : ''}):
+            </strong>
+            <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', justifyContent: 'center' }}>
+              <div
+                style={{
+                  border: '1px solid var(--color-border)',
+                  borderRadius: 'var(--radius-md)',
+                  padding: 8,
+                  background: 'var(--color-bg-muted)',
+                  textAlign: 'center',
+                  width: 190,
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 700,
+                    color: 'var(--color-text-secondary)',
+                    marginBottom: 6,
+                  }}
+                >
+                  Ảnh hồ sơ
+                </div>
+                {modalItem.data.reference_face_url ? (
                   <button
-                    key={img.id}
                     type="button"
                     onClick={() =>
-                      KmaApi.openProtectedMedia(img.image_url).catch(() =>
-                        toast.error('Không thể mở ảnh minh chứng.')
+                      KmaApi.openProtectedMedia(modalItem.data.reference_face_url).catch(() =>
+                        toast.error('Không thể mở ảnh hồ sơ.')
                       )
                     }
                     style={{
-                      padding: 4,
-                      background: 'var(--color-bg-muted)',
-                      border: '1px solid var(--color-border)',
-                      borderRadius: 'var(--radius-md)',
+                      padding: 0,
+                      border: 'none',
+                      background: '#ffffff',
+                      borderRadius: 8,
                       cursor: 'pointer',
-                      width: 170,
-                      height: 170,
+                      width: '100%',
+                      height: 180,
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
@@ -299,8 +367,8 @@ export default function AttendanceReviewModal({
                     }}
                   >
                     <ProtectedImage
-                      src={img.image_url}
-                      alt={img.file_name || 'Ảnh minh chứng'}
+                      src={modalItem.data.reference_face_url}
+                      alt="Ảnh hồ sơ"
                       thumbSize={512}
                       style={{
                         maxWidth: '100%',
@@ -311,10 +379,84 @@ export default function AttendanceReviewModal({
                       }}
                     />
                   </button>
-                ))}
+                ) : (
+                  <div
+                    style={{
+                      height: 180,
+                      display: 'grid',
+                      placeItems: 'center',
+                      fontSize: 12.5,
+                      color: 'var(--color-text-muted)',
+                      border: '1px dashed var(--color-border)',
+                      borderRadius: 8,
+                    }}
+                  >
+                    Chưa có ảnh hồ sơ
+                  </div>
+                )}
               </div>
+
+              {Array.isArray(modalItem.data.evidences) &&
+                modalItem.data.evidences.map((img, idx) => (
+                  <div
+                    key={img.id}
+                    style={{
+                      border: '1px solid var(--color-border)',
+                      borderRadius: 'var(--radius-md)',
+                      padding: 8,
+                      background: 'var(--color-bg-muted)',
+                      textAlign: 'center',
+                      width: 190,
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: 12,
+                        fontWeight: 700,
+                        color: 'var(--color-text-secondary)',
+                        marginBottom: 6,
+                      }}
+                    >
+                      Minh chứng {idx + 1}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        KmaApi.openProtectedMedia(img.image_url).catch(() =>
+                          toast.error('Không thể mở ảnh minh chứng.')
+                        )
+                      }
+                      style={{
+                        padding: 0,
+                        border: 'none',
+                        background: '#ffffff',
+                        borderRadius: 8,
+                        cursor: 'pointer',
+                        width: '100%',
+                        height: 180,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      <ProtectedImage
+                        src={img.image_url}
+                        alt={img.file_name || `Minh chứng ${idx + 1}`}
+                        thumbSize={512}
+                        style={{
+                          maxWidth: '100%',
+                          maxHeight: '100%',
+                          objectFit: 'contain',
+                          display: 'block',
+                          margin: '0 auto',
+                        }}
+                      />
+                    </button>
+                  </div>
+                ))}
             </div>
-          )}
+          </div>
         </div>
       )}
     </Modal>

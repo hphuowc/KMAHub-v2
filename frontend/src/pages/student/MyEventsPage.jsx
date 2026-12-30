@@ -377,7 +377,11 @@ export default function MyEventsPage() {
                         </td>
                         <td>
                           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
-                            <EventStatusBadge status={ev.status} />
+                            <EventStatusBadge
+                              status={ev.status}
+                              moderationStatus={ev.moderation_status}
+                              showLocked
+                            />
                             {isWaitlisted && (
                               <span className="badge badge-warning">
                                 Đang chờ{ev.waitlist_position ? ` #${ev.waitlist_position}` : ''}
@@ -480,7 +484,11 @@ export default function MyEventsPage() {
                       >
                         {ev.title}
                       </Link>
-                      <EventStatusBadge status={ev.status} />
+                      <EventStatusBadge
+                        status={ev.status}
+                        moderationStatus={ev.moderation_status}
+                        showLocked
+                      />
                     </div>
 
                     <div className="kma-mobile-card-meta">

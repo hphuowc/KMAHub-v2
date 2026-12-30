@@ -116,7 +116,14 @@ function mapMakeupRow(r) {
     statusBadge: st.badge,
     reason: r.reason,
     reviewer: r.reviewer_name || 'Đang chờ BTC xử lý',
-    reviewNote: r.review_note || 'Hồ sơ đã ghi nhận trong hệ thống và đang chờ Ban Tổ Chức xem xét.',
+    reviewedAt: r.reviewed_at || '',
+    reviewNote:
+      (r.review_note && String(r.review_note).trim()) ||
+      (r.status === 'APPROVED'
+        ? 'Ban Tổ Chức đã phê duyệt đơn điểm danh bù.'
+        : r.status === 'REJECTED'
+        ? 'Đơn điểm danh bù không được phê duyệt.'
+        : 'Hồ sơ đang chờ Ban Tổ Chức xem xét.'),
     evidences: Array.isArray(r.evidences) ? r.evidences : [],
   };
 }
@@ -1206,6 +1213,11 @@ export default function MakeupPage() {
             )}
             <div>
               <strong>Phản hồi xử lý ({modalDetail.reviewer}):</strong>
+              {modalDetail.reviewedAt && (
+                <div style={{ fontSize: 12.5, color: 'var(--color-text-muted)', marginTop: 2 }}>
+                  Thời gian duyệt: {formatDateTimeVN(modalDetail.reviewedAt)}
+                </div>
+              )}
               <p style={{ color: 'var(--color-text-secondary)', marginTop: 4 }}>
                 {modalDetail.reviewNote}
               </p>

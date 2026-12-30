@@ -967,8 +967,18 @@ export default function EventsPage() {
               <strong>Điểm RL:</strong> +{detailEvent.drl_points ?? 0} ĐRL
             </div>
             <div>
+              <strong>Chế độ điểm danh:</strong>{' '}
+              {detailEvent.attendance_mode === 'kiosk_qr' ? 'QR hội trường' : 'Định vị GPS'}
+              {detailEvent.midcheck_enabled ? ' · Có điểm danh giữa giờ' : ''}
+            </div>
+            <div>
               <strong>Quy mô:</strong> {detailEvent.current_seats ?? 0}/{detailEvent.max_seats ?? 0} sinh
-              viên đăng ký | Đã điểm danh hợp lệ: {detailEvent.attended_count ?? 0} SV
+              viên đăng ký | <strong>Hàng chờ:</strong> {detailEvent.waitlist_count || 0} |{' '}
+              <strong>Đăng ký:</strong>{' '}
+              {detailEvent.registration_open === false ? 'Đã đóng' : 'Đang mở'}
+            </div>
+            <div>
+              <strong>Điểm danh hợp lệ:</strong> {detailEvent.attended_count ?? 0} SV
             </div>
             {!detailEvent.can_delete && detailEvent.delete_block_reason && (
               <div className="notice" style={{ borderColor: '#FDE68A', background: 'var(--color-warning-bg)' }}>

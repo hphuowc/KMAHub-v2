@@ -13,7 +13,15 @@ from sqlalchemy.orm import Session, joinedload
 from ...core.database import get_db
 from ...core.dependencies import require_role
 from ...core.time_utils import vn_now
-from ...models.models import Attendance, Event, EventRegistration, MakeupRequest, Notification, User
+from ...models.models import (
+    Attendance,
+    Event,
+    EventRegistration,
+    MakeupRequest,
+    Notification,
+    StudentFaceProfile,
+    User,
+)
 from ...schemas.schemas import (
     ActionReasonRequest,
     AttendanceLogResponse,
@@ -662,34 +670,63 @@ def get_btc_makeup_requests(
         query = query.filter(MakeupRequest.status == status_filter)
 
     rows = query.order_by(MakeupRequest.submitted_at.desc()).all()
-    return [
-        MakeupResponse(
-            id=r.id,
-            event_id=r.event_id,
-            event_title=r.event.title if r.event else r.event_id,
-            location_name=r.event.location_name if r.event else "",
-            student_code=(r.user.student_code or r.user.username) if r.user else None,
-            student_name=r.user.full_name if r.user else None,
-            class_name=r.user.class_name if r.user else "—",
-            check_type=r.check_type,
-            reason=r.reason,
-            status=r.status,
-            submitted_at=r.submitted_at,
-            reviewed_at=r.reviewed_at,
-            reviewer_name=r.reviewer.full_name if r.reviewer else None,
-            review_note=r.review_note,
-            evidences=[
-                MakeupEvidenceResponse(
-                    id=e.id,
-                    image_url=e.image_url,
-                    file_name=e.file_name,
-                    image_order=e.image_order,
+    student_uids = {r.user_id for r in rows if r.user_id}
+    face_map: Dict[str, str] = {}
+    if student_uids:
+        face_map = {
+            uid: img_url
+            for uid, img_url in db.query(StudentFaceProfile.user_id, StudentFaceProfile.image_url)
+            .filter(StudentFaceProfile.user_id.in_(student_uids))
+            .all()
+            if img_url
+        }
+    recent_cutoff = vn_now() - timedelta(days=90)
+    results: List[MakeupResponse] = []
+    for r in rows:
+        ev = r.event
+        ref_url = face_map.get(r.user_id)
+        # Sync with media.py 90-day RBAC window: hide ref_url for non-admin BTC on locked/cancelled or >90d non-pending events
+        if current_user.role != "admin":
+            if (
+                not ev
+                or ev.moderation_status == "locked"
+                or ev.status == "cancelled"
+                or (
+                    r.status != "PENDING_REVIEW"
+                    and ev.end_time is not None
+                    and ev.end_time < recent_cutoff
                 )
-                for e in r.evidences
-            ],
+            ):
+                ref_url = None
+        results.append(
+            MakeupResponse(
+                id=r.id,
+                event_id=r.event_id,
+                event_title=ev.title if ev else r.event_id,
+                location_name=ev.location_name if ev else "",
+                student_code=(r.user.student_code or r.user.username) if r.user else None,
+                student_name=r.user.full_name if r.user else None,
+                class_name=r.user.class_name if r.user else "—",
+                check_type=r.check_type,
+                reason=r.reason,
+                status=r.status,
+                submitted_at=r.submitted_at,
+                reviewed_at=r.reviewed_at,
+                reviewer_name=r.reviewer.full_name if r.reviewer else None,
+                review_note=r.review_note,
+                reference_face_url=ref_url,
+                evidences=[
+                    MakeupEvidenceResponse(
+                        id=e.id,
+                        image_url=e.image_url,
+                        file_name=e.file_name,
+                        image_order=e.image_order,
+                    )
+                    for e in r.evidences
+                ],
+            )
         )
-        for r in rows
-    ]
+    return results
 
 
 def _apply_makeup_review(

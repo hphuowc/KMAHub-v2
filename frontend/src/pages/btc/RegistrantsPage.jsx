@@ -180,7 +180,9 @@ export default function RegistrantsPage() {
         !q ||
         (s.student_id || '').toLowerCase().includes(q) ||
         (s.full_name || '').toLowerCase().includes(q) ||
-        (s.class_name || '').toLowerCase().includes(q);
+        (s.class_name || '').toLowerCase().includes(q) ||
+        (s.faculty || '').toLowerCase().includes(q) ||
+        (s.email || '').toLowerCase().includes(q);
       return cohortOk && classOk && facultyOk && statusOk && qOk;
     });
 
@@ -997,7 +999,7 @@ export default function RegistrantsPage() {
                   <th>STT</th>
                   <th>MSSV</th>
                   <th>Họ và tên</th>
-                  <th>Lớp</th>
+                  <th>Lớp / Khoa</th>
                   <th>Thời gian đăng ký</th>
                   <th>Trạng thái</th>
                   <th>Điểm RL</th>
@@ -1020,7 +1022,14 @@ export default function RegistrantsPage() {
                       <td>{(page - 1) * pageSize + idx + 1}</td>
                       <td style={{ fontWeight: 700, color: 'var(--color-primary)' }}>{s.student_id}</td>
                       <td style={{ fontWeight: 600 }}>{s.full_name}</td>
-                      <td>{s.class_name}</td>
+                      <td>
+                        <div>{s.class_name || '—'}</div>
+                        {s.faculty && (
+                          <div style={{ fontSize: 12, color: 'var(--color-text-muted)' }}>
+                            {s.faculty}
+                          </div>
+                        )}
+                      </td>
                       <td style={{ whiteSpace: 'nowrap' }}>{formatDateTimeVN(s.registered_at)}</td>
                       <td>
                         <span
@@ -1037,7 +1046,7 @@ export default function RegistrantsPage() {
                           {s.status === 'ATTENDED'
                             ? 'Đã điểm danh'
                             : s.status === 'PENDING'
-                            ? 'Chờ duyệt bù'
+                            ? 'Chờ duyệt'
                             : s.status === 'REGISTERED'
                             ? 'Đã đăng ký'
                             : 'Vắng'}
@@ -1119,7 +1128,7 @@ export default function RegistrantsPage() {
                       {s.status === 'ATTENDED'
                         ? 'Đã điểm danh'
                         : s.status === 'PENDING'
-                        ? 'Chờ duyệt bù'
+                        ? 'Chờ duyệt'
                         : s.status === 'REGISTERED'
                         ? 'Đã đăng ký'
                         : 'Vắng'}

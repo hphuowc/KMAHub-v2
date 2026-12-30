@@ -684,6 +684,7 @@ class MakeupResponse(BaseModel):
     reviewed_at: Optional[datetime] = None
     reviewer_name: Optional[str] = None
     review_note: Optional[str] = None
+    reference_face_url: Optional[str] = None
     evidences: Optional[List[MakeupEvidenceResponse]] = []
 
     model_config = ConfigDict(from_attributes=True)
